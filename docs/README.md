@@ -1,0 +1,27 @@
+# aibterm documentation
+
+[← Back to Project README](../README.md) · [GitHub Pages showcase](index.html)
+
+## Reading order
+
+1. [Purpose & threat model](purpose.md) — why aibterm exists
+2. [Architecture](architecture.md) — daemon, VT, clients, IPC
+3. [Running & configuration](running.md) — install, env, CLI reference
+4. [How-to recipes](how-to.md) — copy-paste operational workflows
+5. [User manual](usermanual/README.md) — chapter guide
+6. [TESTING](TESTING.md) · [EVIDENCE](EVIDENCE.md) · [ADR 001](adr/001-daemon-ipc-vt.md)
+
+## Visual showcase
+
+| Graphic | Description |
+|---------|-------------|
+| ![architecture](assets/examples/architecture-overview.svg) | Clients → `aibtermd` → PTY / VT / harness |
+| ![session workflow](assets/examples/workflow-session-roundtrip.svg) | Create → write → screen → checkpoint |
+| ![SSH workflow](assets/examples/workflow-ssh-remote.svg) | Remote TCP + local tunnel |
+| ![capabilities](assets/examples/capability-matrix.svg) | Phase 1 capability gates |
+
+## Regenerate graphics
+
+```bash
+python3 scripts/render-graphics.py
+```

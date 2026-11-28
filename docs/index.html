@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>aibterm — AI-aware terminal control plane</title>
+  <meta name="description" content="Daemon-first terminal control plane: PTY + ghostty-vt, layouts, checkpoints, mailbox, CLI/TUI/GUI/MCP, SSH remote." />
+  <meta property="og:title" content="aibterm" />
+  <meta property="og:description" content="AI-aware terminal control plane for humans and coding agents." />
+  <meta property="og:image" content="assets/logo.png" />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
+  <style>
+    :root {
+      --bg-void: #050811;
+      --bg-panel: rgba(11, 20, 40, 0.88);
+      --neon-cyan: #00e5ff;
+      --neon-blue: #38bdf8;
+      --neon-emerald: #00ff9d;
+      --neon-amber: #ffb800;
+      --text-bright: #f0f6fc;
+      --text-muted: #94a3b8;
+      --mono: ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      color: var(--text-bright);
+      background-color: var(--bg-void);
+      background-image:
+        radial-gradient(circle at 50% 0%, rgba(0, 229, 255, 0.14), transparent 55%),
+        linear-gradient(rgba(0, 229, 255, 0.07) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 229, 255, 0.07) 1px, transparent 1px),
+        linear-gradient(rgba(56, 189, 248, 0.035) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 189, 248, 0.035) 1px, transparent 1px);
+      background-size: 100% 100%, 96px 96px, 96px 96px, 24px 24px, 24px 24px;
+      line-height: 1.55;
+    }
+    a { color: var(--neon-cyan); text-decoration: none; }
+    a:hover { color: var(--neon-emerald); }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 24px 20px 80px; }
+    .hud {
+      background: var(--bg-panel);
+      border: 1.5px solid var(--neon-cyan);
+      border-radius: 14px;
+      padding: 20px;
+      position: relative;
+      box-shadow: 0 0 24px rgba(0, 229, 255, 0.12);
+    }
+    .hud::before, .hud::after {
+      content: ""; position: absolute; width: 14px; height: 14px;
+      border: 2px solid var(--neon-cyan);
+    }
+    .hud::before { top: -1px; left: -1px; border-right: 0; border-bottom: 0; }
+    .hud::after { bottom: -1px; right: -1px; border-left: 0; border-top: 0; }
+    header.hero { margin-bottom: 28px; }
+    .hero-banner { width: 100%; height: auto; border-radius: 12px; display: block; }
+    .hero-meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; align-items: center; }
+    .pill {
+      font-family: var(--mono); font-size: 13px; padding: 6px 12px; border-radius: 999px;
+      border: 1px solid var(--neon-blue); color: var(--neon-blue); background: #050811;
+    }
+    .pill.pass { border-color: var(--neon-emerald); color: var(--neon-emerald); }
+    .pill.amber { border-color: var(--neon-amber); color: var(--neon-amber); }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    button, .btn {
+      font-family: var(--mono); font-size: 14px; cursor: pointer;
+      background: #050811; color: var(--neon-cyan); border: 1px solid var(--neon-cyan);
+      border-radius: 10px; padding: 10px 14px;
+    }
+    button:hover, .btn:hover { background: rgba(0, 229, 255, 0.12); }
+    h1, h2, h3 { font-family: var(--mono); letter-spacing: 0.02em; }
+    h2 { margin-top: 40px; color: var(--text-bright); border-bottom: 1px solid rgba(0, 229, 255, 0.25); padding-bottom: 8px; }
+    .lead { color: var(--text-muted); max-width: 62ch; }
+    .grid { display: grid; gap: 16px; }
+    .grid-2 { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .card img { width: 100%; height: auto; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.35); background: #050811; }
+    .card h3 { margin: 12px 0 6px; font-size: 16px; }
+    .card p { margin: 0; color: var(--text-muted); font-size: 14px; }
+    .icon-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0 8px; }
+    .icon-row img { width: 48px; height: 48px; }
+    .filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+    .filters button.active { background: rgba(0, 229, 255, 0.18); border-color: var(--neon-emerald); color: var(--neon-emerald); }
+    #cap-search {
+      width: 100%; max-width: 420px; padding: 10px 12px; border-radius: 10px;
+      border: 1px solid var(--neon-blue); background: #050811; color: var(--text-bright);
+      font-family: var(--mono);
+    }
+    .cap-item { display: none; }
+    .cap-item.show { display: block; }
+    pre {
+      background: #050811; border: 1px solid rgba(0, 229, 255, 0.35); border-radius: 10px;
+      padding: 14px 16px; overflow-x: auto; font-family: var(--mono); font-size: 13px; color: #5eead4;
+      position: relative;
+    }
+    .copy-btn { position: absolute; top: 8px; right: 8px; padding: 6px 10px; font-size: 12px; }
+    footer { margin-top: 48px; color: var(--text-muted); font-size: 13px; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      * { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero hud">
+      <img class="hero-banner" src="assets/logo.svg" alt="aibterm hero banner — AI-aware terminal control plane" />
+      <p class="lead">Daemon-owned sessions (PTY + ghostty-vt), layouts, checkpoints, mailbox, and one Command surface for CLI, TUI, GUI, and MCP — with SSH remote via TCP+token.</p>
+      <div class="hero-meta">
+        <span class="pill">v0.1.0</span>
+        <span class="pill">10 crates</span>
+        <span class="pill pass">verify --quick ✓</span>
+        <span class="pill amber">Phase 1</span>
+      </div>
+      <div class="actions">
+        <button type="button" id="copy-install" aria-label="Copy install commands">Copy quickstart</button>
+        <a class="btn" href="https://github.com/bsommers/aibterm">GitHub</a>
+        <a class="btn" href="usermanual/README.md">User Manual</a>
+        <a class="btn" href="../README.md">Project README</a>
+      </div>
+    </header>
+
+    <section id="architecture">
+      <h2>Visual architecture</h2>
+      <div class="icon-row" aria-label="Subsystem icons">
+        <img src="assets/icons/icon-daemon.svg" alt="daemon" title="daemon" />
+        <img src="assets/icons/icon-session.svg" alt="session" title="session" />
+        <img src="assets/icons/icon-layout.svg" alt="layout" title="layout" />
+        <img src="assets/icons/icon-checkpoint.svg" alt="checkpoint" title="checkpoint" />
+        <img src="assets/icons/icon-mailbox.svg" alt="mailbox" title="mailbox" />
+        <img src="assets/icons/icon-harness.svg" alt="harness" title="harness" />
+        <img src="assets/icons/icon-remote.svg" alt="remote" title="remote" />
+        <img src="assets/icons/icon-mcp.svg" alt="mcp" title="mcp" />
+      </div>
+      <div class="grid grid-2">
+        <article class="card hud">
+          <img src="assets/examples/architecture-overview.svg" alt="Architecture: clients to aibtermd to PTY VT harness" />
+          <h3>System overview</h3>
+          <p>CLI · TUI · GUI · MCP · SSH → CommandDispatcher → sessions, layouts, checkpoints, mailbox, harnesses.</p>
+        </article>
+        <article class="card hud">
+          <img src="assets/examples/capability-matrix.svg" alt="Phase 1 capability matrix" />
+          <h3>Capability matrix</h3>
+          <p>Phase 1 gates mapped to surfaces and verify status.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="explorer">
+      <h2>Capability explorer</h2>
+      <input id="cap-search" type="search" placeholder="Filter capabilities, commands, crates…" aria-label="Filter capabilities" />
+      <div class="filters" id="cap-filters" role="group" aria-label="Category filters">
+        <button type="button" data-cat="all" class="active">All</button>
+        <button type="button" data-cat="session">Session</button>
+        <button type="button" data-cat="layout">Layout</button>
+        <button type="button" data-cat="checkpoint">Checkpoint</button>
+        <button type="button" data-cat="remote">Remote</button>
+        <button type="button" data-cat="agent">Agent/MCP</button>
+      </div>
+      <div class="grid grid-3" id="cap-grid">
+        <article class="hud cap-item show" data-cat="session" data-text="session create write screen kill pty"><h3>Sessions</h3><p>PTY create/write/read/kill via CLI · TUI · GUI · MCP.</p></article>
+        <article class="hud cap-item show" data-cat="layout" data-text="layout tile stack grid save load"><h3>Layouts</h3><p>Tile / Stack / Grid auto + save/load JSON trees.</p></article>
+        <article class="hud cap-item show" data-cat="checkpoint" data-text="checkpoint restore snapshot mailbox"><h3>Checkpoint + mail</h3><p>VT snapshots, scrubbed env, durable mailbox FIFO.</p></article>
+        <article class="hud cap-item show" data-cat="remote" data-text="ssh tcp token tunnel remote"><h3>SSH remote</h3><p>TCP listen + auth token; <code>aibterm remote ssh</code>.</p></article>
+        <article class="hud cap-item show" data-cat="agent" data-text="mcp harness claude opencode cursor-agent"><h3>Harness + MCP</h3><p>Spawn phase-1 harnesses; MCP tools 1:1 with commands.</p></article>
+        <article class="hud cap-item show" data-cat="session" data-text="gui tui help drag drop context menu"><h3>TUI / GUI UX</h3><p>Help overlay, right-click menus, drag chips, file drop.</p></article>
+      </div>
+    </section>
+
+    <section id="examples">
+      <h2>Runnable examples</h2>
+      <div class="grid grid-2">
+        <article class="card hud">
+          <img src="assets/examples/workflow-session-roundtrip.svg" alt="Session roundtrip workflow" />
+          <h3>Session roundtrip</h3>
+          <div style="position:relative">
+            <pre id="ex-session"><button class="copy-btn" type="button" data-copy="ex-session">Copy</button>cargo run -p aibterm-daemon &amp;
+cargo run -p aibterm-cli -- session create --shell /bin/sh
+cargo run -p aibterm-cli -- session write &lt;id&gt; "printf 'aibterm-ok\\n'\\n"
+cargo run -p aibterm-cli -- session screen &lt;id&gt;</pre>
+          </div>
+        </article>
+        <article class="card hud">
+          <img src="assets/examples/workflow-ssh-remote.svg" alt="SSH remote workflow" />
+          <h3>SSH remote</h3>
+          <div style="position:relative">
+            <pre id="ex-ssh"><button class="copy-btn" type="button" data-copy="ex-ssh">Copy</button># remote
+aibtermd --listen 127.0.0.1:7422
+# local
+aibterm remote ssh user@host
+AIBTERM_TCP=127.0.0.1:7422 AIBTERM_TOKEN=&lt;token&gt; aibterm status</pre>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="docs">
+      <h2>Documentation hub</h2>
+      <div class="grid grid-3">
+        <a class="hud" href="purpose.md"><h3>Purpose</h3><p>Problem, tenets, threat model.</p></a>
+        <a class="hud" href="architecture.md"><h3>Architecture</h3><p>Layers, IPC, VT, harnesses.</p></a>
+        <a class="hud" href="running.md"><h3>Running</h3><p>Install, env, CLI reference.</p></a>
+        <a class="hud" href="how-to.md"><h3>How-to</h3><p>Recipes with diagrams.</p></a>
+        <a class="hud" href="usermanual/README.md"><h3>User manual</h3><p>Seven-chapter guide.</p></a>
+        <a class="hud" href="TESTING.md"><h3>Testing</h3><p>verify.sh gates &amp; smoke.</p></a>
+        <a class="hud" href="EVIDENCE.md"><h3>Evidence</h3><p>Command → result log.</p></a>
+        <a class="hud" href="adr/001-daemon-ipc-vt.md"><h3>ADR 001</h3><p>Daemon IPC &amp; VT choice.</p></a>
+        <a class="hud" href="README.md"><h3>Docs index</h3><p>Reading order &amp; gallery.</p></a>
+      </div>
+    </section>
+
+    <footer>
+      <p>aibterm v0.1.0 · MIT · Neon-grid docs generated with <code>scripts/render-graphics.py</code></p>
+      <p><a href="https://github.com/bsommers/aibterm">github.com/bsommers/aibterm</a></p>
+    </footer>
+  </div>
+  <script>
+    const install = `git clone https://github.com/bsommers/aibterm.git
+cd aibterm
+cargo build --workspace
+cargo run -p aibterm-daemon`;
+    document.getElementById('copy-install').addEventListener('click', async () => {
+      await navigator.clipboard.writeText(install);
+      const b = document.getElementById('copy-install');
+      b.textContent = 'Copied';
+      setTimeout(() => b.textContent = 'Copy quickstart', 1500);
+    });
+    document.querySelectorAll('[data-copy]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const pre = document.getElementById(btn.dataset.copy);
+        const text = pre.innerText.replace(/^Copy\\n?/, '').replace(/^Copy/, '');
+        await navigator.clipboard.writeText(text.trim());
+        btn.textContent = 'Copied';
+        setTimeout(() => btn.textContent = 'Copy', 1200);
+      });
+    });
+    const items = [...document.querySelectorAll('.cap-item')];
+    const search = document.getElementById('cap-search');
+    let cat = 'all';
+    function applyFilter() {
+      const q = search.value.trim().toLowerCase();
+      items.forEach(el => {
+        const catOk = cat === 'all' || el.dataset.cat === cat;
+        const textOk = !q || (el.dataset.text + ' ' + el.innerText).toLowerCase().includes(q);
+        el.classList.toggle('show', catOk && textOk);
+      });
+    }
+    search.addEventListener('input', applyFilter);
+    document.querySelectorAll('#cap-filters button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#cap-filters button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        cat = btn.dataset.cat;
+        applyFilter();
+      });
+    });
+  </script>
+</body>
+</html>

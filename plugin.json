@@ -1,0 +1,8 @@
+{
+  "name": "aibterm",
+  "version": "0.1.0",
+  "description": "AI-aware terminal control plane (daemon + CLI/TUI/GUI/MCP)",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/bsommers/aibterm",
+  "license": "MIT"
+}

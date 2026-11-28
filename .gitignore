@@ -1,0 +1,17 @@
+/target/
+**/target/
+target/verify/
+.DS_Store
+*.swp
+*.sock
+.env
+.env.*
+input/*
+!input/README.md
+output/*
+!output/README.md
+.aibterm-test/
+*.log
+__pycache__/
+*.py[cod]
+.pytest_cache/

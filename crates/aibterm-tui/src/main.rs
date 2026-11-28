@@ -1,0 +1,458 @@
+use aibterm_client::{Client, ConnectOpts};
+use aibterm_core::*;
+use anyhow::Result;
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::{Frame, Terminal};
+use std::io::{self, Stdout};
+use std::time::Duration;
+
+struct App {
+    client: Client,
+    sessions: Vec<SessionInfo>,
+    focus: usize,
+    screens: Vec<String>,
+    help: bool,
+    context_menu: Option<(u16, u16)>,
+    status: String,
+    prefix: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let opts = ConnectOpts::default();
+    let client = Client::connect(opts).await?;
+    let mut app = App {
+        client,
+        sessions: vec![],
+        focus: 0,
+        screens: vec![],
+        help: false,
+        context_menu: None,
+        status: "connected — press ? for help".into(),
+        prefix: false,
+    };
+    app.refresh().await?;
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = ratatui::backend::CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let result = run_loop(&mut terminal, &mut app).await;
+
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
+    terminal.show_cursor()?;
+    result
+}
+
+async fn run_loop(
+    terminal: &mut Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
+    app: &mut App,
+) -> Result<()> {
+    loop {
+        terminal.draw(|f| ui(f, app))?;
+        if event::poll(Duration::from_millis(200))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if app.help {
+                        if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc | KeyCode::F(1)) {
+                            app.help = false;
+                        }
+                        continue;
+                    }
+                    if app.context_menu.is_some() {
+                        match key.code {
+                            KeyCode::Esc => app.context_menu = None,
+                            KeyCode::Char('c') => {
+                                app.checkpoint_focused().await?;
+                                app.context_menu = None;
+                            }
+                            KeyCode::Char('k') => {
+                                app.kill_focused().await?;
+                                app.context_menu = None;
+                            }
+                            KeyCode::Char('h') | KeyCode::Char('?') => {
+                                app.help = true;
+                                app.context_menu = None;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if app.prefix {
+                        app.prefix = false;
+                        match key.code {
+                            KeyCode::Char('%') => {
+                                let _ = app
+                                    .client
+                                    .call(Command::LayoutAuto {
+                                        mode: AutoLayoutMode::Tile,
+                                    })
+                                    .await?;
+                                app.status = "layout: tile".into();
+                            }
+                            KeyCode::Char('"') => {
+                                let _ = app
+                                    .client
+                                    .call(Command::LayoutAuto {
+                                        mode: AutoLayoutMode::Grid,
+                                    })
+                                    .await?;
+                                app.status = "layout: grid".into();
+                            }
+                            KeyCode::Char('s') => {
+                                let _ = app
+                                    .client
+                                    .call(Command::LayoutAuto {
+                                        mode: AutoLayoutMode::Stack,
+                                    })
+                                    .await?;
+                                app.status = "layout: stack".into();
+                            }
+                            KeyCode::Char('g') => {
+                                let _ = app
+                                    .client
+                                    .call(Command::LayoutAuto {
+                                        mode: AutoLayoutMode::Grid,
+                                    })
+                                    .await?;
+                            }
+                            KeyCode::Char('w') => {
+                                let _ = app
+                                    .client
+                                    .call(Command::LayoutSave {
+                                        name: "default".into(),
+                                    })
+                                    .await?;
+                                app.status = "layout saved as default".into();
+                            }
+                            KeyCode::Char('c') => app.checkpoint_focused().await?,
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break
+                        }
+                        KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.prefix = true;
+                        }
+                        KeyCode::Char('?') | KeyCode::F(1) => app.help = true,
+                        KeyCode::Tab => {
+                            if !app.sessions.is_empty() {
+                                app.focus = (app.focus + 1) % app.sessions.len();
+                            }
+                        }
+                        KeyCode::BackTab => {
+                            if !app.sessions.is_empty() {
+                                app.focus = (app.focus + app.sessions.len() - 1) % app.sessions.len();
+                            }
+                        }
+                        KeyCode::Char('n') => {
+                            app.create_session().await?;
+                        }
+                        KeyCode::Char(c) => {
+                            if let Some(s) = app.sessions.get(app.focus) {
+                                let _ = app
+                                    .client
+                                    .call(Command::SessionWrite {
+                                        id: s.id,
+                                        data: c.to_string(),
+                                    })
+                                    .await?;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if let Some(s) = app.sessions.get(app.focus) {
+                                let _ = app
+                                    .client
+                                    .call(Command::SessionWrite {
+                                        id: s.id,
+                                        data: "\r".into(),
+                                    })
+                                    .await?;
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(s) = app.sessions.get(app.focus) {
+                                let _ = app
+                                    .client
+                                    .call(Command::SessionWrite {
+                                        id: s.id,
+                                        data: "\u{7f}".into(),
+                                    })
+                                    .await?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Mouse(m) => match m.kind {
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        app.context_menu = Some((m.column, m.row));
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        app.context_menu = None;
+                        // Focus pane by rough column split.
+                        if !app.sessions.is_empty() {
+                            let idx = (m.column as usize * app.sessions.len()
+                                / terminal.size()?.width.max(1) as usize)
+                                .min(app.sessions.len() - 1);
+                            app.focus = idx;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        // Drag = reorder via UiAction
+                        if let Some(s) = app.sessions.get(app.focus).cloned() {
+                            let target = (m.column as usize / 20).min(app.sessions.len());
+                            let _ = app
+                                .client
+                                .call(Command::Ui {
+                                    action: UiAction::DragSession {
+                                        session_id: s.id,
+                                        target_index: target,
+                                    },
+                                })
+                                .await?;
+                            app.refresh().await?;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        app.refresh_screens().await?;
+    }
+    Ok(())
+}
+
+impl App {
+    async fn refresh(&mut self) -> Result<()> {
+        match self.client.call(Command::SessionList).await? {
+            CommandResult::SessionList { sessions } => {
+                self.sessions = sessions;
+                if self.focus >= self.sessions.len() {
+                    self.focus = self.sessions.len().saturating_sub(1);
+                }
+                self.screens.resize(self.sessions.len(), String::new());
+            }
+            CommandResult::Error { message } => self.status = message,
+            _ => {}
+        }
+        self.refresh_screens().await
+    }
+
+    async fn refresh_screens(&mut self) -> Result<()> {
+        for (i, s) in self.sessions.iter().enumerate() {
+            if let CommandResult::Screen { text, .. } = self
+                .client
+                .call(Command::SessionReadScreen {
+                    id: s.id,
+                    mode: ScreenMode::Plain,
+                })
+                .await?
+            {
+                if let Some(slot) = self.screens.get_mut(i) {
+                    *slot = text;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn create_session(&mut self) -> Result<()> {
+        let cwd = std::env::current_dir()?.display().to_string();
+        match self
+            .client
+            .call(Command::SessionCreate {
+                cwd,
+                cols: 80,
+                rows: 24,
+                shell: None,
+            })
+            .await?
+        {
+            CommandResult::Session(info) => {
+                self.status = format!("created {}", info.id);
+                self.refresh().await?;
+            }
+            CommandResult::Error { message } => self.status = message,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn checkpoint_focused(&mut self) -> Result<()> {
+        if let Some(s) = self.sessions.get(self.focus) {
+            match self
+                .client
+                .call(Command::CheckpointCreate {
+                    session_id: s.id,
+                    label: "tui".into(),
+                    agent_meta: AgentMeta::default(),
+                })
+                .await?
+            {
+                CommandResult::Checkpoint(c) => self.status = format!("checkpoint {}", c.id),
+                CommandResult::Error { message } => self.status = message,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn kill_focused(&mut self) -> Result<()> {
+        if let Some(s) = self.sessions.get(self.focus).cloned() {
+            let _ = self.client.call(Command::SessionKill { id: s.id }).await?;
+            self.refresh().await?;
+        }
+        Ok(())
+    }
+}
+
+fn ui(f: &mut Frame, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(f.area());
+
+    if app.sessions.is_empty() {
+        let p = Paragraph::new("No sessions. Press n to create, ? for help.")
+            .block(Block::default().borders(Borders::ALL).title("aibterm"));
+        f.render_widget(p, chunks[0]);
+    } else {
+        let n = app.sessions.len();
+        let constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Ratio(1, n as u32)).collect();
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(constraints)
+            .split(chunks[0]);
+        for (i, area) in panes.iter().enumerate() {
+            let title = app
+                .sessions
+                .get(i)
+                .map(|s| {
+                    format!(
+                        "{}{}",
+                        if i == app.focus { "▶ " } else { "" },
+                        &s.id.to_string()[..8]
+                    )
+                })
+                .unwrap_or_default();
+            let border = if i == app.focus {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            let body = app.screens.get(i).cloned().unwrap_or_default();
+            let p = Paragraph::new(body)
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(title)
+                        .border_style(border),
+                );
+            f.render_widget(p, *area);
+        }
+    }
+
+    let status = Paragraph::new(Line::from(vec![
+        Span::styled(" aibterm ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(app.status.clone()),
+        Span::raw("  |  ? help  n new  Tab focus  q quit"),
+    ]));
+    f.render_widget(status, chunks[1]);
+
+    if app.help {
+        draw_help(f);
+    }
+    if let Some((x, y)) = app.context_menu {
+        draw_context_menu(f, x, y);
+    }
+}
+
+fn draw_help(f: &mut Frame) {
+    let area = centered_rect(70, 80, f.area());
+    f.render_widget(Clear, area);
+    let p = Paragraph::new(help_text())
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Help — Esc/? to close")
+                .border_style(Style::default().fg(Color::Yellow)),
+        );
+    f.render_widget(p, area);
+}
+
+fn draw_context_menu(f: &mut Frame, x: u16, y: u16) {
+    let items: Vec<ListItem> = context_menu_items()
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let hint = match i {
+                2 => " [c]",
+                4 => " [k]",
+                7 => " [?]",
+                _ => "",
+            };
+            ListItem::new(format!("{label}{hint}"))
+        })
+        .collect();
+    let width = 28u16;
+    let height = (items.len() as u16 + 2).min(12);
+    let area = Rect {
+        x: x.min(f.area().width.saturating_sub(width)),
+        y: y.min(f.area().height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, area);
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Menu")
+            .border_style(Style::default().fg(Color::Green)),
+    );
+    f.render_widget(list, area);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let popup = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup[1])[1]
+}

@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img">
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#04070f"/>
+      <stop offset="50%" stop-color="#081022"/>
+      <stop offset="100%" stop-color="#040814"/>
+    </linearGradient>
+    <radialGradient id="core-glow" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#00e5ff" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#0284c7" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#050811" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="major-grid" width="96" height="96" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 24 96 M 48 0 L 48 96 M 72 0 L 72 96 M 0 24 L 96 24 M 0 48 L 96 48 M 0 72 L 96 72"
+            fill="none" stroke="#38bdf8" stroke-width="0.5" stroke-opacity="0.08"/>
+      <path d="M 96 0 L 0 0 0 96" fill="none" stroke="#00e5ff" stroke-width="0.9" stroke-opacity="0.18"/>
+      <circle cx="0" cy="0" r="1.5" fill="#00e5ff" fill-opacity="0.35"/>
+    </pattern>
+    <filter id="neon-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#38bdf8"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="420" fill="url(#bg-grad)"/>
+  <rect width="1200" height="420" fill="url(#major-grid)"/>
+  <text x="40" y="48" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="26" font-weight="700">workflow · SSH remote</text>
+  <rect x="60" y="110" width="320" height="200" rx="10" fill="#0b1428" fill-opacity="0.92" stroke="#ffb800" stroke-width="1.5"/>
+<path d="M 60 120 L 60 110 L 70 110" fill="none" stroke="#ffb800" stroke-width="2"/>
+<path d="M 370 110 L 380 110 L 380 120" fill="none" stroke="#ffb800" stroke-width="2"/>
+<path d="M 60 300 L 60 310 L 70 310" fill="none" stroke="#ffb800" stroke-width="2"/>
+<path d="M 370 310 L 380 310 L 380 300" fill="none" stroke="#ffb800" stroke-width="2"/>
+<text x="76" y="138" fill="#ffb800" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="16" font-weight="700">remote host</text>
+<text x="76" y="164" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">aibtermd --listen</text>
+<text x="76" y="186" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">127.0.0.1:7422</text>
+<text x="76" y="208" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">auth.token written</text>
+<text x="76" y="230" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">~/.aibterm/</text>
+  <rect x="440" y="110" width="320" height="200" rx="10" fill="#0b1428" fill-opacity="0.92" stroke="#38bdf8" stroke-width="1.5"/>
+<path d="M 440 120 L 440 110 L 450 110" fill="none" stroke="#38bdf8" stroke-width="2"/>
+<path d="M 750 110 L 760 110 L 760 120" fill="none" stroke="#38bdf8" stroke-width="2"/>
+<path d="M 440 300 L 440 310 L 450 310" fill="none" stroke="#38bdf8" stroke-width="2"/>
+<path d="M 750 310 L 760 310 L 760 300" fill="none" stroke="#38bdf8" stroke-width="2"/>
+<text x="456" y="138" fill="#38bdf8" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="16" font-weight="700">SSH tunnel</text>
+<text x="456" y="164" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">ssh -L 7422:…</text>
+<text x="456" y="186" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">or aibterm remote ssh</text>
+<text x="456" y="208" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">user@host</text>
+<text x="456" y="230" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">local forward only</text>
+  <rect x="820" y="110" width="320" height="200" rx="10" fill="#0b1428" fill-opacity="0.92" stroke="#00ff9d" stroke-width="1.5"/>
+<path d="M 820 120 L 820 110 L 830 110" fill="none" stroke="#00ff9d" stroke-width="2"/>
+<path d="M 1130 110 L 1140 110 L 1140 120" fill="none" stroke="#00ff9d" stroke-width="2"/>
+<path d="M 820 300 L 820 310 L 830 310" fill="none" stroke="#00ff9d" stroke-width="2"/>
+<path d="M 1130 310 L 1140 310 L 1140 300" fill="none" stroke="#00ff9d" stroke-width="2"/>
+<text x="836" y="138" fill="#00ff9d" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="16" font-weight="700">local client</text>
+<text x="836" y="164" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">AIBTERM_TCP=…</text>
+<text x="836" y="186" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">AIBTERM_TOKEN=…</text>
+<text x="836" y="208" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">aibterm status</text>
+<text x="836" y="230" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">CLI / TUI / MCP</text>
+  <line x1="380" y1="210" x2="440" y2="210" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="760" y1="210" x2="820" y2="210" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="60" y="360" fill="#94a3b8" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="14">TCP requires auth token · Unix socket remains local-user only (0600)</text>
+
+</svg>

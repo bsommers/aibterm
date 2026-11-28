@@ -1,0 +1,144 @@
+//! Portable PTY wrapper (macOS/Linux first).
+
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PtyError {
+    #[error("pty: {0}")]
+    Message(String),
+}
+
+pub type PtyResult<T> = Result<T, PtyError>;
+
+pub struct PtySession {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    reader: Arc<Mutex<Box<dyn Read + Send>>>,
+    pub cols: u16,
+    pub rows: u16,
+    pub cwd: String,
+    pub argv: Vec<String>,
+}
+
+impl PtySession {
+    pub fn spawn(
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        env: &[(String, String)],
+    ) -> PtyResult<Self> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Message(e.to_string()))?;
+
+        let mut cmd = CommandBuilder::new(program);
+        cmd.cwd(cwd);
+        for a in args {
+            cmd.arg(a);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| PtyError::Message(e.to_string()))?;
+
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| PtyError::Message(e.to_string()))?;
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| PtyError::Message(e.to_string()))?;
+
+        let mut argv = vec![program.to_string()];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+
+        Ok(Self {
+            master: pair.master,
+            child,
+            writer: Arc::new(Mutex::new(writer)),
+            reader: Arc::new(Mutex::new(reader)),
+            cols,
+            rows,
+            cwd: cwd.display().to_string(),
+            argv,
+        })
+    }
+
+    pub fn spawn_shell(cwd: &Path, shell: Option<&str>, cols: u16, rows: u16) -> PtyResult<Self> {
+        let shell = shell
+            .map(str::to_string)
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/zsh".into());
+        Self::spawn(cwd, &shell, &["-l"], cols, rows, &[])
+    }
+
+    pub fn write_all(&self, data: &[u8]) -> PtyResult<()> {
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| PtyError::Message("writer lock".into()))?;
+        w.write_all(data)
+            .map_err(|e| PtyError::Message(e.to_string()))?;
+        w.flush().map_err(|e| PtyError::Message(e.to_string()))
+    }
+
+    pub fn try_read(&self, buf: &mut [u8]) -> PtyResult<usize> {
+        let mut r = self
+            .reader
+            .lock()
+            .map_err(|_| PtyError::Message("reader lock".into()))?;
+        match r.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+            Err(e) => Err(PtyError::Message(e.to_string())),
+        }
+    }
+
+    pub fn reader_handle(&self) -> Arc<Mutex<Box<dyn Read + Send>>> {
+        self.reader.clone()
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> PtyResult<()> {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Message(e.to_string()))?;
+        self.cols = cols;
+        self.rows = rows;
+        Ok(())
+    }
+
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn kill(&mut self) -> PtyResult<()> {
+        self.child
+            .kill()
+            .map_err(|e| PtyError::Message(e.to_string()))
+    }
+}

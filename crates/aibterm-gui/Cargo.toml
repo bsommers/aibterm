@@ -1,0 +1,20 @@
+[package]
+name = "aibterm-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "aibterm egui client (menus, drag/drop)"
+
+[[bin]]
+name = "aibterm-gui"
+path = "src/main.rs"
+
+[dependencies]
+aibterm-client = { workspace = true }
+aibterm-core = { workspace = true }
+anyhow = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }

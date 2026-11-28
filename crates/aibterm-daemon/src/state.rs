@@ -1,0 +1,413 @@
+use crate::checkpoint::{base64_decode, CheckpointStore};
+use crate::mailbox::Mailbox;
+use crate::session::Session;
+use aibterm_core::*;
+use aibterm_harness::Registry;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub struct DaemonState {
+    pub sessions: HashMap<SessionId, Session>,
+    pub layout: LayoutSpec,
+    pub mailbox: Mailbox,
+    pub checkpoints: CheckpointStore,
+    pub harnesses: Registry,
+    pub started: Instant,
+    pub socket_display: String,
+    pub tcp_listen: Option<String>,
+    pub auth_token: Option<String>,
+}
+
+impl DaemonState {
+    pub fn new(socket_display: String, tcp_listen: Option<String>, auth_token: Option<String>) -> anyhow::Result<Self> {
+        ensure_data_dirs()?;
+        Ok(Self {
+            sessions: HashMap::new(),
+            layout: LayoutSpec::default(),
+            mailbox: Mailbox::new()?,
+            checkpoints: CheckpointStore::new()?,
+            harnesses: Registry::new(),
+            started: Instant::now(),
+            socket_display,
+            tcp_listen,
+            auth_token,
+        })
+    }
+
+    pub fn check_auth(&self, auth: &Option<String>) -> Result<(), AibError> {
+        match &self.auth_token {
+            None => Ok(()),
+            Some(expected) => {
+                if auth.as_deref() == Some(expected.as_str()) {
+                    Ok(())
+                } else {
+                    Err(AibError::AuthFailed)
+                }
+            }
+        }
+    }
+
+    pub fn dispatch(&mut self, cmd: Command) -> CommandResult {
+        match self.dispatch_inner(cmd) {
+            Ok(r) => r,
+            Err(e) => CommandResult::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    fn dispatch_inner(&mut self, cmd: Command) -> Result<CommandResult, AibError> {
+        Ok(match cmd {
+            Command::DaemonStatus => CommandResult::DaemonStatus(DaemonStatus {
+                version: VERSION.to_string(),
+                pid: std::process::id(),
+                socket: self.socket_display.clone(),
+                tcp_listen: self.tcp_listen.clone(),
+                session_count: self.sessions.len(),
+                uptime_secs: self.started.elapsed().as_secs(),
+            }),
+            Command::Help => CommandResult::Help {
+                text: help_text(),
+            },
+            Command::SessionCreate {
+                cwd,
+                cols,
+                rows,
+                shell,
+            } => {
+                let cwd_path = PathBuf::from(&cwd);
+                let shell_name = shell.as_deref();
+                let program = shell_name
+                    .map(str::to_string)
+                    .or_else(|| std::env::var("SHELL").ok())
+                    .unwrap_or_else(|| "/bin/zsh".into());
+                let sess = Session::spawn(
+                    &cwd_path,
+                    &program,
+                    &["-l"],
+                    cols,
+                    rows,
+                    &[],
+                    Some(HarnessKind::Shell),
+                )
+                .map_err(|e| AibError::msg(e.to_string()))?;
+                let info = sess.info();
+                let id = sess.id;
+                self.sessions.insert(id, sess);
+                if self.layout.session_ids().is_empty() {
+                    self.layout = LayoutSpec::single_pane(id);
+                }
+                CommandResult::Session(info)
+            }
+            Command::SessionList => {
+                let mut sessions: Vec<_> = self.sessions.values().map(|s| s.info()).collect();
+                sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                CommandResult::SessionList { sessions }
+            }
+            Command::SessionAttach { id } => {
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                CommandResult::Session(s.info())
+            }
+            Command::SessionKill { id } => {
+                let mut s = self
+                    .sessions
+                    .remove(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.kill();
+                CommandResult::Empty
+            }
+            Command::SessionWrite { id, data } => {
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.write_bytes(data.as_bytes())
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Empty
+            }
+            Command::SessionWriteBytes { id, data_b64 } => {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data_b64)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.write_bytes(&bytes)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Empty
+            }
+            Command::SessionReadScreen { id, mode: _ } => {
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                let (text, cols, rows) = s.screen_text();
+                CommandResult::Screen {
+                    id,
+                    text,
+                    cols,
+                    rows,
+                }
+            }
+            Command::SessionResize { id, cols, rows } => {
+                let s = self
+                    .sessions
+                    .get_mut(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.resize(cols, rows)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Empty
+            }
+            Command::LayoutApply { layout } => {
+                self.layout = layout.clone();
+                CommandResult::Layout(layout)
+            }
+            Command::LayoutSave { name } => {
+                let mut layout = self.layout.clone();
+                layout.name = Some(name.clone());
+                let path = layouts_dir().join(format!("{name}.json"));
+                std::fs::create_dir_all(layouts_dir())
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                std::fs::write(
+                    &path,
+                    serde_json::to_vec_pretty(&layout).map_err(|e| AibError::msg(e.to_string()))?,
+                )
+                .map_err(|e| AibError::msg(e.to_string()))?;
+                self.layout = layout.clone();
+                CommandResult::Layout(layout)
+            }
+            Command::LayoutLoad { name } => {
+                let path = layouts_dir().join(format!("{name}.json"));
+                let data = std::fs::read(&path)
+                    .map_err(|_| AibError::LayoutNotFound(name))?;
+                let layout: LayoutSpec =
+                    serde_json::from_slice(&data).map_err(|e| AibError::msg(e.to_string()))?;
+                self.layout = layout.clone();
+                CommandResult::Layout(layout)
+            }
+            Command::LayoutAuto { mode } => {
+                let ids: Vec<_> = self.sessions.keys().copied().collect();
+                let layout = auto_layout(mode, &ids);
+                self.layout = layout.clone();
+                CommandResult::Layout(layout)
+            }
+            Command::LayoutGet => CommandResult::Layout(self.layout.clone()),
+            Command::CheckpointCreate {
+                session_id,
+                label,
+                agent_meta,
+            } => {
+                let s = self
+                    .sessions
+                    .get(&session_id)
+                    .ok_or_else(|| AibError::SessionNotFound(session_id.to_string()))?;
+                let snap = s
+                    .snapshot_bytes()
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                let (text, cols, rows) = s.screen_text();
+                let info = self
+                    .checkpoints
+                    .create(
+                        session_id,
+                        label,
+                        agent_meta,
+                        s.cwd.clone(),
+                        s.argv.clone(),
+                        s.env.clone(),
+                        cols,
+                        rows,
+                        text,
+                        snap,
+                    )
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Checkpoint(info)
+            }
+            Command::CheckpointList { session_id } => {
+                let checkpoints = self
+                    .checkpoints
+                    .list(session_id)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::CheckpointList { checkpoints }
+            }
+            Command::CheckpointRestore { checkpoint_id } => {
+                let rec = self
+                    .checkpoints
+                    .load(checkpoint_id)
+                    .map_err(|_| AibError::CheckpointNotFound(checkpoint_id.to_string()))?;
+                let _vt_bytes = base64_decode(&rec.vt_snapshot_b64)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                // Relaunch process; VT snapshot is retained on disk for future
+                // cold-attach viewers. Fresh PTY gets a banner with screen dump.
+                let program = rec
+                    .argv
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "/bin/zsh".into());
+                let args: Vec<&str> = rec.argv.iter().skip(1).map(|s| s.as_str()).collect();
+                let sess = Session::spawn(
+                    PathBuf::from(&rec.cwd).as_path(),
+                    &program,
+                    &args,
+                    rec.cols,
+                    rec.rows,
+                    &rec.env,
+                    rec.info.agent_meta.harness.clone(),
+                )
+                .map_err(|e| AibError::msg(e.to_string()))?;
+                let banner = format!(
+                    "\r\n# aibterm restored checkpoint {}\r\n# label: {}\r\n",
+                    rec.info.id, rec.info.label
+                );
+                let _ = sess.write_bytes(banner.as_bytes());
+                // Echo prior screen as comment-ish context for the agent.
+                for line in rec.screen_text.lines().take(40) {
+                    let _ = sess.write_bytes(format!("# | {line}\r\n").as_bytes());
+                }
+                let info = sess.info();
+                let id = sess.id;
+                self.sessions.insert(id, sess);
+                self.layout = LayoutSpec::single_pane(id);
+                CommandResult::Session(info)
+            }
+            Command::MailboxSend { to, msg } => {
+                let env = self
+                    .mailbox
+                    .send(to, msg)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Mail(env)
+            }
+            Command::MailboxRecv { agent, wait_ms } => {
+                if let Some(msg) = self.mailbox.recv(&agent) {
+                    return Ok(CommandResult::Mail(msg));
+                }
+                if wait_ms.unwrap_or(0) > 0 {
+                    // Best-effort short poll (daemon is single-threaded per connection
+                    // but shared state is mutex'd at server layer).
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        wait_ms.unwrap_or(0).min(500),
+                    ));
+                    if let Some(msg) = self.mailbox.recv(&agent) {
+                        return Ok(CommandResult::Mail(msg));
+                    }
+                }
+                CommandResult::MailEmpty
+            }
+            Command::HarnessSpawn { kind, opts } => {
+                let (program, args, cwd) = self
+                    .harnesses
+                    .resolve_spawn(&kind, &opts)
+                    .map_err(AibError::HarnessUnavailable)?;
+                let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                let cols = opts.cols.unwrap_or(80);
+                let rows = opts.rows.unwrap_or(24);
+                let sess = Session::spawn(
+                    &cwd,
+                    &program.display().to_string(),
+                    &arg_refs,
+                    cols,
+                    rows,
+                    &opts.env,
+                    Some(kind),
+                )
+                .map_err(|e| AibError::msg(e.to_string()))?;
+                let info = sess.info();
+                let id = sess.id;
+                self.sessions.insert(id, sess);
+                CommandResult::Session(info)
+            }
+            Command::HarnessSignal { id, signal } => {
+                let s = self
+                    .sessions
+                    .get_mut(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                match signal {
+                    HarnessSignal::Pause => {
+                        // Soft pause: stop accepting writes by marking — send Ctrl-Z
+                        let _ = s.write_bytes(&[0x1a]);
+                    }
+                    HarnessSignal::Resume => {
+                        let _ = s.write_bytes(b"fg\n");
+                    }
+                    HarnessSignal::Restart => {
+                        let harness = s.harness.clone().unwrap_or(HarnessKind::Shell);
+                        let cwd = s.cwd.clone();
+                        let cols = s.cols;
+                        let rows = s.rows;
+                        s.kill();
+                        self.sessions.remove(&id);
+                        let opts = HarnessOpts {
+                            cwd: Some(cwd),
+                            cols: Some(cols),
+                            rows: Some(rows),
+                            ..Default::default()
+                        };
+                        let (program, args, cwd) = self
+                            .harnesses
+                            .resolve_spawn(&harness, &opts)
+                            .map_err(AibError::HarnessUnavailable)?;
+                        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                        let sess = Session::spawn(
+                            &cwd,
+                            &program.display().to_string(),
+                            &arg_refs,
+                            cols,
+                            rows,
+                            &[],
+                            Some(harness),
+                        )
+                        .map_err(|e| AibError::msg(e.to_string()))?;
+                        let info = sess.info();
+                        let new_id = sess.id;
+                        self.sessions.insert(new_id, sess);
+                        return Ok(CommandResult::Session(info));
+                    }
+                }
+                CommandResult::Empty
+            }
+            Command::HarnessList => CommandResult::HarnessList {
+                harnesses: self.harnesses.list(),
+            },
+            Command::Ui { action } => match action {
+                UiAction::ShowHelp => CommandResult::Help {
+                    text: help_text(),
+                },
+                UiAction::ContextMenu { .. } => CommandResult::UiAck {
+                    detail: context_menu_items().join("|"),
+                },
+                UiAction::DragSession {
+                    session_id,
+                    target_index,
+                } => {
+                    // Reorder session list into a stack layout with focus.
+                    let mut ids: Vec<_> = self.sessions.keys().copied().collect();
+                    if let Some(pos) = ids.iter().position(|x| *x == session_id) {
+                        let id = ids.remove(pos);
+                        let idx = target_index.min(ids.len());
+                        ids.insert(idx, id);
+                        self.layout = auto_layout(AutoLayoutMode::Stack, &ids);
+                        self.layout.focused = Some(session_id);
+                    }
+                    CommandResult::Layout(self.layout.clone())
+                }
+                UiAction::DropPaths { session_id, paths } => {
+                    let s = self
+                        .sessions
+                        .get(&session_id)
+                        .ok_or_else(|| AibError::SessionNotFound(session_id.to_string()))?;
+                    let joined = paths.join(" ");
+                    s.write_bytes(joined.as_bytes())
+                        .map_err(|e| AibError::msg(e.to_string()))?;
+                    CommandResult::UiAck {
+                        detail: format!("dropped {} path(s)", paths.len()),
+                    }
+                }
+            },
+        })
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "aibterm-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PTY spawn and I/O for aibterm"
+
+[dependencies]
+anyhow = { workspace = true }
+portable-pty = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

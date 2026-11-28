@@ -1,0 +1,17 @@
+//! Shared types, commands, layout IR, and framing for aibterm.
+
+mod command;
+mod error;
+mod help;
+mod ids;
+mod layout;
+mod paths;
+mod protocol;
+
+pub use command::*;
+pub use error::*;
+pub use help::*;
+pub use ids::*;
+pub use layout::*;
+pub use paths::*;
+pub use protocol::*;

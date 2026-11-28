@@ -1,0 +1,11 @@
+[package]
+name = "aibterm-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "AI coding agent harness adapters for aibterm"
+
+[dependencies]
+aibterm-core = { workspace = true }
+which = { workspace = true }
