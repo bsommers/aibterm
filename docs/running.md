@@ -8,14 +8,32 @@
 - macOS or Linux
 - Optional: ImageMagick/`rsvg-convert` for `scripts/render-graphics.py`
 
-## Build
+## Install
+
+```bash
+./scripts/install.sh --local          # default: ~/.local/bin + ~/.local/share/aibterm
+./scripts/install.sh --prefix "$HOME/opt/aibterm"
+# sudo ./scripts/install.sh --global
+./scripts/install.sh --uninstall --local
+```
+
+Then:
+
+```bash
+export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
+aibterm init
+aibterm doctor
+aibterm guide
+```
+
+## Build (from source)
 
 ```bash
 cargo build --workspace
 cargo build -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui
 ```
 
-Binaries land in `target/debug/`: `aibtermd`, `aibterm`, `aibterm-tui`, `aibterm-mcp`, `aibterm-gui`.
+Binaries land in `target/debug/` (or `target/release/` via the installer).
 
 ## Start the daemon
 
@@ -40,7 +58,7 @@ cargo run -p aibterm-daemon
 ## CLI reference
 
 ```text
-aibterm help
+aibterm help | guide | init [--force] | doctor
 aibterm status
 aibterm daemon start [--listen ADDR]
 aibterm session create [--cwd PATH] [--cols N] [--rows N] [--shell BIN]
@@ -67,10 +85,11 @@ aibterm tui | gui
 | 1 | Runtime / protocol error |
 | 2 | Usage / clap parse error (where applicable) |
 
-## Verify
+## Verify / local CI
 
 ```bash
 ./scripts/verify.sh --quick
+./scripts/ci-local.sh
 ./scripts/verify.sh --only integration:daemon_roundtrip
 cargo clippy --workspace --all-targets -- -D warnings
 ```

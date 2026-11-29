@@ -27,6 +27,19 @@ struct Cli {
 enum Commands {
     /// Print help (same as built-in help screen)
     Help,
+    /// Initialize ~/.aibterm data directories (idempotent)
+    Init {
+        /// Overwrite marker / recreate dirs aggressively
+        #[arg(long)]
+        force: bool,
+        /// Non-interactive (CI/agents)
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Verify binaries, data dirs, and daemon reachability
+    Doctor,
+    /// Print install → init → verify → run workflow guide
+    Guide,
     /// Daemon helpers
     Daemon {
         #[command(subcommand)]
@@ -174,6 +187,12 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Commands::Help => {
             println!("{}", help_text());
+            Ok(())
+        }
+        Commands::Init { force, yes: _yes } => cmd_init(force),
+        Commands::Doctor => cmd_doctor(opts).await,
+        Commands::Guide => {
+            print_guide();
             Ok(())
         }
         Commands::Daemon { action } => match action {
@@ -349,4 +368,150 @@ fn print_result(r: CommandResult) -> Result<()> {
         other => println!("{}", serde_json::to_string_pretty(&other)?),
     }
     Ok(())
+}
+
+fn next_steps(lines: &[&str]) {
+    eprintln!("Next steps:");
+    for (i, line) in lines.iter().enumerate() {
+        eprintln!("  {}. {line}", i + 1);
+    }
+}
+
+fn cmd_init(force: bool) -> Result<()> {
+    let dir = data_dir();
+    let marker = dir.join(".aibterm-initialized");
+    if marker.exists() && !force {
+        println!("Already initialized: {}", dir.display());
+        next_steps(&[
+            "aibterm doctor               # verify environment",
+            "aibterm daemon start         # start aibtermd",
+            "aibterm session create       # create first session",
+        ]);
+        return Ok(());
+    }
+    ensure_data_dirs()?;
+    std::fs::write(
+        &marker,
+        format!("initialized_at={}\n", chrono::Utc::now().to_rfc3339()),
+    )?;
+    println!("Initialized aibterm data dir: {}", dir.display());
+    println!("  layouts:     {}", layouts_dir().display());
+    println!("  checkpoints: {}", checkpoints_dir().display());
+    println!("  mail:        {}", mail_dir().display());
+    println!("  socket:      {}", socket_path().display());
+    next_steps(&[
+        "aibterm doctor               # verify environment",
+        "aibterm daemon start         # start aibtermd",
+        "aibterm session create       # create first session",
+    ]);
+    Ok(())
+}
+
+async fn cmd_doctor(opts: ConnectOpts) -> Result<()> {
+    let mut ok = true;
+    let check = |label: &str, good: bool, remedy: &str| {
+        if good {
+            println!("OK   {label}");
+        } else {
+            println!("FAIL {label}");
+            eprintln!("  → {remedy}");
+        }
+    };
+
+    for bin in ["aibterm", "aibtermd", "aibterm-tui", "aibterm-gui", "aibterm-mcp"] {
+        let found = which::which(bin).is_ok();
+        if !found {
+            ok = false;
+        }
+        check(
+            &format!("binary on PATH: {bin}"),
+            found,
+            "run ./scripts/install.sh --local && export PATH=\"$HOME/.local/bin:$PATH\"",
+        );
+    }
+
+    let dirs_ok = data_dir().is_dir() && layouts_dir().is_dir();
+    if !dirs_ok {
+        ok = false;
+    }
+    check(
+        &format!("data dirs under {}", data_dir().display()),
+        dirs_ok,
+        "aibterm init",
+    );
+
+    match Client::connect(opts).await {
+        Ok(mut client) => match client.call(Command::DaemonStatus).await {
+            Ok(CommandResult::DaemonStatus(s)) => {
+                check(
+                    &format!("daemon reachable (pid {}, {} sessions)", s.pid, s.session_count),
+                    true,
+                    "",
+                );
+            }
+            Ok(other) => {
+                ok = false;
+                check(
+                    "daemon reachable",
+                    false,
+                    &format!("unexpected response: {other:?}"),
+                );
+            }
+            Err(e) => {
+                ok = false;
+                check("daemon reachable", false, &format!("{e:#}; start with: aibterm daemon start"));
+            }
+        },
+        Err(e) => {
+            ok = false;
+            check(
+                "daemon reachable",
+                false,
+                &format!("{e:#}; start with: aibterm daemon start"),
+            );
+        }
+    }
+
+    if ok {
+        println!("doctor: all checks passed");
+        next_steps(&[
+            "aibterm session create",
+            "aibterm tui   # or: aibterm gui",
+            "aibterm guide",
+        ]);
+        Ok(())
+    } else {
+        bail!("doctor: one or more checks failed");
+    }
+}
+
+fn print_guide() {
+    println!(
+        r#"aibterm workflow guide
+======================
+
+1. Install
+   ./scripts/install.sh --local
+   export PATH="$HOME/.local/bin:$PATH"
+
+2. Initialize
+   aibterm init
+   aibterm doctor
+
+3. Run
+   aibterm daemon start
+   aibterm session create
+   aibterm session write <id> "echo hi\n"
+   aibterm session screen <id>
+   aibterm tui          # or: aibterm gui
+   aibterm-mcp          # MCP stdio for agents
+
+4. Verify
+   ./scripts/verify.sh --quick
+   ./scripts/ci-local.sh
+
+5. Docs
+   README.md · docs/README.md · docs/index.html · AGENTS.md
+"#
+    );
 }

@@ -18,16 +18,24 @@
 ## Quickstart (macOS/Linux)
 
 ```bash
-cargo build --workspace
-cargo run -p aibterm-daemon
-# other terminal:
-cargo run -p aibterm-cli -- session create
-cargo run -p aibterm-cli -- status
-cargo run -p aibterm-tui
-cargo run -p aibterm-gui   # right-click menus, drag/drop
+./scripts/install.sh --local
+export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
+aibterm init
+aibterm doctor
+aibterm daemon start
+aibterm session create
+aibterm tui          # or: aibterm gui  (Phase 1.5 egui+wgpu)
 ```
 
-Help: `aibterm help` or `?` / F1 in the TUI, Help menu in the GUI.
+From a checkout without installing:
+
+```bash
+cargo build --workspace
+cargo run -p aibterm-daemon
+cargo run -p aibterm-cli -- session create
+```
+
+Help: `aibterm help` / `aibterm guide`, or `?` / F1 in the TUI/GUI.
 
 SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@host`.
 
@@ -56,14 +64,15 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 | `scripts/verify.sh` | Hierarchical verify runner |
 | `scripts/render-graphics.py` | Deterministic SVG/PNG generator |
 
-## Verify
+## Verify / local CI
 
 ```bash
 ./scripts/verify.sh --quick
+./scripts/ci-local.sh          # full local gate before push
 python3 scripts/render-graphics.py
 ```
 
-**Status:** Phase 1 complete on macOS/Linux (`./scripts/verify.sh --quick` green).
+**Status:** Phase 1.5 (egui+wgpu GUI) on macOS/Linux; `./scripts/ci-local.sh` is the push gate.
 
 ## License
 

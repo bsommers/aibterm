@@ -6,8 +6,12 @@ SURFACES
   aibtermd          Session daemon (Unix socket; optional TCP for SSH)
   aibterm           CLI client
   aibterm tui       Terminal UI
-  aibterm gui       GUI (right-click menus, drag/drop)
+  aibterm gui       GUI egui+wgpu (menus, DnD, write bar)
   aibterm mcp       MCP stdio server for coding agents
+
+ONBOARDING
+  ./scripts/install.sh --local
+  aibterm init | doctor | guide
 
 KEYS (TUI)
   ? / F1            Help overlay
@@ -21,8 +25,14 @@ KEYS (TUI)
   Ctrl-b then w     Save layout as "default"
   Ctrl-b then c     Checkpoint focused session
   Right-click       Context menu (when mouse enabled)
-  Drag pane title   Reorder / retarget pane (GUI)
-  Drop files        Paste paths into focused session (GUI)
+
+KEYS (GUI)
+  ? / F1            Help window
+  ⌘N / Ctrl-N       New shell
+  Enter             Send write-bar line to focused session
+  Drag chips        Reorder panes
+  Drop files        Paste paths into focused session
+  Right-click       Context menu
 
 REMOTE / SSH
   Local socket:     $AIBTERM_SOCK or ~/.aibterm/aibtermd.sock
@@ -32,6 +42,7 @@ REMOTE / SSH
   One-shot:         aibterm remote ssh user@host -- status
 
 CLI EXAMPLES
+  aibterm init && aibterm doctor
   aibterm daemon start
   aibterm session create
   aibterm session list

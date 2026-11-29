@@ -7,9 +7,13 @@ Human docs: [README.md](README.md) · [docs/](docs/README.md) · [Pages showcase
 ## Start
 
 ```bash
-cargo run -p aibterm-daemon          # Unix socket ~/.aibterm/aibtermd.sock
+# preferred after ./scripts/install.sh --local
+aibterm init && aibterm doctor
+aibterm daemon start                 # Unix socket ~/.aibterm/aibtermd.sock
+# or from checkout:
+cargo run -p aibterm-daemon
 # remote-capable:
-cargo run -p aibterm-daemon -- --listen 127.0.0.1:7422
+aibtermd --listen 127.0.0.1:7422
 # token written to ~/.aibterm/auth.token
 ```
 

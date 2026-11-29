@@ -13,22 +13,19 @@
 ```bash
 git clone https://github.com/bsommers/aibterm.git
 cd aibterm
-cargo build --workspace
-cargo run -p aibterm-daemon
-```
-
-In another terminal:
-
-```bash
-cargo run -p aibterm-cli -- help
-cargo run -p aibterm-cli -- status
-cargo run -p aibterm-cli -- session create
+./scripts/install.sh --local
+export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
+aibterm init
+aibterm doctor
+aibterm daemon start
+aibterm session create
+aibterm gui    # Phase 1.5 egui+wgpu
 ```
 
 ## First verify
 
 ```bash
-./scripts/verify.sh --quick
+./scripts/ci-local.sh
 ```
 
 ## Next
