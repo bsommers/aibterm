@@ -41,18 +41,14 @@ async fn main() -> Result<()> {
 
     ensure_data_dirs()?;
     let sock = args.socket.unwrap_or_else(socket_path);
+    // Refuse to start if another daemon owns this socket (never steal it).
+    let _singleton = server::acquire_singleton(&sock)?;
 
     let auth = if args.listen.is_some() {
         let token = args.auth_token.clone().unwrap_or_else(|| {
             let t = uuid::Uuid::new_v4().to_string();
-            let _ = std::fs::write(auth_token_path(), &t);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    auth_token_path(),
-                    std::fs::Permissions::from_mode(0o600),
-                );
+            if let Err(e) = aibterm_core::atomic_write(&auth_token_path(), t.as_bytes()) {
+                tracing::error!("could not write auth token: {e}");
             }
             tracing::info!("wrote auth token to {}", auth_token_path().display());
             t
@@ -68,14 +64,40 @@ async fn main() -> Result<()> {
         auth,
     )?));
 
+    let conns = server::new_conns();
     if let Some(addr) = args.listen.clone() {
         let st = state.clone();
+        let c = conns.clone();
         tokio::spawn(async move {
-            if let Err(e) = server::serve_tcp(&addr, st).await {
+            if let Err(e) = server::serve_tcp(&addr, st, c).await {
                 tracing::error!("tcp server: {e:#}");
             }
         });
     }
 
-    server::serve_unix(&sock, state).await
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut term = signal(SignalKind::terminate()).expect("sigterm handler");
+            let mut int = signal(SignalKind::interrupt()).expect("sigint handler");
+            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+
+    let result = tokio::select! {
+        r = server::serve_unix(&sock, state.clone(), conns) => r,
+        _ = shutdown => {
+            tracing::info!("shutdown signal received");
+            Ok(())
+        }
+    };
+    // Graceful exit: stop sessions (Drop kills PTYs) and remove the socket.
+    state.lock().await.sessions.clear();
+    let _ = std::fs::remove_file(&sock);
+    result
 }

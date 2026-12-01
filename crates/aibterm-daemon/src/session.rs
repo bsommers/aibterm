@@ -143,7 +143,7 @@ impl Session {
     }
 
     pub fn info(&self) -> SessionInfo {
-        let g = self.screen.lock().unwrap();
+        let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
         SessionInfo {
             id: self.id,
             title: g.title.clone(),
@@ -213,12 +213,12 @@ impl Session {
     }
 
     pub fn screen_text(&self) -> (String, u16, u16) {
-        let g = self.screen.lock().unwrap();
+        let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
         (g.text.clone(), g.cols, g.rows)
     }
 
     pub fn screen_state(&self) -> (String, u16, u16, u16, u16, bool, u64) {
-        let g = self.screen.lock().unwrap();
+        let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
         (
             g.text.clone(),
             g.cols,
@@ -231,7 +231,7 @@ impl Session {
     }
 
     pub fn screen_state_full(&self) -> (String, u16, u16, u16, u16, bool, StyledScreen, u64) {
-        let g = self.screen.lock().unwrap();
+        let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
         (
             g.text.clone(),
             g.cols,

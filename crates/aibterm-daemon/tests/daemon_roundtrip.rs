@@ -408,3 +408,112 @@ async fn vim_escape_and_exit() {
 
     let _ = client.call(Command::SessionKill { id }).await;
 }
+
+// ---- Phase 0 hardening tests ----
+
+async fn connect(g: &DaemonGuard) -> Client {
+    Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    })
+    .await
+    .expect("connect")
+}
+
+#[tokio::test]
+async fn layout_names_reject_traversal() {
+    let guard = start_daemon();
+    let mut client = connect(&guard).await;
+    for bad in ["../../evil", "/abs/path", "a/b", ".hidden", ""] {
+        let r = client
+            .call(Command::LayoutSave { name: bad.into() })
+            .await
+            .unwrap();
+        assert!(matches!(r, CommandResult::Error { .. }), "save {bad:?}: {r:?}");
+        let r = client
+            .call(Command::LayoutLoad { name: bad.into() })
+            .await
+            .unwrap();
+        assert!(matches!(r, CommandResult::Error { .. }), "load {bad:?}: {r:?}");
+    }
+    let r = client
+        .call(Command::LayoutSave { name: "good-1".into() })
+        .await
+        .unwrap();
+    assert!(matches!(r, CommandResult::Layout(_)), "{r:?}");
+}
+
+#[tokio::test]
+async fn oversized_line_closes_connection_but_daemon_survives() {
+    use tokio::io::AsyncWriteExt;
+    let guard = start_daemon();
+    let mut raw = tokio::net::UnixStream::connect(&guard.sock).await.unwrap();
+    let chunk = vec![b'x'; 256 * 1024];
+    // 2 MiB with no newline: exceeds MAX_LINE_BYTES.
+    for _ in 0..8 {
+        if raw.write_all(&chunk).await.is_err() {
+            break;
+        }
+    }
+    drop(raw);
+    let mut client = connect(&guard).await;
+    let r = client.call(Command::DaemonStatus).await.unwrap();
+    assert!(matches!(r, CommandResult::DaemonStatus(_)));
+}
+
+#[test]
+fn second_daemon_on_same_socket_refuses_and_first_survives() {
+    let guard = start_daemon();
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let status = ProcessCommand::new(bin)
+        .env("AIBTERM_HOME", guard._home.path())
+        .env("AIBTERM_SOCK", &guard.sock)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run second daemon");
+    assert!(!status.success(), "second daemon must exit non-zero");
+    assert!(guard.sock.exists(), "first daemon's socket must remain");
+}
+
+#[tokio::test]
+async fn corrupt_checkpoint_does_not_break_listing() {
+    let guard = start_daemon();
+    let mut client = connect(&guard).await;
+    std::fs::write(guard._home.path().join("checkpoints/junk.json"), b"{truncated").unwrap();
+    let r = client
+        .call(Command::CheckpointList { session_id: None })
+        .await
+        .unwrap();
+    assert!(matches!(r, CommandResult::CheckpointList { .. }), "{r:?}");
+}
+
+#[tokio::test]
+async fn wrong_protocol_version_is_rejected() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let guard = start_daemon();
+    let raw = tokio::net::UnixStream::connect(&guard.sock).await.unwrap();
+    let (r, mut w) = raw.into_split();
+    let req = Request { v: 999, id: 7, auth: None, cmd: Command::DaemonStatus };
+    w.write_all(&encode_line(&req).unwrap()).await.unwrap();
+    let mut line = String::new();
+    BufReader::new(r).read_line(&mut line).await.unwrap();
+    assert!(line.contains("unsupported protocol version"), "{line}");
+}
+
+#[tokio::test]
+async fn sigterm_removes_socket() {
+    let mut guard = start_daemon();
+    let pid = guard.child.id() as i32;
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    for _ in 0..50 {
+        if !guard.sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!guard.sock.exists(), "socket should be removed on SIGTERM");
+    let _ = guard.child.wait();
+}

@@ -111,10 +111,37 @@ impl LayoutSpec {
         }
     }
 
+    /// Replace `old` with `new` in place, preserving the pane's position.
+    /// Returns false if `old` is not in the layout.
+    pub fn replace_session(&mut self, old: SessionId, new: SessionId) -> bool {
+        let found = replace_in_node(&mut self.root, old, new);
+        if found && self.focused == Some(old) {
+            self.focused = Some(new);
+        }
+        found
+    }
+
     /// Focus `id` and activate any enclosing `Stack` branch containing it.
     pub fn focus_session(&mut self, id: SessionId) {
         self.focused = Some(id);
         activate_stack_branch(&mut self.root, id);
+    }
+}
+
+fn replace_in_node(node: &mut LayoutNode, old: SessionId, new: SessionId) -> bool {
+    match node {
+        LayoutNode::Pane { session_id } => {
+            if *session_id == Some(old) {
+                *session_id = Some(new);
+                true
+            } else {
+                false
+            }
+        }
+        LayoutNode::Split { children, .. } => {
+            replace_in_node(&mut children.0, old, new) || replace_in_node(&mut children.1, old, new)
+        }
+        LayoutNode::Stack { panes, .. } => panes.iter_mut().any(|p| replace_in_node(p, old, new)),
     }
 }
 
@@ -183,13 +210,28 @@ fn prune_node(node: &mut LayoutNode, target: SessionId) -> bool {
             }
         }
         LayoutNode::Stack { panes, active } => {
-            panes.retain_mut(|p| prune_node(p, target));
+            let old_active = *active;
+            let mut idx = 0usize;
+            let mut new_active = 0usize;
+            let mut active_kept = false;
+            panes.retain_mut(|p| {
+                let keep = prune_node(p, target);
+                if idx < old_active && !keep {
+                    // a removed pane before the active one shifts it left
+                } else if idx < old_active {
+                    new_active += 1;
+                } else if idx == old_active {
+                    active_kept = keep;
+                }
+                idx += 1;
+                keep
+            });
             if panes.is_empty() {
                 return false;
             }
-            if *active >= panes.len() {
-                *active = panes.len() - 1;
-            }
+            // If the active pane itself was removed, the pane that took its
+            // slot (or the last one) becomes active.
+            *active = if active_kept { new_active } else { new_active.min(panes.len() - 1) };
             if panes.len() == 1 {
                 *node = panes.remove(0);
             }
@@ -315,6 +357,28 @@ fn grid_tree(sessions: &[SessionId]) -> LayoutNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_active_follows_pane_after_earlier_removal() {
+        let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let mut l = auto_layout(AutoLayoutMode::Stack, &[a, b, c]);
+        l.focus_session(b);
+        l.remove_session(a);
+        match &l.root {
+            LayoutNode::Stack { panes, active } => {
+                assert!(matches!(&panes[*active], LayoutNode::Pane { session_id } if *session_id == Some(b)));
+            }
+            other => panic!("expected stack, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replace_session_keeps_slot() {
+        let (a, b, n) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let mut l = auto_layout(AutoLayoutMode::Tile, &[a, b]);
+        assert!(l.replace_session(b, n));
+        assert_eq!(l.session_ids(), vec![a, n]);
+    }
 
     #[test]
     fn auto_tile_two_sessions() {

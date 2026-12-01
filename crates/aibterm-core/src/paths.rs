@@ -41,8 +41,83 @@ pub fn gui_prefs_path() -> PathBuf {
 
 pub fn ensure_data_dirs() -> std::io::Result<()> {
     std::fs::create_dir_all(data_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(data_dir(), std::fs::Permissions::from_mode(0o700));
+    }
     std::fs::create_dir_all(layouts_dir())?;
     std::fs::create_dir_all(checkpoints_dir())?;
     std::fs::create_dir_all(mail_dir())?;
     Ok(())
+}
+
+/// True if `name` is safe to use as a file stem under a data subdirectory
+/// (`[A-Za-z0-9_.-]{1,64}`, not starting with `.`). Rejects path separators,
+/// NUL, and `..`.
+pub fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Write `data` to `path` atomically: temp file in the same directory (mode
+/// 0600 on unix), fsync, then rename over the destination.
+pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert!(is_valid_name("work-1_a.b"));
+        for bad in ["", "..", ".hidden", "../x", "a/b", "/abs", "a\0b", &"x".repeat(65)] {
+            assert!(!is_valid_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn atomic_roundtrip() {
+        let d = std::env::temp_dir().join(format!("aib-aw-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("f.json");
+        atomic_write(&p, b"one").unwrap();
+        atomic_write(&p, b"two").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

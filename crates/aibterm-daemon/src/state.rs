@@ -39,7 +39,11 @@ impl DaemonState {
         match &self.auth_token {
             None => Ok(()),
             Some(expected) => {
-                if auth.as_deref() == Some(expected.as_str()) {
+                if auth
+                    .as_deref()
+                    .map(|a| ct_eq(a.as_bytes(), expected.as_bytes()))
+                    .unwrap_or(false)
+                {
                     Ok(())
                 } else {
                     Err(AibError::AuthFailed)
@@ -241,20 +245,26 @@ impl DaemonState {
                 CommandResult::Layout(layout)
             }
             Command::LayoutSave { name } => {
+                if !is_valid_name(&name) {
+                    return Err(AibError::msg(format!("invalid layout name: {name:?}")));
+                }
                 let mut layout = self.layout.clone();
                 layout.name = Some(name.clone());
                 let path = layouts_dir().join(format!("{name}.json"));
                 std::fs::create_dir_all(layouts_dir())
                     .map_err(|e| AibError::msg(e.to_string()))?;
-                std::fs::write(
+                atomic_write(
                     &path,
-                    serde_json::to_vec_pretty(&layout).map_err(|e| AibError::msg(e.to_string()))?,
+                    &serde_json::to_vec_pretty(&layout).map_err(|e| AibError::msg(e.to_string()))?,
                 )
                 .map_err(|e| AibError::msg(e.to_string()))?;
                 self.layout = layout.clone();
                 CommandResult::Layout(layout)
             }
             Command::LayoutLoad { name } => {
+                if !is_valid_name(&name) {
+                    return Err(AibError::msg(format!("invalid layout name: {name:?}")));
+                }
                 let path = layouts_dir().join(format!("{name}.json"));
                 let data = std::fs::read(&path)
                     .map_err(|_| AibError::LayoutNotFound(name))?;
@@ -332,19 +342,10 @@ impl DaemonState {
                     rec.info.agent_meta.harness.clone(),
                 )
                 .map_err(|e| AibError::msg(e.to_string()))?;
-                let banner = format!(
-                    "\r\n# aibterm restored checkpoint {}\r\n# label: {}\r\n",
-                    rec.info.id, rec.info.label
-                );
-                let _ = sess.write_bytes(banner.as_bytes());
-                // Echo prior screen as comment-ish context for the agent.
-                for line in rec.screen_text.lines().take(40) {
-                    let _ = sess.write_bytes(format!("# | {line}\r\n").as_bytes());
-                }
                 let info = sess.info();
                 let id = sess.id;
                 self.sessions.insert(id, sess);
-                self.layout = LayoutSpec::single_pane(id);
+                self.layout.add_session(id);
                 CommandResult::Session(info)
             }
             Command::MailboxSend { to, msg } => {
@@ -398,38 +399,33 @@ impl DaemonState {
                         let _ = s.write_bytes(b"fg\r");
                     }
                     HarnessSignal::Restart => {
-                        let harness = s.harness.clone().unwrap_or(HarnessKind::Shell);
+                        // Relaunch with the original argv/env/cwd/size, keeping the
+                        // pane's slot in the layout.
+                        let harness = s.harness.clone();
                         let cwd = s.cwd.clone();
-                        let cols = s.cols;
-                        let rows = s.rows;
+                        let (cols, rows) = (s.cols, s.rows);
+                        let argv = s.argv.clone();
+                        let env = s.env.clone();
                         s.kill();
                         self.sessions.remove(&id);
-                        self.layout.remove_session(id);
-                        let opts = HarnessOpts {
-                            cwd: Some(cwd),
-                            cols: Some(cols),
-                            rows: Some(rows),
-                            ..Default::default()
-                        };
-                        let (program, args, cwd) = self
-                            .harnesses
-                            .resolve_spawn(&harness, &opts)
-                            .map_err(AibError::HarnessUnavailable)?;
-                        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                        let program = argv.first().cloned().unwrap_or_else(|| "/bin/zsh".into());
+                        let args: Vec<&str> = argv.iter().skip(1).map(|a| a.as_str()).collect();
                         let sess = Session::spawn(
-                            &cwd,
-                            &program.display().to_string(),
-                            &arg_refs,
+                            PathBuf::from(&cwd).as_path(),
+                            &program,
+                            &args,
                             cols,
                             rows,
-                            &[],
-                            Some(harness),
+                            &env,
+                            harness,
                         )
                         .map_err(|e| AibError::msg(e.to_string()))?;
                         let info = sess.info();
                         let new_id = sess.id;
                         self.sessions.insert(new_id, sess);
-                        self.layout.add_session(new_id);
+                        if !self.layout.replace_session(id, new_id) {
+                            self.layout.add_session(new_id);
+                        }
                         return Ok(CommandResult::Session(info));
                     }
                 }
@@ -482,6 +478,14 @@ impl DaemonState {
             },
         })
     }
+}
+
+/// Constant-time byte comparison (length leak only).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn shell_quote_path(path: &str) -> String {

@@ -3,6 +3,8 @@ use crate::error::{AibError, AibResult};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Maximum size of one NDJSON request line the daemon will buffer.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRecord {
+    #[serde(default = "schema_v1")]
+    pub schema_version: u32,
     pub info: CheckpointInfo,
     pub cwd: String,
     pub argv: Vec<String>,
@@ -17,6 +19,10 @@ pub struct CheckpointRecord {
     pub screen_text: String,
     /// Base64 of libghostty-vt snapshot bytes.
     pub vt_snapshot_b64: String,
+}
+
+fn schema_v1() -> u32 {
+    1
 }
 
 pub struct CheckpointStore {
@@ -54,6 +60,7 @@ impl CheckpointStore {
         };
         let scrubbed_env = scrub_env(env);
         let rec = CheckpointRecord {
+            schema_version: 1,
             info: info.clone(),
             cwd,
             argv,
@@ -64,7 +71,7 @@ impl CheckpointStore {
             vt_snapshot_b64: base64_encode(&vt_snapshot),
         };
         let path = self.dir.join(format!("{id}.json"));
-        fs::write(path, serde_json::to_vec_pretty(&rec)?)?;
+        aibterm_core::atomic_write(&path, &serde_json::to_vec_pretty(&rec)?)?;
         Ok(info)
     }
 
@@ -75,8 +82,16 @@ impl CheckpointStore {
             if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let data = fs::read(entry.path())?;
-            let rec: CheckpointRecord = serde_json::from_slice(&data)?;
+            let rec: CheckpointRecord = match fs::read(entry.path())
+                .map_err(anyhow::Error::from)
+                .and_then(|d| serde_json::from_slice(&d).map_err(anyhow::Error::from))
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("skipping corrupt checkpoint {}: {e}", entry.path().display());
+                    continue;
+                }
+            };
             if let Some(sid) = session_id {
                 if rec.info.session_id != sid {
                     continue;
