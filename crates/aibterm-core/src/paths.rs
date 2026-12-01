@@ -35,6 +35,10 @@ pub fn auth_token_path() -> PathBuf {
     data_dir().join("auth.token")
 }
 
+pub fn gui_prefs_path() -> PathBuf {
+    data_dir().join("gui-prefs.json")
+}
+
 pub fn ensure_data_dirs() -> std::io::Result<()> {
     std::fs::create_dir_all(data_dir())?;
     std::fs::create_dir_all(layouts_dir())?;

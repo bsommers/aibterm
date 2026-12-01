@@ -99,6 +99,20 @@ async fn run_loop(
                     if app.prefix {
                         app.prefix = false;
                         match key.code {
+                            KeyCode::Char('q') | KeyCode::Char('d') => break,
+                            KeyCode::Char('n') => app.create_session().await?,
+                            KeyCode::Char('?') | KeyCode::F(1) => app.help = true,
+                            KeyCode::Tab | KeyCode::Char('o') => {
+                                if !app.sessions.is_empty() {
+                                    app.focus = (app.focus + 1) % app.sessions.len();
+                                }
+                            }
+                            KeyCode::BackTab => {
+                                if !app.sessions.is_empty() {
+                                    app.focus =
+                                        (app.focus + app.sessions.len() - 1) % app.sessions.len();
+                                }
+                            }
                             KeyCode::Char('%') => {
                                 let _ = app
                                     .client
@@ -144,66 +158,54 @@ async fn run_loop(
                                 app.status = "layout saved as default".into();
                             }
                             KeyCode::Char('c') => app.checkpoint_focused().await?,
+                            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                if let Some(s) = app.sessions.get(app.focus) {
+                                    let _ = app
+                                        .client
+                                        .call(Command::SessionWrite {
+                                            id: s.id,
+                                            data: "\x02".into(),
+                                        })
+                                        .await?;
+                                }
+                            }
                             _ => {}
                         }
                         continue;
                     }
-                    match key.code {
-                        KeyCode::Char('q') => break,
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            break
-                        }
-                        KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            app.prefix = true;
-                        }
-                        KeyCode::Char('?') | KeyCode::F(1) => app.help = true,
-                        KeyCode::Tab => {
-                            if !app.sessions.is_empty() {
-                                app.focus = (app.focus + 1) % app.sessions.len();
+                    if key.code == KeyCode::Char('b')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        app.prefix = true;
+                        continue;
+                    }
+                    if app.sessions.is_empty() {
+                        match key.code {
+                            KeyCode::Char('q') => break,
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                break
                             }
+                            KeyCode::Char('?') | KeyCode::F(1) => app.help = true,
+                            KeyCode::Char('n') => app.create_session().await?,
+                            _ => {}
                         }
-                        KeyCode::BackTab => {
-                            if !app.sessions.is_empty() {
-                                app.focus = (app.focus + app.sessions.len() - 1) % app.sessions.len();
-                            }
+                        continue;
+                    }
+                    if let Some(s) = app.sessions.get(app.focus) {
+                        if let Some(ev) = map_crossterm_key(key.code, key.modifiers) {
+                            let _ = app
+                                .client
+                                .call(Command::SessionKey { id: s.id, event: ev })
+                                .await?;
+                        } else if let KeyCode::Char(c) = key.code {
+                            let _ = app
+                                .client
+                                .call(Command::SessionWrite {
+                                    id: s.id,
+                                    data: c.to_string(),
+                                })
+                                .await?;
                         }
-                        KeyCode::Char('n') => {
-                            app.create_session().await?;
-                        }
-                        KeyCode::Char(c) => {
-                            if let Some(s) = app.sessions.get(app.focus) {
-                                let _ = app
-                                    .client
-                                    .call(Command::SessionWrite {
-                                        id: s.id,
-                                        data: c.to_string(),
-                                    })
-                                    .await?;
-                            }
-                        }
-                        KeyCode::Enter => {
-                            if let Some(s) = app.sessions.get(app.focus) {
-                                let _ = app
-                                    .client
-                                    .call(Command::SessionWrite {
-                                        id: s.id,
-                                        data: "\r".into(),
-                                    })
-                                    .await?;
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            if let Some(s) = app.sessions.get(app.focus) {
-                                let _ = app
-                                    .client
-                                    .call(Command::SessionWrite {
-                                        id: s.id,
-                                        data: "\u{7f}".into(),
-                                    })
-                                    .await?;
-                            }
-                        }
-                        _ => {}
                     }
                 }
                 Event::Mouse(m) => match m.kind {
@@ -380,7 +382,7 @@ fn ui(f: &mut Frame, app: &App) {
     let status = Paragraph::new(Line::from(vec![
         Span::styled(" aibterm ", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(app.status.clone()),
-        Span::raw("  |  ? help  n new  Tab focus  q quit"),
+        Span::raw("  |  Ctrl-b ? help  Ctrl-b n new  Ctrl-b o focus  Ctrl-b q quit"),
     ]));
     f.render_widget(status, chunks[1]);
 
@@ -455,4 +457,117 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup[1])[1]
+}
+
+fn map_crossterm_key(code: KeyCode, mods: KeyModifiers) -> Option<TerminalKeyEvent> {
+    let key_mods = KeyMods {
+        shift: mods.contains(KeyModifiers::SHIFT) || code == KeyCode::BackTab,
+        ctrl: mods.contains(KeyModifiers::CONTROL),
+        alt: mods.contains(KeyModifiers::ALT),
+        super_key: mods.contains(KeyModifiers::SUPER),
+        caps_lock: false,
+        num_lock: false,
+    };
+
+    let (term_key, utf8, unshifted) = match code {
+        KeyCode::Esc => (TermKey::Escape, None, None),
+        KeyCode::Enter => (TermKey::Enter, None, None),
+        KeyCode::Tab | KeyCode::BackTab => (TermKey::Tab, None, None),
+        KeyCode::Backspace => (TermKey::Backspace, None, None),
+        KeyCode::Delete => (TermKey::Delete, None, None),
+        KeyCode::Insert => (TermKey::Insert, None, None),
+        KeyCode::Home => (TermKey::Home, None, None),
+        KeyCode::End => (TermKey::End, None, None),
+        KeyCode::PageUp => (TermKey::PageUp, None, None),
+        KeyCode::PageDown => (TermKey::PageDown, None, None),
+        KeyCode::Up => (TermKey::ArrowUp, None, None),
+        KeyCode::Down => (TermKey::ArrowDown, None, None),
+        KeyCode::Left => (TermKey::ArrowLeft, None, None),
+        KeyCode::Right => (TermKey::ArrowRight, None, None),
+        KeyCode::F(1) => (TermKey::F1, None, None),
+        KeyCode::F(2) => (TermKey::F2, None, None),
+        KeyCode::F(3) => (TermKey::F3, None, None),
+        KeyCode::F(4) => (TermKey::F4, None, None),
+        KeyCode::F(5) => (TermKey::F5, None, None),
+        KeyCode::F(6) => (TermKey::F6, None, None),
+        KeyCode::F(7) => (TermKey::F7, None, None),
+        KeyCode::F(8) => (TermKey::F8, None, None),
+        KeyCode::F(9) => (TermKey::F9, None, None),
+        KeyCode::F(10) => (TermKey::F10, None, None),
+        KeyCode::F(11) => (TermKey::F11, None, None),
+        KeyCode::F(12) => (TermKey::F12, None, None),
+        KeyCode::Char(' ') => (TermKey::Space, Some(" ".into()), Some(' ')),
+        KeyCode::Char(c) => {
+            let tk = char_to_term_key(c)?;
+            let send_utf8 = !key_mods.ctrl && !key_mods.alt && !c.is_control();
+            (
+                tk,
+                send_utf8.then(|| c.to_string()),
+                Some(c.to_ascii_lowercase()),
+            )
+        }
+        _ => return None,
+    };
+
+    Some(TerminalKeyEvent {
+        key: term_key,
+        action: KeyAction::Press,
+        mods: key_mods,
+        utf8,
+        unshifted_codepoint: unshifted,
+        option_as_alt: true,
+    })
+}
+
+fn char_to_term_key(c: char) -> Option<TermKey> {
+    Some(match c.to_ascii_lowercase() {
+        'a' => TermKey::A,
+        'b' => TermKey::B,
+        'c' => TermKey::C,
+        'd' => TermKey::D,
+        'e' => TermKey::E,
+        'f' => TermKey::F,
+        'g' => TermKey::G,
+        'h' => TermKey::H,
+        'i' => TermKey::I,
+        'j' => TermKey::J,
+        'k' => TermKey::K,
+        'l' => TermKey::L,
+        'm' => TermKey::M,
+        'n' => TermKey::N,
+        'o' => TermKey::O,
+        'p' => TermKey::P,
+        'q' => TermKey::Q,
+        'r' => TermKey::R,
+        's' => TermKey::S,
+        't' => TermKey::T,
+        'u' => TermKey::U,
+        'v' => TermKey::V,
+        'w' => TermKey::W,
+        'x' => TermKey::X,
+        'y' => TermKey::Y,
+        'z' => TermKey::Z,
+        '0' => TermKey::Digit0,
+        '1' => TermKey::Digit1,
+        '2' => TermKey::Digit2,
+        '3' => TermKey::Digit3,
+        '4' => TermKey::Digit4,
+        '5' => TermKey::Digit5,
+        '6' => TermKey::Digit6,
+        '7' => TermKey::Digit7,
+        '8' => TermKey::Digit8,
+        '9' => TermKey::Digit9,
+        '-' | '_' => TermKey::Minus,
+        '=' | '+' => TermKey::Equal,
+        '[' | '{' => TermKey::BracketLeft,
+        ']' | '}' => TermKey::BracketRight,
+        '\\' | '|' => TermKey::Backslash,
+        ';' | ':' => TermKey::Semicolon,
+        '\'' | '"' => TermKey::Quote,
+        ',' | '<' => TermKey::Comma,
+        '.' | '>' => TermKey::Period,
+        '/' | '?' => TermKey::Slash,
+        '`' | '~' => TermKey::Backquote,
+        _ => return None,
+    })
 }

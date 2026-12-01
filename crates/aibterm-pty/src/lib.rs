@@ -51,6 +51,14 @@ impl PtySession {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "aibterm");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        let has_locale = std::env::var_os("LANG").is_some()
+            || std::env::var_os("LC_ALL").is_some()
+            || env.iter().any(|(k, _)| k == "LANG" || k == "LC_ALL");
+        if !has_locale {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -119,12 +127,22 @@ impl PtySession {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> PtyResult<()> {
+        self.resize_px(cols, rows, 0, 0)
+    }
+
+    pub fn resize_px(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> PtyResult<()> {
         self.master
             .resize(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|e| PtyError::Message(e.to_string()))?;
         self.cols = cols;

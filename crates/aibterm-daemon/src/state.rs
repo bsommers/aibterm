@@ -95,9 +95,7 @@ impl DaemonState {
                 let info = sess.info();
                 let id = sess.id;
                 self.sessions.insert(id, sess);
-                if self.layout.session_ids().is_empty() {
-                    self.layout = LayoutSpec::single_pane(id);
-                }
+                self.layout.add_session(id);
                 CommandResult::Session(info)
             }
             Command::SessionList => {
@@ -118,6 +116,7 @@ impl DaemonState {
                     .remove(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
                 s.kill();
+                self.layout.remove_session(id);
                 CommandResult::Empty
             }
             Command::SessionWrite { id, data } => {
@@ -142,25 +141,98 @@ impl DaemonState {
                     .map_err(|e| AibError::msg(e.to_string()))?;
                 CommandResult::Empty
             }
-            Command::SessionReadScreen { id, mode: _ } => {
+            Command::SessionReadScreen { id, mode } => {
                 let s = self
                     .sessions
                     .get(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                let (text, cols, rows) = s.screen_text();
-                CommandResult::Screen {
-                    id,
-                    text,
-                    cols,
-                    rows,
+                if mode == ScreenMode::Styled {
+                    let (text, cols, rows, cursor_col, cursor_row, cursor_visible, styled, generation) =
+                        s.screen_state_full();
+                    CommandResult::Screen {
+                        id,
+                        text,
+                        cols,
+                        rows,
+                        cursor_col,
+                        cursor_row,
+                        cursor_visible,
+                        styled: Some(styled),
+                        generation,
+                    }
+                } else {
+                    let (text, cols, rows, cursor_col, cursor_row, cursor_visible, generation) =
+                        s.screen_state();
+                    CommandResult::Screen {
+                        id,
+                        text,
+                        cols,
+                        rows,
+                        cursor_col,
+                        cursor_row,
+                        cursor_visible,
+                        styled: None,
+                        generation,
+                    }
                 }
             }
-            Command::SessionResize { id, cols, rows } => {
+            Command::SessionResize {
+                id,
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+            } => {
                 let s = self
                     .sessions
                     .get_mut(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                s.resize(cols, rows)
+                s.resize_px(cols, rows, cell_width_px, cell_height_px)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Empty
+            }
+            Command::SessionScroll { id, action } => {
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.scroll(action)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Empty
+            }
+            Command::SessionKey { id, event } => {
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.send_key(event)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Empty
+            }
+            Command::SessionMouse { id, event } => {
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.send_mouse(event)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Empty
+            }
+            Command::SessionPaste { id, text } => {
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.send_paste(text)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::Empty
+            }
+            Command::SessionFocus { id, focused } => {
+                let s = self
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                s.send_focus(focused)
                     .map_err(|e| AibError::msg(e.to_string()))?;
                 CommandResult::Empty
             }
@@ -282,19 +354,9 @@ impl DaemonState {
                     .map_err(|e| AibError::msg(e.to_string()))?;
                 CommandResult::Mail(env)
             }
-            Command::MailboxRecv { agent, wait_ms } => {
+            Command::MailboxRecv { agent, wait_ms: _ } => {
                 if let Some(msg) = self.mailbox.recv(&agent) {
                     return Ok(CommandResult::Mail(msg));
-                }
-                if wait_ms.unwrap_or(0) > 0 {
-                    // Best-effort short poll (daemon is single-threaded per connection
-                    // but shared state is mutex'd at server layer).
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        wait_ms.unwrap_or(0).min(500),
-                    ));
-                    if let Some(msg) = self.mailbox.recv(&agent) {
-                        return Ok(CommandResult::Mail(msg));
-                    }
                 }
                 CommandResult::MailEmpty
             }
@@ -319,6 +381,7 @@ impl DaemonState {
                 let info = sess.info();
                 let id = sess.id;
                 self.sessions.insert(id, sess);
+                self.layout.add_session(id);
                 CommandResult::Session(info)
             }
             Command::HarnessSignal { id, signal } => {
@@ -328,11 +391,11 @@ impl DaemonState {
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
                 match signal {
                     HarnessSignal::Pause => {
-                        // Soft pause: stop accepting writes by marking — send Ctrl-Z
+                        // Soft pause: send Ctrl-Z
                         let _ = s.write_bytes(&[0x1a]);
                     }
                     HarnessSignal::Resume => {
-                        let _ = s.write_bytes(b"fg\n");
+                        let _ = s.write_bytes(b"fg\r");
                     }
                     HarnessSignal::Restart => {
                         let harness = s.harness.clone().unwrap_or(HarnessKind::Shell);
@@ -341,6 +404,7 @@ impl DaemonState {
                         let rows = s.rows;
                         s.kill();
                         self.sessions.remove(&id);
+                        self.layout.remove_session(id);
                         let opts = HarnessOpts {
                             cwd: Some(cwd),
                             cols: Some(cols),
@@ -365,6 +429,7 @@ impl DaemonState {
                         let info = sess.info();
                         let new_id = sess.id;
                         self.sessions.insert(new_id, sess);
+                        self.layout.add_session(new_id);
                         return Ok(CommandResult::Session(info));
                     }
                 }
@@ -400,7 +465,14 @@ impl DaemonState {
                         .sessions
                         .get(&session_id)
                         .ok_or_else(|| AibError::SessionNotFound(session_id.to_string()))?;
-                    let joined = paths.join(" ");
+                    let mut joined = paths
+                        .iter()
+                        .map(|p| shell_quote_path(p))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !joined.is_empty() {
+                        joined.push(' ');
+                    }
                     s.write_bytes(joined.as_bytes())
                         .map_err(|e| AibError::msg(e.to_string()))?;
                     CommandResult::UiAck {
@@ -410,4 +482,16 @@ impl DaemonState {
             },
         })
     }
+}
+
+fn shell_quote_path(path: &str) -> String {
+    if !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':'))
+    {
+        return path.to_string();
+    }
+    let escaped = path.replace('\'', "'\\''");
+    format!("'{escaped}'")
 }

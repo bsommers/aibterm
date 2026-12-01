@@ -197,7 +197,8 @@ async fn main() -> Result<()> {
         }
         Commands::Daemon { action } => match action {
             DaemonCmd::Start { listen } => {
-                let mut cmd = std::process::Command::new("aibtermd");
+                let bin = resolve_sibling_bin("aibtermd")?;
+                let mut cmd = std::process::Command::new(&bin);
                 if let Some(addr) = listen {
                     cmd.arg("--listen").arg(addr);
                 }
@@ -205,26 +206,12 @@ async fn main() -> Result<()> {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 let child = cmd.spawn()?;
-                println!("started aibtermd pid {}", child.id());
+                println!("started aibtermd ({}) pid {}", bin.display(), child.id());
                 Ok(())
             }
         },
-        Commands::Tui => {
-            let status = std::process::Command::new("aibterm-tui").status();
-            match status {
-                Ok(s) if s.success() => Ok(()),
-                _ => {
-                    bail!("run the aibterm-tui binary from this workspace: cargo run -p aibterm-tui");
-                }
-            }
-        }
-        Commands::Gui => {
-            let status = std::process::Command::new("aibterm-gui").status();
-            match status {
-                Ok(s) if s.success() => Ok(()),
-                _ => bail!("run: cargo run -p aibterm-gui"),
-            }
-        }
+        Commands::Tui => exec_sibling("aibterm-tui"),
+        Commands::Gui => exec_sibling("aibterm-gui"),
         Commands::Remote { action } => match action {
             RemoteCmd::Ssh {
                 user_host,
@@ -290,7 +277,7 @@ async fn main() -> Result<()> {
                     },
                     SessionCmd::Write { id, text } => Command::SessionWrite {
                         id: id.parse().map_err(|e| anyhow::anyhow!("{e}"))?,
-                        data: text.replace("\\n", "\n"),
+                        data: text.replace("\\r", "\r").replace("\\n", "\n"),
                     },
                 },
                 Commands::Layout { action } => match action {
@@ -368,6 +355,43 @@ fn print_result(r: CommandResult) -> Result<()> {
         other => println!("{}", serde_json::to_string_pretty(&other)?),
     }
     Ok(())
+}
+
+/// Prefer a binary next to this `aibterm` executable (cargo target/debug or install prefix),
+/// then fall back to PATH.
+fn resolve_sibling_bin(name: &str) -> Result<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            // cargo run places deps under target/debug/ but sometimes tools look one up
+            if let Some(parent) = dir.parent() {
+                for profile in ["debug", "release"] {
+                    let cand = parent.join(profile).join(name);
+                    if cand.is_file() {
+                        return Ok(cand);
+                    }
+                }
+            }
+        }
+    }
+    which::which(name).map_err(|_| {
+        anyhow::anyhow!(
+            "could not find `{name}` next to aibterm or on PATH\n  tip: cargo build -p aibterm-cli -p aibterm-gui -p aibterm-daemon\n  or:  ./scripts/install.sh --local"
+        )
+    })
+}
+
+fn exec_sibling(name: &str) -> Result<()> {
+    let bin = resolve_sibling_bin(name)?;
+    let status = std::process::Command::new(&bin).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("{name} ({}) exited with {status}", bin.display());
+    }
 }
 
 fn next_steps(lines: &[&str]) {

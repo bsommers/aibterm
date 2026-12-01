@@ -65,6 +65,156 @@ impl LayoutSpec {
         collect_ids(&self.root, &mut out);
         out
     }
+
+    /// Add a session to the layout, preserving existing splits or stacked tabs.
+    pub fn add_session(&mut self, id: SessionId) {
+        if self.session_ids().is_empty() {
+            *self = Self::single_pane(id);
+            return;
+        }
+        let new_pane = LayoutNode::Pane {
+            session_id: Some(id),
+        };
+        match &mut self.root {
+            LayoutNode::Stack { panes, active } => {
+                panes.push(new_pane);
+                *active = panes.len() - 1;
+            }
+            _ => {
+                let prev = std::mem::take(&mut self.root);
+                self.root = LayoutNode::Stack {
+                    panes: vec![prev, new_pane],
+                    active: 1,
+                };
+            }
+        }
+        self.focused = Some(id);
+    }
+
+    /// Split the pane owning `target` along `dir`, placing `new_id` in the new sibling pane.
+    pub fn split_session(&mut self, target: SessionId, dir: SplitDir, new_id: SessionId) -> bool {
+        if split_node(&mut self.root, target, dir, new_id) {
+            self.focused = Some(new_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove `id` from the layout tree, collapsing single-child splits and stacks.
+    pub fn remove_session(&mut self, id: SessionId) {
+        if !prune_node(&mut self.root, id) {
+            self.root = LayoutNode::Pane { session_id: None };
+        }
+        if self.focused == Some(id) {
+            self.focused = self.session_ids().first().copied();
+        }
+    }
+
+    /// Focus `id` and activate any enclosing `Stack` branch containing it.
+    pub fn focus_session(&mut self, id: SessionId) {
+        self.focused = Some(id);
+        activate_stack_branch(&mut self.root, id);
+    }
+}
+
+fn split_node(
+    node: &mut LayoutNode,
+    target: SessionId,
+    dir: SplitDir,
+    new_id: SessionId,
+) -> bool {
+    match node {
+        LayoutNode::Pane { session_id } if *session_id == Some(target) => {
+            *node = LayoutNode::Split {
+                dir,
+                ratio: 0.5,
+                children: Box::new((
+                    LayoutNode::Pane {
+                        session_id: Some(target),
+                    },
+                    LayoutNode::Pane {
+                        session_id: Some(new_id),
+                    },
+                )),
+            };
+            true
+        }
+        LayoutNode::Pane { .. } => false,
+        LayoutNode::Split { children, .. } => {
+            split_node(&mut children.0, target, dir, new_id)
+                || split_node(&mut children.1, target, dir, new_id)
+        }
+        LayoutNode::Stack { panes, active } => {
+            for (idx, pane) in panes.iter_mut().enumerate() {
+                if split_node(pane, target, dir, new_id) {
+                    *active = idx;
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Returns `true` if `node` still contains at least one non-empty pane.
+fn prune_node(node: &mut LayoutNode, target: SessionId) -> bool {
+    match node {
+        LayoutNode::Pane { session_id } => {
+            if *session_id == Some(target) {
+                *session_id = None;
+            }
+            session_id.is_some()
+        }
+        LayoutNode::Split { children, .. } => {
+            let keep_left = prune_node(&mut children.0, target);
+            let keep_right = prune_node(&mut children.1, target);
+            match (keep_left, keep_right) {
+                (true, true) => true,
+                (true, false) => {
+                    *node = std::mem::take(&mut children.0);
+                    true
+                }
+                (false, true) => {
+                    *node = std::mem::take(&mut children.1);
+                    true
+                }
+                (false, false) => false,
+            }
+        }
+        LayoutNode::Stack { panes, active } => {
+            panes.retain_mut(|p| prune_node(p, target));
+            if panes.is_empty() {
+                return false;
+            }
+            if *active >= panes.len() {
+                *active = panes.len() - 1;
+            }
+            if panes.len() == 1 {
+                *node = panes.remove(0);
+            }
+            true
+        }
+    }
+}
+
+fn activate_stack_branch(node: &mut LayoutNode, target: SessionId) -> bool {
+    match node {
+        LayoutNode::Pane { session_id } => *session_id == Some(target),
+        LayoutNode::Split { children, .. } => {
+            activate_stack_branch(&mut children.0, target)
+                || activate_stack_branch(&mut children.1, target)
+        }
+        LayoutNode::Stack { panes, active } => {
+            for (idx, pane) in panes.iter_mut().enumerate() {
+                if activate_stack_branch(pane, target) {
+                    *active = idx;
+                    return true;
+                }
+            }
+            false
+        }
+    }
 }
 
 fn collect_ids(node: &LayoutNode, out: &mut Vec<SessionId>) {
@@ -187,5 +337,43 @@ mod tests {
             }
             _ => panic!("expected stack"),
         }
+    }
+
+    #[test]
+    fn layout_add_split_focus_remove() {
+        let a = SessionId::new();
+        let b = SessionId::new();
+        let c = SessionId::new();
+
+        let mut layout = LayoutSpec::default();
+        layout.add_session(a);
+        assert_eq!(layout.session_ids(), vec![a]);
+        assert_eq!(layout.focused, Some(a));
+
+        assert!(layout.split_session(a, SplitDir::Vertical, b));
+        assert_eq!(layout.session_ids(), vec![a, b]);
+        assert_eq!(layout.focused, Some(b));
+
+        layout.add_session(c);
+        assert_eq!(layout.session_ids(), vec![a, b, c]);
+        assert_eq!(layout.focused, Some(c));
+
+        layout.focus_session(a);
+        assert_eq!(layout.focused, Some(a));
+        match &layout.root {
+            LayoutNode::Stack { active, .. } => assert_eq!(*active, 0),
+            other => panic!("expected stack, got {other:?}"),
+        }
+
+        layout.remove_session(b);
+        assert_eq!(layout.session_ids(), vec![a, c]);
+
+        layout.remove_session(a);
+        assert_eq!(layout.session_ids(), vec![c]);
+        assert!(matches!(layout.root, LayoutNode::Pane { session_id: Some(id) } if id == c));
+
+        layout.remove_session(c);
+        assert!(layout.session_ids().is_empty());
+        assert_eq!(layout.focused, None);
     }
 }

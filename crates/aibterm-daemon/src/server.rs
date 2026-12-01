@@ -1,5 +1,5 @@
 use crate::state::DaemonState;
-use aibterm_core::{decode_line, encode_line, Request, Response};
+use aibterm_core::{decode_line, encode_line, Command, CommandResult, Request, Response};
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -90,6 +90,25 @@ async fn process_line(line: &[u8], state: &Arc<Mutex<DaemonState>>) -> Response 
             return Response::err(0, e);
         }
     };
+    if let Command::MailboxRecv { agent, wait_ms } = &req.cmd {
+        let max_wait = (*wait_ms).unwrap_or(0).min(500);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait);
+        loop {
+            {
+                let mut st = state.lock().await;
+                if let Err(e) = st.check_auth(&req.auth) {
+                    return Response::err(req.id, e);
+                }
+                if let Some(msg) = st.mailbox.recv(agent) {
+                    return Response::ok(req.id, CommandResult::Mail(msg));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Response::ok(req.id, CommandResult::MailEmpty);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
     let mut st = state.lock().await;
     if let Err(e) = st.check_auth(&req.auth) {
         return Response::err(req.id, e);

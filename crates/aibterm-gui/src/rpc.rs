@@ -1,0 +1,637 @@
+//! Non-blocking background Tokio RPC worker for `aibterm-gui`.
+
+use aibterm_client::{Client, ConnectOpts};
+use aibterm_core::{
+    auto_layout, AgentMeta, AutoLayoutMode, CheckpointId, CheckpointInfo, Command, CommandResult,
+    HarnessKind, HarnessListEntry, HarnessOpts, LayoutSpec, ScreenMode, ScrollAction, SessionId,
+    SessionInfo, SplitDir, StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
+};
+use eframe::egui;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+#[derive(Debug, Clone, Default)]
+pub struct PaneScreen {
+    pub text: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cursor_visible: bool,
+    pub styled: StyledScreen,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RpcSnapshot {
+    pub connected: bool,
+    pub connect_error: Option<String>,
+    pub sessions: Vec<SessionInfo>,
+    pub screens: HashMap<SessionId, PaneScreen>,
+    pub layout: LayoutSpec,
+    pub harnesses: Vec<HarnessListEntry>,
+    pub checkpoints: Vec<CheckpointInfo>,
+    pub status: String,
+    pub last_created_session: Option<SessionId>,
+    pub initial_check_done: bool,
+}
+
+pub enum RpcReq {
+    Connect,
+    StartDaemon,
+    CreateSession {
+        cwd: String,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    },
+    SplitSession {
+        target: SessionId,
+        dir: SplitDir,
+        cwd: String,
+        cols: u16,
+        rows: u16,
+    },
+    KillSession {
+        id: SessionId,
+    },
+    RestartSession {
+        id: SessionId,
+        cwd: String,
+        cols: u16,
+        rows: u16,
+    },
+    Write {
+        id: SessionId,
+        data: String,
+    },
+    Key {
+        id: SessionId,
+        event: TerminalKeyEvent,
+    },
+    Mouse {
+        id: SessionId,
+        event: TerminalMouseEvent,
+    },
+    Paste {
+        id: SessionId,
+        text: String,
+    },
+    Focus {
+        id: SessionId,
+        focused: bool,
+    },
+    Resize {
+        id: SessionId,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    },
+    Scroll {
+        id: SessionId,
+        action: ScrollAction,
+    },
+    LayoutAuto {
+        mode: AutoLayoutMode,
+    },
+    LayoutApply {
+        layout: LayoutSpec,
+    },
+    LayoutSave {
+        name: String,
+    },
+    LayoutLoad {
+        name: String,
+    },
+    CheckpointCreate {
+        session_id: SessionId,
+        label: String,
+    },
+    CheckpointList,
+    CheckpointRestore {
+        checkpoint_id: CheckpointId,
+    },
+    HarnessSpawn {
+        kind: HarnessKind,
+        cwd: String,
+        cols: u16,
+        rows: u16,
+    },
+    DropPaths {
+        session_id: SessionId,
+        paths: Vec<String>,
+    },
+}
+
+pub struct RpcHandle {
+    _rt: tokio::runtime::Runtime,
+    tx: UnboundedSender<RpcReq>,
+    pub state: Arc<Mutex<RpcSnapshot>>,
+}
+
+impl RpcHandle {
+    pub fn start(ctx: egui::Context) -> Self {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let state = Arc::new(Mutex::new(RpcSnapshot::default()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let state_bg = state.clone();
+        rt.spawn(async move {
+            worker(ctx, rx, state_bg).await;
+        });
+        Self {
+            _rt: rt,
+            tx,
+            state,
+        }
+    }
+
+    pub fn send(&self, req: RpcReq) {
+        let _ = self.tx.send(req);
+    }
+
+    pub fn snapshot(&self) -> RpcSnapshot {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn take_last_created(&self) -> Option<SessionId> {
+        self.state.lock().unwrap().last_created_session.take()
+    }
+}
+
+async fn worker(
+    ctx: egui::Context,
+    mut rx: UnboundedReceiver<RpcReq>,
+    state: Arc<Mutex<RpcSnapshot>>,
+) {
+    let mut client = try_connect_inner(&state).await;
+    if client.is_some() {
+        sync_metadata(&mut client, &state).await;
+        sync_screens(&mut client, &state).await;
+    }
+    {
+        let mut g = state.lock().unwrap();
+        g.initial_check_done = true;
+    }
+    ctx.request_repaint();
+
+    let mut last_meta = Instant::now();
+    let mut screen_tick = tokio::time::interval(Duration::from_millis(35));
+    screen_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            maybe_req = rx.recv() => {
+                let Some(req) = maybe_req else { break };
+                let mut fast_poll = false;
+                handle_req(req, &mut client, &state, &mut fast_poll).await;
+                while let Ok(more) = rx.try_recv() {
+                    handle_req(more, &mut client, &state, &mut fast_poll).await;
+                }
+                if fast_poll && client.is_some() {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    sync_screens(&mut client, &state).await;
+                }
+                ctx.request_repaint();
+            }
+            _ = screen_tick.tick() => {
+                if client.is_some() {
+                    let mut changed = false;
+                    if last_meta.elapsed() >= Duration::from_millis(800) {
+                        changed |= sync_metadata(&mut client, &state).await;
+                        last_meta = Instant::now();
+                    }
+                    changed |= sync_screens(&mut client, &state).await;
+                    if changed {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn try_connect_inner(state: &Arc<Mutex<RpcSnapshot>>) -> Option<Client> {
+    match Client::connect(ConnectOpts::default()).await {
+        Ok(c) => {
+            let mut g = state.lock().unwrap();
+            g.connected = true;
+            g.connect_error = None;
+            g.status = "connected".into();
+            Some(c)
+        }
+        Err(e) => {
+            let mut g = state.lock().unwrap();
+            g.connected = false;
+            g.connect_error = Some(e.to_string());
+            g.status = "offline".into();
+            None
+        }
+    }
+}
+
+async fn call_client(
+    client: &mut Option<Client>,
+    state: &Arc<Mutex<RpcSnapshot>>,
+    cmd: Command,
+) -> Option<CommandResult> {
+    let c = client.as_mut()?;
+    match c.call(cmd).await {
+        Ok(res) => Some(res),
+        Err(e) => {
+            let mut g = state.lock().unwrap();
+            g.connected = false;
+            g.connect_error = Some(e.to_string());
+            g.status = format!("disconnected: {e}");
+            *client = None;
+            None
+        }
+    }
+}
+
+async fn sync_metadata(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapshot>>) -> bool {
+    let mut changed = false;
+    if let Some(CommandResult::SessionList { sessions }) =
+        call_client(client, state, Command::SessionList).await
+    {
+        let mut g = state.lock().unwrap();
+        if g.sessions != sessions {
+            changed = true;
+            g.sessions = sessions;
+            let live: Vec<SessionId> = g.sessions.iter().map(|s| s.id).collect();
+            g.screens.retain(|id, _| live.contains(id));
+        }
+    }
+    if let Some(CommandResult::Layout(layout)) = call_client(client, state, Command::LayoutGet).await
+    {
+        let mut g = state.lock().unwrap();
+        if g.layout != layout {
+            g.layout = layout;
+            changed = true;
+        }
+    }
+    let need_harnesses = state.lock().unwrap().harnesses.is_empty();
+    if need_harnesses {
+        if let Some(CommandResult::HarnessList { harnesses }) =
+            call_client(client, state, Command::HarnessList).await
+        {
+            state.lock().unwrap().harnesses = harnesses;
+            changed = true;
+        }
+    }
+    changed
+}
+
+async fn sync_screens(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapshot>>) -> bool {
+    let session_ids: Vec<SessionId> = {
+        let g = state.lock().unwrap();
+        g.sessions.iter().map(|s| s.id).collect()
+    };
+    let mut changed = false;
+    for id in session_ids {
+        if let Some(CommandResult::Screen {
+            text,
+            cols,
+            rows,
+            cursor_col,
+            cursor_row,
+            cursor_visible,
+            styled,
+            generation,
+            ..
+        }) = call_client(
+            client,
+            state,
+            Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Styled,
+            },
+        )
+        .await
+        {
+            let mut g = state.lock().unwrap();
+            let prev_gen = g.screens.get(&id).map(|p| p.generation);
+            if prev_gen != Some(generation) || prev_gen.is_none() {
+                changed = true;
+                g.screens.insert(
+                    id,
+                    PaneScreen {
+                        text,
+                        cols,
+                        rows,
+                        cursor_col,
+                        cursor_row,
+                        cursor_visible,
+                        styled: styled.unwrap_or_default(),
+                        generation,
+                    },
+                );
+            }
+        }
+    }
+    changed
+}
+
+async fn handle_req(
+    req: RpcReq,
+    client: &mut Option<Client>,
+    state: &Arc<Mutex<RpcSnapshot>>,
+    fast_poll: &mut bool,
+) {
+    match req {
+        RpcReq::Connect => {
+            *client = try_connect_inner(state).await;
+            if client.is_some() {
+                sync_metadata(client, state).await;
+                sync_screens(client, state).await;
+            }
+        }
+        RpcReq::StartDaemon => {
+            match resolve_sibling_bin("aibtermd").and_then(|p| {
+                std::process::Command::new(&p)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map(|c| c.id())
+                    .map_err(|e| e.to_string())
+            }) {
+                Ok(pid) => {
+                    state.lock().unwrap().status = format!("starting daemon (pid {pid})");
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    *client = try_connect_inner(state).await;
+                    if client.is_some() {
+                        sync_metadata(client, state).await;
+                        sync_screens(client, state).await;
+                    }
+                }
+                Err(e) => {
+                    let mut g = state.lock().unwrap();
+                    g.connect_error = Some(e);
+                    g.status = "daemon start failed".into();
+                }
+            }
+        }
+        RpcReq::CreateSession {
+            cwd,
+            cols,
+            rows,
+            shell,
+        } => {
+            if let Some(CommandResult::Session(info)) = call_client(
+                client,
+                state,
+                Command::SessionCreate {
+                    cwd,
+                    cols,
+                    rows,
+                    shell,
+                },
+            )
+            .await
+            {
+                state.lock().unwrap().last_created_session = Some(info.id);
+                sync_metadata(client, state).await;
+                *fast_poll = true;
+            }
+        }
+        RpcReq::SplitSession {
+            target,
+            dir,
+            cwd,
+            cols,
+            rows,
+        } => {
+            let mut base_layout = match call_client(client, state, Command::LayoutGet).await {
+                Some(CommandResult::Layout(l)) => l,
+                _ => state.lock().unwrap().layout.clone(),
+            };
+            if let Some(CommandResult::Session(info)) = call_client(
+                client,
+                state,
+                Command::SessionCreate {
+                    cwd,
+                    cols,
+                    rows,
+                    shell: None,
+                },
+            )
+            .await
+            {
+                if !base_layout.split_session(target, dir, info.id) {
+                    let ids: Vec<SessionId> = state
+                        .lock()
+                        .unwrap()
+                        .sessions
+                        .iter()
+                        .map(|s| s.id)
+                        .chain(std::iter::once(info.id))
+                        .collect();
+                    base_layout = auto_layout(AutoLayoutMode::Tile, &ids);
+                    base_layout.focused = Some(info.id);
+                }
+                let _ = call_client(
+                    client,
+                    state,
+                    Command::LayoutApply {
+                        layout: base_layout,
+                    },
+                )
+                .await;
+                state.lock().unwrap().last_created_session = Some(info.id);
+                sync_metadata(client, state).await;
+                *fast_poll = true;
+            }
+        }
+        RpcReq::KillSession { id } => {
+            let _ = call_client(client, state, Command::SessionKill { id }).await;
+            sync_metadata(client, state).await;
+            sync_screens(client, state).await;
+        }
+        RpcReq::RestartSession { id, cwd, cols, rows } => {
+            let _ = call_client(client, state, Command::SessionKill { id }).await;
+            if let Some(CommandResult::Session(info)) = call_client(
+                client,
+                state,
+                Command::SessionCreate {
+                    cwd,
+                    cols,
+                    rows,
+                    shell: None,
+                },
+            )
+            .await
+            {
+                state.lock().unwrap().last_created_session = Some(info.id);
+                sync_metadata(client, state).await;
+                *fast_poll = true;
+            }
+        }
+        RpcReq::Write { id, data } => {
+            if !data.is_empty() {
+                let _ = call_client(client, state, Command::SessionWrite { id, data }).await;
+                *fast_poll = true;
+            }
+        }
+        RpcReq::Key { id, event } => {
+            let _ = call_client(client, state, Command::SessionKey { id, event }).await;
+            *fast_poll = true;
+        }
+        RpcReq::Mouse { id, event } => {
+            let _ = call_client(client, state, Command::SessionMouse { id, event }).await;
+            *fast_poll = true;
+        }
+        RpcReq::Paste { id, text } => {
+            if !text.is_empty() {
+                let _ = call_client(client, state, Command::SessionPaste { id, text }).await;
+                *fast_poll = true;
+            }
+        }
+        RpcReq::Focus { id, focused } => {
+            let _ = call_client(client, state, Command::SessionFocus { id, focused }).await;
+        }
+        RpcReq::Resize {
+            id,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+        } => {
+            let _ = call_client(
+                client,
+                state,
+                Command::SessionResize {
+                    id,
+                    cols,
+                    rows,
+                    cell_width_px,
+                    cell_height_px,
+                },
+            )
+            .await;
+            *fast_poll = true;
+        }
+        RpcReq::Scroll { id, action } => {
+            let _ = call_client(client, state, Command::SessionScroll { id, action }).await;
+            *fast_poll = true;
+        }
+        RpcReq::LayoutAuto { mode } => {
+            let _ = call_client(client, state, Command::LayoutAuto { mode }).await;
+            sync_metadata(client, state).await;
+        }
+        RpcReq::LayoutApply { layout } => {
+            let _ = call_client(client, state, Command::LayoutApply { layout }).await;
+            sync_metadata(client, state).await;
+        }
+        RpcReq::LayoutSave { name } => {
+            let _ = call_client(client, state, Command::LayoutSave { name }).await;
+            state.lock().unwrap().status = "layout saved".into();
+        }
+        RpcReq::LayoutLoad { name } => {
+            let _ = call_client(client, state, Command::LayoutLoad { name }).await;
+            sync_metadata(client, state).await;
+        }
+        RpcReq::CheckpointCreate { session_id, label } => {
+            if let Some(CommandResult::Checkpoint(cp)) = call_client(
+                client,
+                state,
+                Command::CheckpointCreate {
+                    session_id,
+                    label,
+                    agent_meta: AgentMeta::default(),
+                },
+            )
+            .await
+            {
+                state.lock().unwrap().status =
+                    format!("checkpoint {} saved", &cp.id.to_string()[..8]);
+                if let Some(CommandResult::CheckpointList { checkpoints }) =
+                    call_client(client, state, Command::CheckpointList { session_id: None }).await
+                {
+                    state.lock().unwrap().checkpoints = checkpoints;
+                }
+            }
+        }
+        RpcReq::CheckpointList => {
+            if let Some(CommandResult::CheckpointList { checkpoints }) =
+                call_client(client, state, Command::CheckpointList { session_id: None }).await
+            {
+                state.lock().unwrap().checkpoints = checkpoints;
+            }
+        }
+        RpcReq::CheckpointRestore { checkpoint_id } => {
+            if let Some(CommandResult::Session(info)) = call_client(
+                client,
+                state,
+                Command::CheckpointRestore { checkpoint_id },
+            )
+            .await
+            {
+                state.lock().unwrap().last_created_session = Some(info.id);
+                sync_metadata(client, state).await;
+                *fast_poll = true;
+            }
+        }
+        RpcReq::HarnessSpawn {
+            kind,
+            cwd,
+            cols,
+            rows,
+        } => {
+            match call_client(
+                client,
+                state,
+                Command::HarnessSpawn {
+                    kind: kind.clone(),
+                    opts: HarnessOpts {
+                        cwd: Some(cwd),
+                        cols: Some(cols),
+                        rows: Some(rows),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            {
+                Some(CommandResult::Session(info)) => {
+                    state.lock().unwrap().last_created_session = Some(info.id);
+                    sync_metadata(client, state).await;
+                    *fast_poll = true;
+                }
+                Some(CommandResult::Error { message }) => {
+                    state.lock().unwrap().status = message;
+                }
+                _ => {}
+            }
+        }
+        RpcReq::DropPaths { session_id, paths } => {
+            let n = paths.len();
+            let _ = call_client(
+                client,
+                state,
+                Command::Ui {
+                    action: aibterm_core::UiAction::DropPaths { session_id, paths },
+                },
+            )
+            .await;
+            state.lock().unwrap().status = format!("dropped {n} path(s)");
+            *fast_poll = true;
+        }
+    }
+}
+
+fn resolve_sibling_bin(name: &str) -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    which::which(name).map_err(|e| format!("{e}; aibterm daemon start"))
+}

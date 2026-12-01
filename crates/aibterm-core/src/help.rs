@@ -6,7 +6,7 @@ SURFACES
   aibtermd          Session daemon (Unix socket; optional TCP for SSH)
   aibterm           CLI client
   aibterm tui       Terminal UI
-  aibterm gui       GUI egui+wgpu (menus, DnD, write bar)
+  aibterm gui       GUI egui+wgpu (styled VT grid, tabs, splits, palette)
   aibterm mcp       MCP stdio server for coding agents
 
 ONBOARDING
@@ -14,10 +14,10 @@ ONBOARDING
   aibterm init | doctor | guide
 
 KEYS (TUI)
-  ? / F1            Help overlay
-  q / Ctrl-c        Quit client (daemon keeps running)
-  Tab               Focus next pane
-  Shift-Tab         Focus previous pane
+  Ctrl-b then ?     Help overlay
+  Ctrl-b then q     Quit client (daemon keeps running)
+  Ctrl-b then n     New shell session
+  Ctrl-b then Tab   Focus next / previous pane
   Ctrl-b then %     Split vertical (layout tile)
   Ctrl-b then "     Split horizontal
   Ctrl-b then s     Auto-stack sessions
@@ -27,12 +27,20 @@ KEYS (TUI)
   Right-click       Context menu (when mouse enabled)
 
 KEYS (GUI)
-  ? / F1            Help window
-  ⌘N / Ctrl-N       New shell
-  Enter             Send write-bar line to focused session
-  Drag chips        Reorder panes
-  Drop files        Paste paths into focused session
-  Right-click       Context menu
+  Click + type      Direct PTY keyboard input (VT100+/xterm/Kitty + mouse)
+  ⌘N / ⌘T           New shell tab
+  ⌘W                Close / kill focused session
+  ⌘D / ⌘⇧D          Split right / Split down
+  ⌘1–⌘9 / ⌘[ ⌘]     Switch tab / previous-next tab
+  ⌘K / ⌘⇧P          Command Palette
+  ⌘C / ⌘V           Copy selection (or screen) / Paste
+  ⌘+ / ⌘- / ⌘0      Zoom font in / out / reset
+  ⌘⇧K               Clear terminal screen
+  Scroll / ⇧PgUp    Scrollback history (Shift+drag selects when mouse tracked)
+  Drop files        Paste shell-quoted paths into focused session
+  Right-click       Context menu (Copy, Paste, Split, Checkpoint, Kill)
+  ⌘/                Help window (F1 reaches terminal apps like vim)
+  View → Input      Switch between Terminal (direct) and Command line + output
 
 REMOTE / SSH
   Local socket:     $AIBTERM_SOCK or ~/.aibterm/aibtermd.sock

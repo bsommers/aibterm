@@ -2,11 +2,318 @@ use crate::ids::{AgentAddr, CheckpointId, SessionId};
 use crate::layout::{AutoLayoutMode, LayoutSpec};
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+pub const STYLE_BOLD: u16 = 1 << 0;
+pub const STYLE_ITALIC: u16 = 1 << 1;
+pub const STYLE_FAINT: u16 = 1 << 2;
+pub const STYLE_UNDERLINE: u16 = 1 << 3;
+pub const STYLE_STRIKETHROUGH: u16 = 1 << 4;
+pub const STYLE_INVERSE: u16 = 1 << 5;
+pub const STYLE_INVISIBLE: u16 = 1 << 6;
+pub const STYLE_OVERLINE: u16 = 1 << 7;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenMode {
     Plain,
     Summary,
+    Styled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScrollAction {
+    Delta { lines: i32 },
+    Top,
+    Bottom,
+    Row { row: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyledSpan {
+    pub col: u16,
+    pub width: u16,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub flags: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StyledRow {
+    #[serde(default)]
+    pub spans: Vec<StyledSpan>,
+    #[serde(default)]
+    pub wrapped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyledScreen {
+    #[serde(default)]
+    pub rows: Vec<StyledRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_fg: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_bg: Option<[u8; 3]>,
+    #[serde(default)]
+    pub scroll_total: u64,
+    #[serde(default)]
+    pub scroll_offset: u64,
+    #[serde(default)]
+    pub scroll_len: u64,
+    #[serde(default = "default_true")]
+    pub viewport_active: bool,
+    #[serde(default)]
+    pub alt_screen: bool,
+    #[serde(default)]
+    pub app_cursor: bool,
+    #[serde(default)]
+    pub bracketed_paste: bool,
+    #[serde(default)]
+    pub mouse_tracking: bool,
+    #[serde(default)]
+    pub focus_reporting: bool,
+    #[serde(default)]
+    pub kitty_report_events: bool,
+    #[serde(default)]
+    pub bell_seq: u64,
+    #[serde(default)]
+    pub clipboard_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vt_cursor_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_viewport: Option<(u16, u16)>,
+}
+
+impl Default for StyledScreen {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            default_fg: None,
+            default_bg: None,
+            scroll_total: 0,
+            scroll_offset: 0,
+            scroll_len: 0,
+            viewport_active: true,
+            alt_screen: false,
+            app_cursor: false,
+            bracketed_paste: false,
+            mouse_tracking: false,
+            focus_reporting: false,
+            kitty_report_events: false,
+            bell_seq: 0,
+            clipboard_seq: 0,
+            clipboard_text: None,
+            vt_cursor_shape: None,
+            cursor_viewport: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TermKey {
+    Escape,
+    Enter,
+    Tab,
+    Backspace,
+    Space,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Pause,
+    PrintScreen,
+    ScrollLock,
+    ContextMenu,
+    Help,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Backquote,
+    Minus,
+    Equal,
+    BracketLeft,
+    BracketRight,
+    Backslash,
+    Semicolon,
+    Quote,
+    Comma,
+    Period,
+    Slash,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadAdd,
+    NumpadSubtract,
+    NumpadMultiply,
+    NumpadDivide,
+    NumpadDecimal,
+    NumpadEnter,
+    NumpadEqual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAction {
+    #[default]
+    Press,
+    Repeat,
+    Release,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KeyMods {
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub super_key: bool,
+    #[serde(default)]
+    pub caps_lock: bool,
+    #[serde(default)]
+    pub num_lock: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalKeyEvent {
+    pub key: TermKey,
+    #[serde(default)]
+    pub action: KeyAction,
+    #[serde(default)]
+    pub mods: KeyMods,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utf8: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unshifted_codepoint: Option<char>,
+    #[serde(default)]
+    pub option_as_alt: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    WheelUp,
+    WheelDown,
+    Button4,
+    Button5,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalMouseEvent {
+    pub action: MouseAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<MouseButton>,
+    #[serde(default)]
+    pub mods: KeyMods,
+    pub x_px: f32,
+    pub y_px: f32,
+    pub screen_width_px: u32,
+    pub screen_height_px: u32,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    #[serde(default)]
+    pub any_button_pressed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +397,8 @@ pub struct SessionInfo {
     pub id: SessionId,
     pub title: String,
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwd: Option<String>,
     pub cols: u16,
     pub rows: u16,
     pub alive: bool,
@@ -182,6 +491,30 @@ pub enum Command {
         id: SessionId,
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        cell_width_px: u32,
+        #[serde(default)]
+        cell_height_px: u32,
+    },
+    SessionScroll {
+        id: SessionId,
+        action: ScrollAction,
+    },
+    SessionKey {
+        id: SessionId,
+        event: TerminalKeyEvent,
+    },
+    SessionMouse {
+        id: SessionId,
+        event: TerminalMouseEvent,
+    },
+    SessionPaste {
+        id: SessionId,
+        text: String,
+    },
+    SessionFocus {
+        id: SessionId,
+        focused: bool,
     },
     LayoutApply {
         layout: LayoutSpec,
@@ -246,6 +579,21 @@ pub enum CommandResult {
         text: String,
         cols: u16,
         rows: u16,
+        /// 0-based cursor column within the active screen.
+        #[serde(default)]
+        cursor_col: u16,
+        /// 0-based cursor row within the active screen.
+        #[serde(default)]
+        cursor_row: u16,
+        /// DEC mode 25 — cursor visible.
+        #[serde(default = "default_true")]
+        cursor_visible: bool,
+        /// Rich cell/style/scrollback snapshot when requested with `ScreenMode::Styled`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        styled: Option<StyledScreen>,
+        /// Monotonic screen update generation for change detection.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        generation: u64,
     },
     Layout(LayoutSpec),
     Checkpoint(CheckpointInfo),

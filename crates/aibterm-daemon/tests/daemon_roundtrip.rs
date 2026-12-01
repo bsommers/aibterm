@@ -88,7 +88,7 @@ async fn create_write_screen_kill() {
     client
         .call(Command::SessionWrite {
             id,
-            data: "printf 'aibterm-ok\\n'\n".into(),
+            data: "printf '\\033[32maibterm-ok\\033[0m\\n'\n".into(),
         })
         .await
         .unwrap();
@@ -98,19 +98,48 @@ async fn create_write_screen_kill() {
     let screen = client
         .call(Command::SessionReadScreen {
             id,
-            mode: ScreenMode::Plain,
+            mode: ScreenMode::Styled,
         })
         .await
         .unwrap();
     match screen {
-        CommandResult::Screen { text, .. } => {
+        CommandResult::Screen {
+            text,
+            styled,
+            generation,
+            ..
+        } => {
             assert!(
                 text.contains("aibterm-ok") || text.contains("printf"),
                 "screen was: {text:?}"
             );
+            let styled = styled.expect("styled screen expected");
+            assert!(!styled.rows.is_empty());
+            assert!(generation > 0);
+            let has_colored_span = styled
+                .rows
+                .iter()
+                .flat_map(|r| r.spans.iter())
+                .any(|s| s.fg.is_some());
+            assert!(has_colored_span, "expected at least one ANSI-colored span");
         }
         other => panic!("unexpected {other:?}"),
     }
+
+    client
+        .call(Command::SessionScroll {
+            id,
+            action: ScrollAction::Top,
+        })
+        .await
+        .unwrap();
+    client
+        .call(Command::SessionScroll {
+            id,
+            action: ScrollAction::Bottom,
+        })
+        .await
+        .unwrap();
 
     // mailbox
     client
@@ -201,4 +230,181 @@ async fn create_write_screen_kill() {
     let _ = client
         .call(Command::SessionKill { id: restored_id })
         .await;
+}
+
+#[tokio::test]
+async fn vim_escape_and_exit() {
+    if !matches!(
+        ProcessCommand::new("vim").arg("--version").output(),
+        Ok(out) if out.status.success()
+    ) {
+        return;
+    }
+    let guard = start_daemon();
+    let mut client = Client::connect(ConnectOpts {
+        unix: Some(guard.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    })
+    .await
+    .expect("connect");
+
+    let cwd = std::env::temp_dir().display().to_string();
+    let created = client
+        .call(Command::SessionCreate {
+            cwd,
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap();
+    let id = match created {
+        CommandResult::Session(s) => s.id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    client
+        .call(Command::SessionWrite {
+            id,
+            data: "vim -Nu NONE\r".into(),
+        })
+        .await
+        .unwrap();
+
+    // Wait until vim enters alternate screen.
+    let mut in_alt = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let CommandResult::Screen {
+            styled: Some(s), ..
+        } = client
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Styled,
+            })
+            .await
+            .unwrap()
+        {
+            if s.alt_screen {
+                in_alt = true;
+                break;
+            }
+        }
+    }
+    assert!(in_alt, "vim did not enter alternate screen");
+
+    // Enter Insert mode (`i`), type text, press Escape via SessionKey, then `:q!` + Enter.
+    let send_key = |key: TermKey, utf8: Option<&str>| TerminalKeyEvent {
+        key,
+        action: KeyAction::Press,
+        mods: KeyMods::default(),
+        utf8: utf8.map(str::to_string),
+        unshifted_codepoint: utf8.and_then(|s| s.chars().next()),
+        option_as_alt: true,
+    };
+
+    client
+        .call(Command::SessionKey {
+            id,
+            event: send_key(TermKey::I, Some("i")),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client
+        .call(Command::SessionWrite {
+            id,
+            data: "hello-vim".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let screen = client
+        .call(Command::SessionReadScreen {
+            id,
+            mode: ScreenMode::Plain,
+        })
+        .await
+        .unwrap();
+    match screen {
+        CommandResult::Screen { text, .. } => {
+            assert!(text.contains("hello-vim"), "vim insert failed: {text:?}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    client
+        .call(Command::SessionKey {
+            id,
+            event: send_key(TermKey::Escape, None),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    client
+        .call(Command::SessionWrite {
+            id,
+            data: ":q!".into(),
+        })
+        .await
+        .unwrap();
+    client
+        .call(Command::SessionKey {
+            id,
+            event: send_key(TermKey::Enter, None),
+        })
+        .await
+        .unwrap();
+
+    // Wait until vim exits alternate screen back to /bin/sh.
+    let mut exited_alt = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let CommandResult::Screen {
+            styled: Some(s), ..
+        } = client
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Styled,
+            })
+            .await
+            .unwrap()
+        {
+            if !s.alt_screen {
+                exited_alt = true;
+                break;
+            }
+        }
+    }
+    assert!(exited_alt, "vim did not exit on Esc -> :q!");
+
+    client
+        .call(Command::SessionWrite {
+            id,
+            data: "echo VIM_EXITED_OK\r".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let final_screen = client
+        .call(Command::SessionReadScreen {
+            id,
+            mode: ScreenMode::Plain,
+        })
+        .await
+        .unwrap();
+    match final_screen {
+        CommandResult::Screen { text, .. } => {
+            assert!(
+                text.contains("VIM_EXITED_OK"),
+                "shell prompt did not receive echo after vim exit: {text:?}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let _ = client.call(Command::SessionKill { id }).await;
 }

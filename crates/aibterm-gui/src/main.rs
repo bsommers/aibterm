@@ -1,487 +1,928 @@
-//! Phase 1.5 egui+wgpu GUI: panes, write bar, menus, DnD, help, reconnect.
+//! Modern, daemon-first terminal GUI powered by libghostty-vt RenderState + egui/wgpu.
 
-use aibterm_client::{Client, ConnectOpts};
-use aibterm_core::*;
-use eframe::egui;
-use std::sync::{Arc, Mutex};
+mod chrome;
+mod input;
+mod layout_view;
+mod prefs;
+mod rpc;
+mod terminal_view;
+mod theme;
+
+use aibterm_core::{ScrollAction, SessionId, SplitDir};
+use chrome::{
+    centered_card, draw_command_palette, draw_command_split_bar, draw_help_window, draw_status_bar,
+    draw_top_bar, CommandSplitParams, PaletteAction, TopBarAction,
+};
+use eframe::egui::{self, Frame, Key, Margin};
+use input::{collect_terminal_inputs, gui_shortcut_mod, TerminalInputItem};
+use layout_view::{render_layout, LayoutRenderParams, PaneAction};
+use prefs::{CursorStyle, GuiPrefs, InteractionMode, ThemeId};
+use rpc::{RpcHandle, RpcReq, RpcSnapshot};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use terminal_view::{extract_selected_text, SelectionRange, TerminalContextAction};
+use theme::{apply_theme, ghost_btn, install_system_fonts, primary_btn, ThemePalette};
 
 fn main() -> eframe::Result<()> {
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 760.0])
+            .with_inner_size([1320.0, 840.0])
+            .with_min_inner_size([780.0, 480.0])
             .with_title("aibterm"),
         ..Default::default()
     };
-
-    let mut app = GuiApp {
-        rt,
-        client: None,
-        sessions: vec![],
-        screens: vec![],
-        focus: 0,
-        show_help: false,
-        status: "connecting…".into(),
-        context_session: None,
-        frame_count: 0,
-        input: String::new(),
-        connect_error: None,
-    };
-    app.try_connect();
 
     eframe::run_native(
         "aibterm",
         options,
         Box::new(|cc| {
-            apply_theme(&cc.egui_ctx);
-            Ok(Box::new(app))
+            let prefs = GuiPrefs::load();
+            let theme = ThemePalette::for_id(prefs.theme);
+            install_system_fonts(&cc.egui_ctx);
+            apply_theme(&cc.egui_ctx, &theme, prefs.font_size);
+            let rpc = RpcHandle::start(cc.egui_ctx.clone());
+            Ok(Box::new(GuiApp::new(rpc, prefs)))
         }),
     )
 }
 
-fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgb(5, 8, 17);
-    visuals.panel_fill = egui::Color32::from_rgb(11, 20, 40);
-    visuals.override_text_color = Some(egui::Color32::from_rgb(240, 246, 252));
-    visuals.widgets.inactive.bg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 229, 255));
-    visuals.selection.bg_fill = egui::Color32::from_rgb(2, 132, 199);
-    ctx.set_visuals(visuals);
-}
-
 struct GuiApp {
-    rt: tokio::runtime::Runtime,
-    client: Option<Arc<Mutex<Client>>>,
-    sessions: Vec<SessionInfo>,
-    screens: Vec<String>,
-    focus: usize,
+    rpc: RpcHandle,
+    prefs: GuiPrefs,
+    focused: Option<SessionId>,
+    auto_spawned_initial: bool,
     show_help: bool,
-    status: String,
-    context_session: Option<SessionId>,
-    frame_count: u64,
-    input: String,
-    connect_error: Option<String>,
+    show_palette: bool,
+    palette_query: String,
+    palette_selected: usize,
+    command_line: String,
+    command_history: Vec<String>,
+    command_history_idx: Option<usize>,
+    term_focus_id: egui::Id,
+    command_id: egui::Id,
+    term_wants_focus: bool,
+    selection: Option<SelectionRange>,
+    scroll_accums: HashMap<SessionId, f32>,
+    last_resizes: HashMap<SessionId, (u16, u16, u32, u32)>,
+    pending_paste: Option<SessionId>,
+    last_focus_sent: Option<(SessionId, bool)>,
+    last_clipboard_seq: HashMap<SessionId, u64>,
+    last_bell_seq: HashMap<SessionId, u64>,
+    bell_until: HashMap<SessionId, Instant>,
 }
 
 impl GuiApp {
-    fn try_connect(&mut self) {
-        match self.rt.block_on(Client::connect(ConnectOpts::default())) {
-            Ok(c) => {
-                self.client = Some(Arc::new(Mutex::new(c)));
-                self.connect_error = None;
-                self.status = "connected".into();
-                self.refresh();
-            }
-            Err(e) => {
-                self.client = None;
-                self.connect_error = Some(e.to_string());
-                self.status = "disconnected".into();
-            }
+    fn new(rpc: RpcHandle, prefs: GuiPrefs) -> Self {
+        Self {
+            rpc,
+            prefs,
+            focused: None,
+            auto_spawned_initial: false,
+            show_help: false,
+            show_palette: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            command_line: String::new(),
+            command_history: Vec::new(),
+            command_history_idx: None,
+            term_focus_id: egui::Id::new("aibterm_terminal_focus"),
+            command_id: egui::Id::new("aibterm_command_line"),
+            term_wants_focus: true,
+            selection: None,
+            scroll_accums: HashMap::new(),
+            last_resizes: HashMap::new(),
+            pending_paste: None,
+            last_focus_sent: None,
+            last_clipboard_seq: HashMap::new(),
+            last_bell_seq: HashMap::new(),
+            bell_until: HashMap::new(),
         }
     }
 
-    #[allow(clippy::await_holding_lock)]
-    fn call(&self, cmd: Command) -> anyhow::Result<CommandResult> {
-        let client = self
-            .client
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("not connected to aibtermd"))?;
-        self.rt.block_on(async move {
-            let mut c = client.lock().unwrap();
-            c.call(cmd).await
-        })
-    }
-
-    fn refresh(&mut self) {
-        if self.client.is_none() {
-            return;
-        }
-        match self.call(Command::SessionList) {
-            Ok(CommandResult::SessionList { sessions }) => {
-                self.sessions = sessions;
-                if self.focus >= self.sessions.len() {
-                    self.focus = self.sessions.len().saturating_sub(1);
+    fn default_cwd(&self, snap: &RpcSnapshot) -> String {
+        if let Some(id) = self.focused {
+            if let Some(s) = snap.sessions.iter().find(|s| s.id == id) {
+                if let Some(pwd) = &s.pwd {
+                    if !pwd.is_empty() {
+                        return pwd.clone();
+                    }
                 }
-                self.screens = self
-                    .sessions
-                    .iter()
-                    .map(|s| {
-                        self.call(Command::SessionReadScreen {
-                            id: s.id,
-                            mode: ScreenMode::Plain,
-                        })
-                        .ok()
-                        .and_then(|r| match r {
-                            CommandResult::Screen { text, .. } => Some(text),
-                            _ => None,
-                        })
-                        .unwrap_or_default()
-                    })
-                    .collect();
-                self.status = format!("{} session(s)", self.sessions.len());
+                if !s.cwd.is_empty() {
+                    return s.cwd.clone();
+                }
             }
-            Ok(CommandResult::Error { message }) => self.status = message,
-            Err(e) => {
-                self.status = e.to_string();
-                self.client = None;
-                self.connect_error = Some(e.to_string());
-            }
-            _ => {}
         }
-    }
-
-    fn new_shell(&mut self) {
-        let cwd = std::env::current_dir()
-            .unwrap_or_default()
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
             .display()
-            .to_string();
-        match self.call(Command::SessionCreate {
-            cwd,
-            cols: 100,
-            rows: 30,
-            shell: None,
-        }) {
-            Ok(_) => {
-                self.status = "session created".into();
-                self.refresh();
+            .to_string()
+    }
+
+    fn focused_grid_size(&self, snap: &RpcSnapshot) -> (u16, u16) {
+        if let Some(id) = self.focused {
+            if let Some(sc) = snap.screens.get(&id) {
+                if sc.cols >= 20 && sc.rows >= 5 {
+                    return (sc.cols, sc.rows);
+                }
             }
-            Err(e) => self.status = e.to_string(),
+        }
+        (100, 32)
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, id: ThemeId) {
+        self.prefs.theme = id;
+        self.prefs.save();
+        let theme = ThemePalette::for_id(id);
+        apply_theme(ctx, &theme, self.prefs.font_size);
+    }
+
+    fn adjust_zoom(&mut self, ctx: &egui::Context, delta: f32) {
+        self.prefs.font_size = (self.prefs.font_size + delta).clamp(10.0, 28.0);
+        self.prefs.save();
+        let theme = ThemePalette::for_id(self.prefs.theme);
+        apply_theme(ctx, &theme, self.prefs.font_size);
+    }
+
+    fn reset_zoom(&mut self, ctx: &egui::Context) {
+        self.prefs.font_size = 14.0;
+        self.prefs.save();
+        let theme = ThemePalette::for_id(self.prefs.theme);
+        apply_theme(ctx, &theme, self.prefs.font_size);
+    }
+
+    fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.prefs.cursor_style = style;
+        self.prefs.save();
+    }
+
+    fn set_interaction(&mut self, mode: InteractionMode) {
+        self.prefs.interaction = mode;
+        self.prefs.save();
+        self.term_wants_focus = true;
+    }
+
+    fn focus_session(&mut self, snap: &RpcSnapshot, id: SessionId) {
+        self.focused = Some(id);
+        self.term_wants_focus = true;
+        let mut layout = snap.layout.clone();
+        if layout.focused != Some(id) {
+            layout.focus_session(id);
+            self.rpc.send(RpcReq::LayoutApply { layout });
         }
     }
 
-    fn focused_id(&self) -> Option<SessionId> {
-        self.sessions.get(self.focus).map(|s| s.id)
+    fn copy_focused_or_selection(&self, ctx: &egui::Context, snap: &RpcSnapshot, id: SessionId) {
+        if let Some(sel) = self.selection {
+            if sel.session_id == id && !sel.is_empty() {
+                if let Some(sc) = snap.screens.get(&id) {
+                    let text = extract_selected_text(&sc.styled, &sc.text, sel);
+                    ctx.copy_text(text);
+                    return;
+                }
+            }
+        }
+        if let Some(sc) = snap.screens.get(&id) {
+            ctx.copy_text(sc.text.clone());
+        }
     }
 
-    fn send_input(&mut self) {
-        let Some(id) = self.focused_id() else {
-            self.status = "no focused session".into();
-            return;
-        };
-        if self.input.is_empty() {
-            return;
-        }
-        let mut data = self.input.clone();
-        if !data.ends_with('\n') {
-            data.push('\n');
-        }
-        match self.call(Command::SessionWrite { id, data }) {
-            Ok(_) => {
-                self.input.clear();
-                self.status = "wrote to session".into();
-                self.refresh();
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context, snap: &RpcSnapshot) {
+        let mut new_shell = false;
+        let mut kill_focused = false;
+        let mut split_dir: Option<SplitDir> = None;
+        let mut tab_index: Option<usize> = None;
+        let mut tab_step: isize = 0;
+        let mut toggle_palette = false;
+        let mut copy_req = false;
+        let mut paste_req = false;
+        let mut zoom_delta: Option<f32> = None;
+        let mut zoom_reset = false;
+        let mut clear_screen = false;
+        let mut scroll_delta: Option<i32> = None;
+
+        ctx.input(|i| {
+            if i.modifiers.shift && i.key_pressed(Key::PageUp) {
+                scroll_delta = Some(-12);
             }
-            Err(e) => self.status = e.to_string(),
+            if i.modifiers.shift && i.key_pressed(Key::PageDown) {
+                scroll_delta = Some(12);
+            }
+            if !gui_shortcut_mod(i.modifiers) {
+                return;
+            }
+            if i.key_pressed(Key::Slash) || (!cfg!(target_os = "macos") && i.key_pressed(Key::H)) {
+                self.show_help = !self.show_help;
+            } else if i.key_pressed(Key::N) || i.key_pressed(Key::T) {
+                new_shell = true;
+            } else if i.key_pressed(Key::W) {
+                kill_focused = true;
+            } else if i.key_pressed(Key::D) {
+                split_dir = Some(if i.modifiers.shift {
+                    SplitDir::Horizontal
+                } else {
+                    SplitDir::Vertical
+                });
+            } else if i.key_pressed(Key::K) && i.modifiers.shift && cfg!(target_os = "macos") {
+                clear_screen = true;
+            } else if i.key_pressed(Key::K) || (i.modifiers.shift && i.key_pressed(Key::P)) {
+                toggle_palette = true;
+            } else if i.key_pressed(Key::C) {
+                copy_req = true;
+            } else if i.key_pressed(Key::V) {
+                paste_req = true;
+            } else if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                zoom_delta = Some(1.0);
+            } else if i.key_pressed(Key::Minus) {
+                zoom_delta = Some(-1.0);
+            } else if i.key_pressed(Key::Num0) {
+                zoom_reset = true;
+            } else if i.key_pressed(Key::OpenBracket) {
+                tab_step = -1;
+            } else if i.key_pressed(Key::CloseBracket) {
+                tab_step = 1;
+            } else {
+                let nums = [
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Num8,
+                    Key::Num9,
+                ];
+                for (idx, k) in nums.iter().enumerate() {
+                    if i.key_pressed(*k) {
+                        tab_index = Some(idx);
+                    }
+                }
+            }
+        });
+
+        if toggle_palette {
+            self.show_palette = !self.show_palette;
+            if self.show_palette {
+                self.palette_selected = 0;
+                self.rpc.send(RpcReq::CheckpointList);
+            } else {
+                self.term_wants_focus = true;
+            }
+        }
+        if new_shell {
+            let (cols, rows) = self.focused_grid_size(snap);
+            self.rpc.send(RpcReq::CreateSession {
+                cwd: self.default_cwd(snap),
+                cols,
+                rows,
+                shell: None,
+            });
+        }
+        if kill_focused {
+            if let Some(id) = self.focused {
+                self.rpc.send(RpcReq::KillSession { id });
+            }
+        }
+        if let Some(dir) = split_dir {
+            if let Some(target) = self.focused {
+                let (cols, rows) = self.focused_grid_size(snap);
+                self.rpc.send(RpcReq::SplitSession {
+                    target,
+                    dir,
+                    cwd: self.default_cwd(snap),
+                    cols: (cols / 2).max(20),
+                    rows: (rows / 2).max(5),
+                });
+            }
+        }
+        if let Some(idx) = tab_index {
+            if let Some(s) = snap.sessions.get(idx) {
+                self.focus_session(snap, s.id);
+            }
+        }
+        if tab_step != 0 && !snap.sessions.is_empty() {
+            let cur = self
+                .focused
+                .and_then(|id| snap.sessions.iter().position(|s| s.id == id))
+                .unwrap_or(0);
+            let len = snap.sessions.len() as isize;
+            let next = ((cur as isize + tab_step).rem_euclid(len)) as usize;
+            self.focus_session(snap, snap.sessions[next].id);
+        }
+        if copy_req {
+            if let Some(id) = self.focused {
+                self.copy_focused_or_selection(ctx, snap, id);
+            }
+        }
+        if paste_req {
+            if let Some(id) = self.focused {
+                self.pending_paste = Some(id);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+        }
+        if let Some(d) = zoom_delta {
+            self.adjust_zoom(ctx, d);
+        }
+        if zoom_reset {
+            self.reset_zoom(ctx);
+        }
+        if clear_screen {
+            if let Some(id) = self.focused {
+                self.rpc.send(RpcReq::Write {
+                    id,
+                    data: "\x0c".into(),
+                });
+            }
+        }
+        if let Some(lines) = scroll_delta {
+            if let Some(id) = self.focused {
+                self.rpc.send(RpcReq::Scroll {
+                    id,
+                    action: ScrollAction::Delta { lines },
+                });
+            }
+        }
+    }
+
+    fn apply_palette_action(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &RpcSnapshot,
+        act: PaletteAction,
+    ) {
+        let (cols, rows) = self.focused_grid_size(snap);
+        let cwd = self.default_cwd(snap);
+        match act {
+            PaletteAction::NewShell => self.rpc.send(RpcReq::CreateSession {
+                cwd,
+                cols,
+                rows,
+                shell: None,
+            }),
+            PaletteAction::SplitRight => {
+                if let Some(target) = self.focused {
+                    self.rpc.send(RpcReq::SplitSession {
+                        target,
+                        dir: SplitDir::Vertical,
+                        cwd,
+                        cols: (cols / 2).max(20),
+                        rows,
+                    });
+                }
+            }
+            PaletteAction::SplitDown => {
+                if let Some(target) = self.focused {
+                    self.rpc.send(RpcReq::SplitSession {
+                        target,
+                        dir: SplitDir::Horizontal,
+                        cwd,
+                        cols,
+                        rows: (rows / 2).max(5),
+                    });
+                }
+            }
+            PaletteAction::CloseSession => {
+                if let Some(id) = self.focused {
+                    self.rpc.send(RpcReq::KillSession { id });
+                }
+            }
+            PaletteAction::ClearScreen => {
+                if let Some(id) = self.focused {
+                    self.rpc.send(RpcReq::Write {
+                        id,
+                        data: "\x0c".into(),
+                    });
+                }
+            }
+            PaletteAction::ToggleInputMode => {
+                let next = match self.prefs.interaction {
+                    InteractionMode::Terminal => InteractionMode::CommandSplit,
+                    InteractionMode::CommandSplit => InteractionMode::Terminal,
+                };
+                self.set_interaction(next);
+            }
+            PaletteAction::SetTheme(t) => self.set_theme(ctx, t),
+            PaletteAction::SetCursor(c) => self.set_cursor_style(c),
+            PaletteAction::LayoutAuto(mode) => self.rpc.send(RpcReq::LayoutAuto { mode }),
+            PaletteAction::LayoutSave => self.rpc.send(RpcReq::LayoutSave {
+                name: "default".into(),
+            }),
+            PaletteAction::LayoutLoad => self.rpc.send(RpcReq::LayoutLoad {
+                name: "default".into(),
+            }),
+            PaletteAction::ZoomIn => self.adjust_zoom(ctx, 1.0),
+            PaletteAction::ZoomOut => self.adjust_zoom(ctx, -1.0),
+            PaletteAction::ZoomReset => self.reset_zoom(ctx),
+            PaletteAction::CreateCheckpoint => {
+                if let Some(session_id) = self.focused {
+                    self.rpc.send(RpcReq::CheckpointCreate {
+                        session_id,
+                        label: "gui".into(),
+                    });
+                }
+            }
+            PaletteAction::RestoreCheckpoint(checkpoint_id) => {
+                self.rpc.send(RpcReq::CheckpointRestore { checkpoint_id });
+            }
+            PaletteAction::SpawnHarness(kind) => self.rpc.send(RpcReq::HarnessSpawn {
+                kind,
+                cwd,
+                cols,
+                rows,
+            }),
+            PaletteAction::ToggleStatusBar => {
+                self.prefs.show_status_bar = !self.prefs.show_status_bar;
+                self.prefs.save();
+            }
+            PaletteAction::ShowHelp => self.show_help = true,
+        }
+        self.term_wants_focus = true;
+    }
+
+    fn apply_top_bar_action(&mut self, ctx: &egui::Context, snap: &RpcSnapshot, act: TopBarAction) {
+        let (cols, rows) = self.focused_grid_size(snap);
+        let cwd = self.default_cwd(snap);
+        match act {
+            TopBarAction::NewShell => self.rpc.send(RpcReq::CreateSession {
+                cwd,
+                cols,
+                rows,
+                shell: None,
+            }),
+            TopBarAction::FocusSession(id) => self.focus_session(snap, id),
+            TopBarAction::KillSession(id) => self.rpc.send(RpcReq::KillSession { id }),
+            TopBarAction::CheckpointSession(session_id) => self.rpc.send(RpcReq::CheckpointCreate {
+                session_id,
+                label: "gui".into(),
+            }),
+            TopBarAction::CopyScreen(id) => {
+                if let Some(sc) = snap.screens.get(&id) {
+                    ctx.copy_text(sc.text.clone());
+                }
+            }
+            TopBarAction::Split(dir) => {
+                if let Some(target) = self.focused {
+                    self.rpc.send(RpcReq::SplitSession {
+                        target,
+                        dir,
+                        cwd,
+                        cols: (cols / 2).max(20),
+                        rows: (rows / 2).max(5),
+                    });
+                }
+            }
+            TopBarAction::LayoutAuto(mode) => self.rpc.send(RpcReq::LayoutAuto { mode }),
+            TopBarAction::LayoutSave => self.rpc.send(RpcReq::LayoutSave {
+                name: "default".into(),
+            }),
+            TopBarAction::LayoutLoad => self.rpc.send(RpcReq::LayoutLoad {
+                name: "default".into(),
+            }),
+            TopBarAction::SetInteraction(mode) => self.set_interaction(mode),
+            TopBarAction::SetCursor(style) => self.set_cursor_style(style),
+            TopBarAction::SetTheme(tid) => self.set_theme(ctx, tid),
+            TopBarAction::ZoomDelta(d) => self.adjust_zoom(ctx, d),
+            TopBarAction::ZoomReset => self.reset_zoom(ctx),
+            TopBarAction::ToggleOptionAsAlt => {
+                self.prefs.option_as_alt = !self.prefs.option_as_alt;
+                self.prefs.save();
+            }
+            TopBarAction::ToggleStatusBar => {
+                self.prefs.show_status_bar = !self.prefs.show_status_bar;
+                self.prefs.save();
+            }
+            TopBarAction::SpawnHarness(kind) => self.rpc.send(RpcReq::HarnessSpawn {
+                kind,
+                cwd,
+                cols,
+                rows,
+            }),
+            TopBarAction::OpenPalette => {
+                self.show_palette = true;
+                self.palette_selected = 0;
+                self.rpc.send(RpcReq::CheckpointList);
+            }
+            TopBarAction::ToggleHelp => self.show_help = !self.show_help,
         }
     }
 }
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        let theme = ThemePalette::for_id(self.prefs.theme);
+        let snap = self.rpc.snapshot();
 
-        // Global keys
-        if ctx.input(|i| i.key_pressed(egui::Key::F1) || (i.key_pressed(egui::Key::Slash) && i.modifiers.shift))
-            || ctx.input(|i| i.key_pressed(egui::Key::Questionmark))
+        if let Some(created) = self.rpc.take_last_created() {
+            self.focused = Some(created);
+            self.term_wants_focus = true;
+        }
+        if snap.initial_check_done
+            && snap.connected
+            && snap.sessions.is_empty()
+            && !self.auto_spawned_initial
         {
-            self.show_help = true;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::N) && i.modifiers.command) {
-            self.new_shell();
-        }
-
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("Session", |ui| {
-                    if ui.button("New shell  (⌘N)").clicked() {
-                        self.new_shell();
-                        ui.close_menu();
-                    }
-                    if ui.button("Refresh").clicked() {
-                        self.refresh();
-                        ui.close_menu();
-                    }
-                    if ui.button("Reconnect").clicked() {
-                        self.try_connect();
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("Layout", |ui| {
-                    for (label, mode) in [
-                        ("Tile", AutoLayoutMode::Tile),
-                        ("Stack", AutoLayoutMode::Stack),
-                        ("Grid", AutoLayoutMode::Grid),
-                    ] {
-                        if ui.button(label).clicked() {
-                            let _ = self.call(Command::LayoutAuto { mode });
-                            ui.close_menu();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Save default").clicked() {
-                        let _ = self.call(Command::LayoutSave {
-                            name: "default".into(),
-                        });
-                        self.status = "layout saved: default".into();
-                        ui.close_menu();
-                    }
-                    if ui.button("Load default").clicked() {
-                        let _ = self.call(Command::LayoutLoad {
-                            name: "default".into(),
-                        });
-                        self.status = "layout loaded: default".into();
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("Help", |ui| {
-                    if ui.button("Help screen…  (?)").clicked() {
-                        self.show_help = true;
-                        ui.close_menu();
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let color = if self.client.is_some() {
-                        egui::Color32::from_rgb(0, 255, 157)
-                    } else {
-                        egui::Color32::from_rgb(255, 184, 0)
-                    };
-                    ui.colored_label(color, &self.status);
-                });
+            self.auto_spawned_initial = true;
+            self.rpc.send(RpcReq::CreateSession {
+                cwd: self.default_cwd(&snap),
+                cols: 100,
+                rows: 32,
+                shell: None,
             });
-        });
+        }
 
-        egui::TopBottomPanel::bottom("input_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("write ▶");
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.input)
-                        .desired_width(ui.available_width() - 80.0)
-                        .hint_text("type then Enter → focused session"),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.send_input();
-                    resp.request_focus();
-                }
-                if ui.button("Send").clicked() {
-                    self.send_input();
-                }
-            });
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.client.is_none() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    ui.heading("Not connected to aibtermd");
-                    if let Some(err) = &self.connect_error {
-                        ui.colored_label(egui::Color32::LIGHT_RED, err);
-                    }
-                    ui.label("Start the daemon, then reconnect.");
-                    ui.monospace("aibtermd   # or: aibterm daemon start");
-                    ui.add_space(12.0);
-                    if ui.button("Reconnect").clicked() {
-                        self.try_connect();
-                    }
-                });
-                return;
+        if let Some(id) = self.focused {
+            if !snap.sessions.iter().any(|s| s.id == id) {
+                self.focused = snap.layout.focused.or_else(|| snap.sessions.first().map(|s| s.id));
             }
+        } else {
+            self.focused = snap.layout.focused.or_else(|| snap.sessions.first().map(|s| s.id));
+        }
 
-            if self.sessions.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.heading("No sessions");
-                    ui.label("Create a shell, or drop files after creating one.");
-                    if ui.button("New shell").clicked() {
-                        self.new_shell();
-                    }
-                });
-                return;
+        let live_ids: HashSet<SessionId> = snap.sessions.iter().map(|s| s.id).collect();
+        self.scroll_accums.retain(|id, _| live_ids.contains(id));
+        self.last_resizes.retain(|id, _| live_ids.contains(id));
+        self.last_clipboard_seq.retain(|id, _| live_ids.contains(id));
+        self.last_bell_seq.retain(|id, _| live_ids.contains(id));
+        self.bell_until.retain(|id, _| live_ids.contains(id));
+
+        let now = Instant::now();
+        for (id, sc) in &snap.screens {
+            let prev_clip = self.last_clipboard_seq.get(id).copied().unwrap_or(0);
+            if sc.styled.clipboard_seq > prev_clip {
+                self.last_clipboard_seq.insert(*id, sc.styled.clipboard_seq);
+                if let Some(text) = &sc.styled.clipboard_text {
+                    ctx.copy_text(text.clone());
+                }
             }
+            let prev_bell = self.last_bell_seq.get(id).copied().unwrap_or(0);
+            if sc.styled.bell_seq > prev_bell {
+                self.last_bell_seq.insert(*id, sc.styled.bell_seq);
+                self.bell_until.insert(*id, now + Duration::from_millis(220));
+            }
+        }
+        let bell_flashes: HashSet<SessionId> = self
+            .bell_until
+            .iter()
+            .filter_map(|(id, until)| (*until > now).then_some(*id))
+            .collect();
+        if !bell_flashes.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
 
-            let session_ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
-            ui.horizontal_wrapped(|ui| {
-                for (i, sid) in session_ids.iter().copied().enumerate() {
-                    let selected = i == self.focus;
-                    let harness = self
-                        .sessions
-                        .get(i)
-                        .and_then(|s| s.harness.as_ref().map(|h| h.as_str()))
-                        .unwrap_or("shell");
-                    let alive = self.sessions.get(i).map(|s| s.alive).unwrap_or(false);
-                    let mark = if alive { "●" } else { "○" };
-                    let label = format!(
-                        "{} {}{} {}",
-                        mark,
-                        if selected { "▶ " } else { "" },
-                        &sid.to_string()[..8],
-                        harness
-                    );
-                    let resp = ui.selectable_label(selected, label);
-                    if resp.clicked() {
-                        self.focus = i;
-                    }
-                    resp.dnd_set_drag_payload(i);
-                    if let Some(src) = resp.dnd_release_payload::<usize>() {
-                        if let Some(session) = self.sessions.get(*src) {
-                            let _ = self.call(Command::Ui {
-                                action: UiAction::DragSession {
-                                    session_id: session.id,
-                                    target_index: i,
-                                },
-                            });
-                            self.status = format!("moved pane to {i}");
-                            self.refresh();
-                        }
-                    }
-                    resp.context_menu(|ui| {
-                        for item in context_menu_items() {
-                            if ui.button(*item).clicked() {
-                                self.context_session = Some(sid);
-                                match *item {
-                                    "Checkpoint" => {
-                                        let _ = self.call(Command::CheckpointCreate {
-                                            session_id: sid,
-                                            label: "gui".into(),
-                                            agent_meta: AgentMeta::default(),
-                                        });
-                                        self.status = "checkpoint created".into();
-                                    }
-                                    "Kill session" => {
-                                        let _ = self.call(Command::SessionKill { id: sid });
-                                        self.refresh();
-                                    }
-                                    "Restart harness" => {
-                                        let _ = self.call(Command::HarnessSignal {
-                                            id: sid,
-                                            signal: HarnessSignal::Restart,
-                                        });
-                                        self.refresh();
-                                    }
-                                    "Help" => self.show_help = true,
-                                    "Copy screen" => {
-                                        if let Some(text) = self.screens.get(i) {
-                                            ui.ctx().copy_text(text.clone());
-                                            self.status = "copied screen".into();
-                                        }
-                                    }
-                                    "Split vertical" => {
-                                        let _ = self.call(Command::LayoutAuto {
-                                            mode: AutoLayoutMode::Tile,
-                                        });
-                                    }
-                                    "Split horizontal" => {
-                                        let _ = self.call(Command::LayoutAuto {
-                                            mode: AutoLayoutMode::Grid,
-                                        });
-                                    }
-                                    _ => {}
-                                }
-                                ui.close_menu();
-                            }
-                        }
+        if self.prefs.cursor_style.blinks() && self.focused.is_some() && !self.show_palette {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        let cmd_focus_at_start = ctx.memory(|m| m.focused()) == Some(self.command_id);
+
+        self.handle_global_shortcuts(ctx, &snap);
+
+        for act in draw_top_bar(ctx, &snap, self.focused, &self.prefs, &theme) {
+            self.apply_top_bar_action(ctx, &snap, act);
+        }
+
+        if self.prefs.show_status_bar {
+            if let Some(next_mode) = draw_status_bar(ctx, &snap, self.focused, &self.prefs, &theme) {
+                self.set_interaction(next_mode);
+            }
+        }
+
+        if self.prefs.interaction == InteractionMode::CommandSplit
+            && snap.connected
+            && !snap.sessions.is_empty()
+            && !self.show_help
+            && !self.show_palette
+        {
+            let cmd_out = draw_command_split_bar(
+                ctx,
+                CommandSplitParams {
+                    command_line: &mut self.command_line,
+                    command_id: self.command_id,
+                    cmd_focus_at_start,
+                    wants_focus: &mut self.term_wants_focus,
+                    history: &self.command_history,
+                    history_idx: &mut self.command_history_idx,
+                    theme: &theme,
+                },
+            );
+            if cmd_out.ctrl_c {
+                if let Some(id) = self.focused {
+                    self.rpc.send(RpcReq::Write {
+                        id,
+                        data: "\u{03}".into(),
                     });
                 }
-            });
+                self.command_line.clear();
+            } else if let Some(line) = cmd_out.submit_line {
+                if !line.trim().is_empty()
+                    && self.command_history.last().map(String::as_str) != Some(line.as_str())
+                {
+                    self.command_history.push(line.clone());
+                }
+                if let Some(id) = self.focused {
+                    self.rpc.send(RpcReq::Write {
+                        id,
+                        data: format!("{line}\r"),
+                    });
+                }
+            }
+        }
 
-            ui.separator();
+        let mut layout_out = None;
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(theme.bg).inner_margin(Margin::same(10)))
+            .show(ctx, |ui| {
+                if !snap.connected {
+                    centered_card(ui, &theme, |ui| {
+                        ui.label(egui::RichText::new("Daemon offline").size(22.0).strong());
+                        if let Some(err) = &snap.connect_error {
+                            ui.label(egui::RichText::new(err).color(theme.bad).size(12.0));
+                        }
+                        ui.label(
+                            egui::RichText::new("Start aibtermd, then open a shell.")
+                                .color(theme.muted)
+                                .size(13.0),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(primary_btn("Start daemon", &theme)).clicked() {
+                                self.rpc.send(RpcReq::StartDaemon);
+                            }
+                            if ui.add(ghost_btn("Reconnect", &theme)).clicked() {
+                                self.rpc.send(RpcReq::Connect);
+                            }
+                        });
+                    });
+                    return;
+                }
 
-            if let Some(id) = self.focused_id() {
-                let dropped = ctx.input(|i| {
-                    if i.raw.dropped_files.is_empty() {
-                        return None;
-                    }
-                    let paths: Vec<String> = i
-                        .raw
-                        .dropped_files
-                        .iter()
-                        .filter_map(|f| f.path.as_ref().map(|p| p.display().to_string()))
-                        .collect();
-                    if paths.is_empty() {
-                        None
-                    } else {
-                        Some(paths)
-                    }
-                });
-                if let Some(paths) = dropped {
-                    let n = paths.len();
-                    let _ = self.call(Command::Ui {
-                        action: UiAction::DropPaths {
+                if snap.sessions.is_empty() {
+                    centered_card(ui, &theme, |ui| {
+                        ui.label(egui::RichText::new("No active sessions").size(22.0).strong());
+                        ui.label(
+                            egui::RichText::new("Open a shell or spawn a coding harness.")
+                                .color(theme.muted)
+                                .size(13.0),
+                        );
+                        ui.add_space(12.0);
+                        if ui.add(primary_btn("New shell", &theme)).clicked() {
+                            self.rpc.send(RpcReq::CreateSession {
+                                cwd: self.default_cwd(&snap),
+                                cols: 100,
+                                rows: 32,
+                                shell: None,
+                            });
+                        }
+                    });
+                    return;
+                }
+
+                if let Some(id) = self.focused {
+                    let dropped = ctx.input(|i| {
+                        let paths: Vec<String> = i
+                            .raw
+                            .dropped_files
+                            .iter()
+                            .filter_map(|f| f.path.as_ref().map(|p| p.display().to_string()))
+                            .collect();
+                        (!paths.is_empty()).then_some(paths)
+                    });
+                    if let Some(paths) = dropped {
+                        self.rpc.send(RpcReq::DropPaths {
                             session_id: id,
                             paths,
-                        },
+                        });
+                    }
+                }
+
+                let mut params = LayoutRenderParams {
+                    layout: &snap.layout,
+                    sessions: &snap.sessions,
+                    screens: &snap.screens,
+                    focused: self.focused,
+                    term_focus_id: self.term_focus_id,
+                    selection: self.selection,
+                    bell_flashes: &bell_flashes,
+                    cursor_style: self.prefs.cursor_style,
+                    blink_hz: self.prefs.blink_hz,
+                    font_size: self.prefs.font_size,
+                    theme: &theme,
+                    scroll_accums: &mut self.scroll_accums,
+                };
+                layout_out = Some(render_layout(ui, &mut params));
+            });
+
+        if let Some(out) = layout_out {
+            if let Some(sel) = out.updated_selection {
+                self.selection = sel;
+            }
+            if let Some(layout) = out.updated_layout {
+                self.rpc.send(RpcReq::LayoutApply { layout });
+            }
+            for (id, cols, rows, cell_width_px, cell_height_px) in out.pane_sizes {
+                let dims = (cols, rows, cell_width_px, cell_height_px);
+                if self.last_resizes.get(&id).copied() != Some(dims) {
+                    self.last_resizes.insert(id, dims);
+                    self.rpc.send(RpcReq::Resize {
+                        id,
+                        cols,
+                        rows,
+                        cell_width_px,
+                        cell_height_px,
                     });
-                    self.status = format!("dropped {n} path(s)");
+                }
+            }
+            for act in out.actions {
+                match act {
+                    PaneAction::Focus(id) => self.focus_session(&snap, id),
+                    PaneAction::Split(target, dir) => {
+                        let (cols, rows) = self.focused_grid_size(&snap);
+                        self.rpc.send(RpcReq::SplitSession {
+                            target,
+                            dir,
+                            cwd: self.default_cwd(&snap),
+                            cols: (cols / 2).max(20),
+                            rows: (rows / 2).max(5),
+                        });
+                    }
+                    PaneAction::Kill(id) => self.rpc.send(RpcReq::KillSession { id }),
+                    PaneAction::Restart(id) => {
+                        let (cols, rows) = self.focused_grid_size(&snap);
+                        self.rpc.send(RpcReq::RestartSession {
+                            id,
+                            cwd: self.default_cwd(&snap),
+                            cols,
+                            rows,
+                        });
+                    }
+                    PaneAction::Scroll(id, action) => self.rpc.send(RpcReq::Scroll { id, action }),
+                    PaneAction::Write(id, data) => self.rpc.send(RpcReq::Write { id, data }),
+                    PaneAction::Mouse(id, event) => self.rpc.send(RpcReq::Mouse { id, event }),
+                    PaneAction::Context(id, ctx_act) => match ctx_act {
+                        TerminalContextAction::CopySelection
+                        | TerminalContextAction::CopyScreen => {
+                            self.copy_focused_or_selection(ctx, &snap, id);
+                        }
+                        TerminalContextAction::Paste => {
+                            self.pending_paste = Some(id);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        }
+                        TerminalContextAction::ClearScreen => {
+                            self.rpc.send(RpcReq::Write {
+                                id,
+                                data: "\x0c".into(),
+                            });
+                        }
+                        TerminalContextAction::SplitRight => {
+                            let (cols, rows) = self.focused_grid_size(&snap);
+                            self.rpc.send(RpcReq::SplitSession {
+                                target: id,
+                                dir: SplitDir::Vertical,
+                                cwd: self.default_cwd(&snap),
+                                cols: (cols / 2).max(20),
+                                rows,
+                            });
+                        }
+                        TerminalContextAction::SplitDown => {
+                            let (cols, rows) = self.focused_grid_size(&snap);
+                            self.rpc.send(RpcReq::SplitSession {
+                                target: id,
+                                dir: SplitDir::Horizontal,
+                                cwd: self.default_cwd(&snap),
+                                cols,
+                                rows: (rows / 2).max(5),
+                            });
+                        }
+                        TerminalContextAction::Checkpoint => {
+                            self.rpc.send(RpcReq::CheckpointCreate {
+                                session_id: id,
+                                label: "gui".into(),
+                            });
+                        }
+                        TerminalContextAction::Restart => {
+                            let (cols, rows) = self.focused_grid_size(&snap);
+                            self.rpc.send(RpcReq::RestartSession {
+                                id,
+                                cwd: self.default_cwd(&snap),
+                                cols,
+                                rows,
+                            });
+                        }
+                        TerminalContextAction::Kill => self.rpc.send(RpcReq::KillSession { id }),
+                    },
                 }
             }
 
-            let n = self.sessions.len().max(1);
-            ui.columns(n, |cols| {
-                for (i, col) in cols.iter_mut().enumerate() {
-                    let (title, alive) = self
-                        .sessions
-                        .get(i)
-                        .map(|s| (s.title.clone(), s.alive))
-                        .unwrap_or_else(|| ("—".into(), false));
-                    let focused = i == self.focus;
-                    egui::Frame::NONE
-                        .stroke(egui::Stroke::new(
-                            if focused { 2.0 } else { 1.0 },
-                            if focused {
-                                egui::Color32::from_rgb(0, 229, 255)
-                            } else {
-                                egui::Color32::from_rgb(56, 189, 248)
-                            },
-                        ))
-                        .fill(egui::Color32::from_rgb(8, 14, 30))
-                        .inner_margin(8.0)
-                        .show(col, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(&title).strong());
-                                ui.label(if alive { "alive" } else { "dead" });
-                                if ui.small_button("Focus").clicked() {
-                                    self.focus = i;
-                                }
-                            });
-                            let text = self.screens.get(i).cloned().unwrap_or_default();
-                            egui::ScrollArea::vertical()
-                                .id_salt(format!("screen-{i}"))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&text)
-                                                .monospace()
-                                                .color(egui::Color32::from_rgb(94, 234, 212)),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                        });
-                }
-            });
-        });
-
-        if self.show_help {
-            egui::Window::new("Help")
-                .collapsible(false)
-                .resizable(true)
-                .default_size([680.0, 520.0])
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.monospace(help_text());
-                        ui.separator();
-                        ui.label("GUI: ⌘N new · ?/F1 help · Enter sends write bar · drag chips · drop files · right-click");
-                    });
-                    if ui.button("Close").clicked() {
-                        self.show_help = false;
+            if self.prefs.interaction == InteractionMode::Terminal
+                && snap.connected
+                && !snap.sessions.is_empty()
+                && !self.show_help
+                && !self.show_palette
+            {
+                if let Some((pane_rect, cursor_rect)) = out.focused_ime_rects {
+                    if self.term_wants_focus || ctx.memory(|m| m.focused()).is_none() {
+                        if !ctx.memory(|m| m.has_focus(self.term_focus_id)) {
+                            ctx.memory_mut(|m| m.request_focus(self.term_focus_id));
+                        }
+                        self.term_wants_focus = false;
                     }
-                });
+                    if ctx.memory(|m| m.has_focus(self.term_focus_id)) {
+                        ctx.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                self.term_focus_id,
+                                egui::EventFilter {
+                                    tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    escape: true,
+                                },
+                            );
+                        });
+                        ctx.output_mut(|o| {
+                            o.ime = Some(egui::output::IMEOutput {
+                                rect: pane_rect,
+                                cursor_rect,
+                            });
+                        });
+
+                        if let Some(id) = self.focused {
+                            let kitty_report_events = snap
+                                .screens
+                                .get(&id)
+                                .is_some_and(|s| s.styled.kitty_report_events);
+                            let items = collect_terminal_inputs(
+                                ctx,
+                                kitty_report_events,
+                                self.prefs.option_as_alt,
+                            );
+                            for item in items {
+                                match item {
+                                    TerminalInputItem::Key(event) => {
+                                        self.rpc.send(RpcReq::Key { id, event });
+                                    }
+                                    TerminalInputItem::Text(data) => {
+                                        self.rpc.send(RpcReq::Write { id, data });
+                                    }
+                                    TerminalInputItem::Paste(text) => {
+                                        self.rpc.send(RpcReq::Paste { id, text });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        self.frame_count = self.frame_count.wrapping_add(1);
-        if self.client.is_some() && self.frame_count.is_multiple_of(12) {
-            self.refresh();
+        if let (Some(id), true) = (
+            self.focused,
+            snap.connected && !snap.sessions.is_empty(),
+        ) {
+            let win_focused = ctx.input(|i| i.focused);
+            let want_focus = win_focused
+                && (self.prefs.interaction != InteractionMode::Terminal
+                    || ctx.memory(|m| m.has_focus(self.term_focus_id)));
+            if self.last_focus_sent != Some((id, want_focus)) {
+                self.last_focus_sent = Some((id, want_focus));
+                if snap
+                    .screens
+                    .get(&id)
+                    .is_some_and(|s| s.styled.focus_reporting)
+                {
+                    self.rpc.send(RpcReq::Focus {
+                        id,
+                        focused: want_focus,
+                    });
+                }
+            }
         }
+
+        if let Some(paste_id) = self.pending_paste {
+            let pasted = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Paste(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(text) = pasted {
+                self.pending_paste = None;
+                self.rpc.send(RpcReq::Paste { id: paste_id, text });
+            }
+        }
+
+        if let Some(act) = draw_command_palette(
+            ctx,
+            &mut self.show_palette,
+            &mut self.palette_query,
+            &mut self.palette_selected,
+            &snap,
+            &self.prefs,
+            &theme,
+        ) {
+            self.apply_palette_action(ctx, &snap, act);
+        }
+
+        draw_help_window(ctx, &mut self.show_help, &theme);
     }
 }

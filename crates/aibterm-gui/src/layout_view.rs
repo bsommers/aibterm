@@ -1,0 +1,409 @@
+//! Recursive split-pane / stacked layout renderer with draggable splitters.
+
+use crate::prefs::CursorStyle;
+use crate::rpc::PaneScreen;
+use crate::terminal_view::{
+    paint_terminal_pane, SelectionRange, TerminalContextAction, TerminalPaintParams,
+};
+use crate::theme::{subtle_icon_btn, ThemePalette};
+use aibterm_core::{
+    LayoutNode, LayoutSpec, ScrollAction, SessionId, SessionInfo, SplitDir, TerminalMouseEvent,
+};
+use eframe::egui::{
+    self, CornerRadius, CursorIcon, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    UiBuilder, Vec2,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+pub enum PaneAction {
+    Focus(SessionId),
+    Split(SessionId, SplitDir),
+    Kill(SessionId),
+    Restart(SessionId),
+    Scroll(SessionId, ScrollAction),
+    Write(SessionId, String),
+    Mouse(SessionId, TerminalMouseEvent),
+    Context(SessionId, TerminalContextAction),
+}
+
+pub struct LayoutRenderParams<'a> {
+    pub layout: &'a LayoutSpec,
+    pub sessions: &'a [SessionInfo],
+    pub screens: &'a HashMap<SessionId, PaneScreen>,
+    pub focused: Option<SessionId>,
+    pub term_focus_id: egui::Id,
+    pub selection: Option<SelectionRange>,
+    pub bell_flashes: &'a HashSet<SessionId>,
+    pub cursor_style: CursorStyle,
+    pub blink_hz: f64,
+    pub font_size: f32,
+    pub theme: &'a ThemePalette,
+    pub scroll_accums: &'a mut HashMap<SessionId, f32>,
+}
+
+pub struct LayoutRenderOutput {
+    pub pane_sizes: Vec<(SessionId, u16, u16, u32, u32)>,
+    pub focused_ime_rects: Option<(Rect, Rect)>,
+    pub actions: Vec<PaneAction>,
+    pub updated_selection: Option<Option<SelectionRange>>,
+    pub updated_layout: Option<LayoutSpec>,
+}
+
+pub fn render_layout(ui: &mut Ui, params: &mut LayoutRenderParams<'_>) -> LayoutRenderOutput {
+    let mut out = LayoutRenderOutput {
+        pane_sizes: Vec::new(),
+        focused_ime_rects: None,
+        actions: Vec::new(),
+        updated_selection: None,
+        updated_layout: None,
+    };
+
+    let avail = ui.available_rect_before_wrap();
+    let mut working_layout = params.layout.clone();
+    let valid_ids = working_layout.session_ids();
+    let has_visible = valid_ids
+        .iter()
+        .any(|id| params.sessions.iter().any(|s| s.id == *id));
+
+    if !has_visible {
+        if let Some(id) = params.focused.or_else(|| params.sessions.first().map(|s| s.id)) {
+            render_single_pane(ui, avail, id, params, &mut out);
+        }
+        return out;
+    }
+
+    let mut mutated = false;
+    let mut path = Vec::new();
+    render_node(
+        ui,
+        avail,
+        &mut working_layout.root,
+        &mut path,
+        &mut mutated,
+        params,
+        &mut out,
+    );
+    if mutated {
+        out.updated_layout = Some(working_layout);
+    }
+    out
+}
+
+fn render_node(
+    ui: &mut Ui,
+    rect: Rect,
+    node: &mut LayoutNode,
+    path: &mut Vec<u8>,
+    mutated: &mut bool,
+    params: &mut LayoutRenderParams<'_>,
+    out: &mut LayoutRenderOutput,
+) {
+    match node {
+        LayoutNode::Pane { session_id } => {
+            if let Some(id) = *session_id {
+                render_single_pane(ui, rect, id, params, out);
+            } else if let Some(fallback) = params.sessions.first().map(|s| s.id) {
+                render_single_pane(ui, rect, fallback, params, out);
+            }
+        }
+        LayoutNode::Split {
+            dir,
+            ratio,
+            children,
+        } => {
+            let splitter_thickness = 6.0;
+            let r = ratio.clamp(0.15, 0.85);
+            let (left_rect, bar_rect, right_rect) = match dir {
+                SplitDir::Vertical => {
+                    let usable = (rect.width() - splitter_thickness).max(80.0);
+                    let w0 = (usable * r).round();
+                    let r0 = Rect::from_min_size(rect.min, Vec2::new(w0, rect.height()));
+                    let bar = Rect::from_min_size(
+                        Pos2::new(r0.max.x, rect.min.y),
+                        Vec2::new(splitter_thickness, rect.height()),
+                    );
+                    let r1 = Rect::from_min_max(
+                        Pos2::new(bar.max.x, rect.min.y),
+                        rect.max,
+                    );
+                    (r0, bar, r1)
+                }
+                SplitDir::Horizontal => {
+                    let usable = (rect.height() - splitter_thickness).max(80.0);
+                    let h0 = (usable * r).round();
+                    let r0 = Rect::from_min_size(rect.min, Vec2::new(rect.width(), h0));
+                    let bar = Rect::from_min_size(
+                        Pos2::new(rect.min.x, r0.max.y),
+                        Vec2::new(rect.width(), splitter_thickness),
+                    );
+                    let r1 = Rect::from_min_max(
+                        Pos2::new(rect.min.x, bar.max.y),
+                        rect.max,
+                    );
+                    (r0, bar, r1)
+                }
+            };
+
+            path.push(0);
+            render_node(ui, left_rect, &mut children.0, path, mutated, params, out);
+            path.pop();
+
+            let id = ui.make_persistent_id(("splitter", path.clone()));
+            let resp = ui.interact(bar_rect, id, Sense::drag());
+            if resp.hovered() || resp.dragged() {
+                let icon = match dir {
+                    SplitDir::Vertical => CursorIcon::ResizeHorizontal,
+                    SplitDir::Horizontal => CursorIcon::ResizeVertical,
+                };
+                ui.ctx().set_cursor_icon(icon);
+                let line = bar_rect.shrink2(match dir {
+                    SplitDir::Vertical => Vec2::new(2.0, 8.0),
+                    SplitDir::Horizontal => Vec2::new(8.0, 2.0),
+                });
+                ui.painter()
+                    .rect_filled(line, CornerRadius::same(2), params.theme.accent);
+            }
+            if resp.dragged() {
+                let delta = resp.drag_delta();
+                let total = match dir {
+                    SplitDir::Vertical => (rect.width() - splitter_thickness).max(80.0),
+                    SplitDir::Horizontal => (rect.height() - splitter_thickness).max(80.0),
+                };
+                let d = match dir {
+                    SplitDir::Vertical => delta.x,
+                    SplitDir::Horizontal => delta.y,
+                };
+                *ratio = (*ratio + d / total).clamp(0.15, 0.85);
+            }
+            if resp.drag_stopped() {
+                *mutated = true;
+            }
+
+            path.push(1);
+            render_node(ui, right_rect, &mut children.1, path, mutated, params, out);
+            path.pop();
+        }
+        LayoutNode::Stack { panes, active } => {
+            if panes.is_empty() {
+                return;
+            }
+            let idx = (*active).min(panes.len() - 1);
+            path.push(idx as u8);
+            render_node(ui, rect, &mut panes[idx], path, mutated, params, out);
+            path.pop();
+        }
+    }
+}
+
+fn render_single_pane(
+    ui: &mut Ui,
+    rect: Rect,
+    id: SessionId,
+    params: &mut LayoutRenderParams<'_>,
+    out: &mut LayoutRenderOutput,
+) {
+    let info = params.sessions.iter().find(|s| s.id == id);
+    let alive = info.map(|s| s.alive).unwrap_or(true);
+    let focused = params.focused == Some(id);
+    let bell_flash = params.bell_flashes.contains(&id);
+    let screen = params.screens.get(&id).cloned().unwrap_or_default();
+
+    let border_stroke = if bell_flash {
+        Stroke::new(2.0, params.theme.warn)
+    } else if focused {
+        Stroke::new(1.5, params.theme.accent)
+    } else {
+        Stroke::new(1.0, params.theme.hairline)
+    };
+
+    let pane_title = smart_session_title(info, &id);
+    let harness_badge = info
+        .and_then(|s| s.harness.as_ref())
+        .map(|h| h.as_str())
+        .unwrap_or("shell");
+
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        Frame::new()
+            .fill(params.theme.panel)
+            .stroke(border_stroke)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::ZERO)
+            .show(ui, |ui| {
+                ui.set_min_size(rect.size());
+                ui.set_max_size(rect.size());
+
+                // Compact pane header
+                Frame::new()
+                    .fill(if focused {
+                        params.theme.panel_elevated
+                    } else {
+                        params.theme.panel
+                    })
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let dot_color = if alive {
+                                params.theme.ok
+                            } else {
+                                params.theme.bad
+                            };
+                            ui.colored_label(dot_color, "●");
+                            ui.label(
+                                RichText::new(&pane_title)
+                                    .color(if focused {
+                                        params.theme.text
+                                    } else {
+                                        params.theme.muted
+                                    })
+                                    .size(12.0)
+                                    .strong(),
+                            );
+                            if harness_badge != "shell" {
+                                ui.label(
+                                    RichText::new(format!("[{harness_badge}]"))
+                                        .color(params.theme.accent)
+                                        .size(11.0),
+                                );
+                            }
+                            if screen.styled.alt_screen {
+                                ui.label(
+                                    RichText::new("ALT")
+                                        .color(params.theme.warn)
+                                        .size(10.5)
+                                        .monospace(),
+                                );
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(subtle_icon_btn("×", params.theme))
+                                        .on_hover_text("Close pane (⌘W)")
+                                        .clicked()
+                                    {
+                                        out.actions.push(PaneAction::Kill(id));
+                                    }
+                                    if ui
+                                        .add(subtle_icon_btn("⊟", params.theme))
+                                        .on_hover_text("Split down (⌘⇧D)")
+                                        .clicked()
+                                    {
+                                        out.actions
+                                            .push(PaneAction::Split(id, SplitDir::Horizontal));
+                                    }
+                                    if ui
+                                        .add(subtle_icon_btn("⊞", params.theme))
+                                        .on_hover_text("Split right (⌘D)")
+                                        .clicked()
+                                    {
+                                        out.actions
+                                            .push(PaneAction::Split(id, SplitDir::Vertical));
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{}×{}", screen.cols, screen.rows))
+                                            .color(params.theme.muted)
+                                            .size(10.5)
+                                            .monospace(),
+                                    );
+                                },
+                            );
+                        });
+                    });
+
+                // Terminal surface
+                let scroll_accum = params.scroll_accums.entry(id).or_insert(0.0);
+                let has_selection = params
+                    .selection
+                    .is_some_and(|s| s.session_id == id && !s.is_empty());
+
+                let term_res = Frame::new()
+                    .fill(params.theme.term_bg)
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        paint_terminal_pane(
+                            ui,
+                            TerminalPaintParams {
+                                session_id: id,
+                                focus_id: focused.then_some(params.term_focus_id),
+                                screen: &screen,
+                                alive,
+                                focused,
+                                has_selection,
+                                selection: params.selection,
+                                cursor_style: params.cursor_style,
+                                blink_hz: params.blink_hz,
+                                font_size: params.font_size,
+                                theme: params.theme,
+                                scroll_accum,
+                            },
+                        )
+                    })
+                    .inner;
+
+                out.pane_sizes.push((
+                    id,
+                    term_res.grid_size.0,
+                    term_res.grid_size.1,
+                    term_res.cell_px.0,
+                    term_res.cell_px.1,
+                ));
+                if focused {
+                    out.focused_ime_rects = Some((term_res.pane_rect, term_res.cursor_rect));
+                }
+                if term_res.clicked {
+                    out.actions.push(PaneAction::Focus(id));
+                }
+                if let Some(sel_update) = term_res.updated_selection {
+                    out.updated_selection = Some(sel_update);
+                }
+                if let Some(sa) = term_res.scroll_action {
+                    out.actions.push(PaneAction::Scroll(id, sa));
+                }
+                if let Some(bytes) = term_res.alt_scroll_bytes {
+                    out.actions.push(PaneAction::Write(id, bytes));
+                }
+                for mev in term_res.mouse_events {
+                    out.actions.push(PaneAction::Mouse(id, mev));
+                }
+                if term_res.restart_clicked {
+                    out.actions.push(PaneAction::Restart(id));
+                }
+                if term_res.close_clicked {
+                    out.actions.push(PaneAction::Kill(id));
+                }
+                if let Some(ctx_action) = term_res.context_action {
+                    out.actions.push(PaneAction::Context(id, ctx_action));
+                }
+            });
+    });
+}
+
+pub fn smart_session_title(info: Option<&SessionInfo>, id: &SessionId) -> String {
+    let short = &id.to_string()[..8];
+    let Some(s) = info else {
+        return short.to_string();
+    };
+    if !s.title.is_empty() && !s.title.starts_with("session-") {
+        return truncate_label(&s.title, 26);
+    }
+    let dir_src = s.pwd.as_deref().unwrap_or(s.cwd.as_str());
+    if let Some(name) = Path::new(dir_src).file_name().and_then(|n| n.to_str()) {
+        if !name.is_empty() {
+            return format!("{name} · {short}");
+        }
+    }
+    short.to_string()
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
