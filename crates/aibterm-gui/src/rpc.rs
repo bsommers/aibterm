@@ -61,9 +61,6 @@ pub enum RpcReq {
     },
     RestartSession {
         id: SessionId,
-        cwd: String,
-        cols: u16,
-        rows: u16,
     },
     Write {
         id: SessionId,
@@ -452,16 +449,15 @@ async fn handle_req(
             sync_metadata(client, state).await;
             sync_screens(client, state).await;
         }
-        RpcReq::RestartSession { id, cwd, cols, rows } => {
-            let _ = call_client(client, state, Command::SessionKill { id }).await;
+        RpcReq::RestartSession { id } => {
+            // Daemon relaunches with the original argv/env/harness and keeps
+            // the pane's layout slot.
             if let Some(CommandResult::Session(info)) = call_client(
                 client,
                 state,
-                Command::SessionCreate {
-                    cwd,
-                    cols,
-                    rows,
-                    shell: None,
+                Command::HarnessSignal {
+                    id,
+                    signal: aibterm_core::HarnessSignal::Restart,
                 },
             )
             .await

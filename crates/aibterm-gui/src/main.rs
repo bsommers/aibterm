@@ -315,12 +315,9 @@ impl GuiApp {
                 self.copy_focused_or_selection(ctx, snap, id);
             }
         }
-        if paste_req {
-            if let Some(id) = self.focused {
-                self.pending_paste = Some(id);
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-            }
-        }
+        // Keyboard paste (Cmd/Ctrl+V) already arrives as a native `Event::Paste`
+        // that the terminal input path forwards; requesting it again would paste twice.
+        let _ = paste_req;
         if let Some(d) = zoom_delta {
             self.adjust_zoom(ctx, d);
         }
@@ -548,17 +545,29 @@ impl eframe::App for GuiApp {
 
         let now = Instant::now();
         for (id, sc) in &snap.screens {
-            let prev_clip = self.last_clipboard_seq.get(id).copied().unwrap_or(0);
-            if sc.styled.clipboard_seq > prev_clip {
-                self.last_clipboard_seq.insert(*id, sc.styled.clipboard_seq);
-                if let Some(text) = &sc.styled.clipboard_text {
-                    ctx.copy_text(text.clone());
+            // First sight of a session: record its current counters as the
+            // baseline instead of replaying stale clipboard writes / bells.
+            match self.last_clipboard_seq.get(id).copied() {
+                None => {
+                    self.last_clipboard_seq.insert(*id, sc.styled.clipboard_seq);
                 }
+                Some(prev) if sc.styled.clipboard_seq > prev => {
+                    self.last_clipboard_seq.insert(*id, sc.styled.clipboard_seq);
+                    if let Some(text) = &sc.styled.clipboard_text {
+                        ctx.copy_text(text.clone());
+                    }
+                }
+                _ => {}
             }
-            let prev_bell = self.last_bell_seq.get(id).copied().unwrap_or(0);
-            if sc.styled.bell_seq > prev_bell {
-                self.last_bell_seq.insert(*id, sc.styled.bell_seq);
-                self.bell_until.insert(*id, now + Duration::from_millis(220));
+            match self.last_bell_seq.get(id).copied() {
+                None => {
+                    self.last_bell_seq.insert(*id, sc.styled.bell_seq);
+                }
+                Some(prev) if sc.styled.bell_seq > prev => {
+                    self.last_bell_seq.insert(*id, sc.styled.bell_seq);
+                    self.bell_until.insert(*id, now + Duration::from_millis(220));
+                }
+                _ => {}
             }
         }
         let bell_flashes: HashSet<SessionId> = self
@@ -748,13 +757,7 @@ impl eframe::App for GuiApp {
                     }
                     PaneAction::Kill(id) => self.rpc.send(RpcReq::KillSession { id }),
                     PaneAction::Restart(id) => {
-                        let (cols, rows) = self.focused_grid_size(&snap);
-                        self.rpc.send(RpcReq::RestartSession {
-                            id,
-                            cwd: self.default_cwd(&snap),
-                            cols,
-                            rows,
-                        });
+                        self.rpc.send(RpcReq::RestartSession { id });
                     }
                     PaneAction::Scroll(id, action) => self.rpc.send(RpcReq::Scroll { id, action }),
                     PaneAction::Write(id, data) => self.rpc.send(RpcReq::Write { id, data }),
@@ -801,13 +804,7 @@ impl eframe::App for GuiApp {
                             });
                         }
                         TerminalContextAction::Restart => {
-                            let (cols, rows) = self.focused_grid_size(&snap);
-                            self.rpc.send(RpcReq::RestartSession {
-                                id,
-                                cwd: self.default_cwd(&snap),
-                                cols,
-                                rows,
-                            });
+                            self.rpc.send(RpcReq::RestartSession { id });
                         }
                         TerminalContextAction::Kill => self.rpc.send(RpcReq::KillSession { id }),
                     },
@@ -865,7 +862,11 @@ impl eframe::App for GuiApp {
                                         self.rpc.send(RpcReq::Write { id, data });
                                     }
                                     TerminalInputItem::Paste(text) => {
-                                        self.rpc.send(RpcReq::Paste { id, text });
+                                        // A context-menu paste in flight is delivered by the
+                                        // pending_paste block below; don't send it twice.
+                                        if self.pending_paste.is_none() {
+                                            self.rpc.send(RpcReq::Paste { id, text });
+                                        }
                                     }
                                 }
                             }

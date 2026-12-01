@@ -113,6 +113,12 @@ fn render_node(
             children,
         } => {
             let splitter_thickness = 6.0;
+            // The layout is re-cloned from the daemon snapshot every frame, so an
+            // in-progress drag ratio must live in egui memory to accumulate.
+            let ratio_id = ui.make_persistent_id(("splitter-ratio", path.clone()));
+            if let Some(v) = ui.ctx().data(|d| d.get_temp::<f32>(ratio_id)) {
+                *ratio = v;
+            }
             let r = ratio.clamp(0.15, 0.85);
             let (left_rect, bar_rect, right_rect) = match dir {
                 SplitDir::Vertical => {
@@ -175,8 +181,11 @@ fn render_node(
                     SplitDir::Horizontal => delta.y,
                 };
                 *ratio = (*ratio + d / total).clamp(0.15, 0.85);
+                let v = *ratio;
+                ui.ctx().data_mut(|m| m.insert_temp(ratio_id, v));
             }
             if resp.drag_stopped() {
+                ui.ctx().data_mut(|m| m.remove::<f32>(ratio_id));
                 *mutated = true;
             }
 
