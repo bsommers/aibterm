@@ -222,8 +222,14 @@ fn is_printable_key(k: TermKey) -> bool {
     )
 }
 
+/// Map an egui key to a terminal key. The *logical* key wins so Ctrl/Alt chords
+/// follow the typed letter on Dvorak/AZERTY/Colemak (Ctrl+C must stay 0x03); the
+/// physical key is only a fallback for keys with no logical mapping.
 pub fn map_egui_key(key: Key, physical: Option<Key>) -> Option<(TermKey, Option<char>)> {
-    let chosen = physical.unwrap_or(key);
+    map_key_one(key).or_else(|| physical.and_then(map_key_one))
+}
+
+fn map_key_one(chosen: Key) -> Option<(TermKey, Option<char>)> {
     Some(match chosen {
         Key::Escape => (TermKey::Escape, None),
         Key::Enter => (TermKey::Enter, None),
