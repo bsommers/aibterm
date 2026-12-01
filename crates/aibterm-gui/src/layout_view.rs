@@ -116,8 +116,16 @@ fn render_node(
             // The layout is re-cloned from the daemon snapshot every frame, so an
             // in-progress drag ratio must live in egui memory to accumulate.
             let ratio_id = ui.make_persistent_id(("splitter-ratio", path.clone()));
-            if let Some(v) = ui.ctx().data(|d| d.get_temp::<f32>(ratio_id)) {
-                *ratio = v;
+            // (ratio, last-update time). Kept briefly after release until the daemon
+            // snapshot catches up, so the divider doesn't snap back.
+            let now = ui.input(|i| i.time);
+            if let Some((v, t)) = ui.ctx().data(|d| d.get_temp::<(f32, f64)>(ratio_id)) {
+                if (*ratio - v).abs() < 0.003 || now - t > 1.5 {
+                    ui.ctx().data_mut(|m| m.remove::<(f32, f64)>(ratio_id));
+                } else {
+                    *ratio = v;
+                    ui.ctx().request_repaint();
+                }
             }
             let r = ratio.clamp(0.15, 0.85);
             let (left_rect, bar_rect, right_rect) = match dir {
@@ -155,8 +163,18 @@ fn render_node(
             render_node(ui, left_rect, &mut children.0, path, mutated, params, out);
             path.pop();
 
+            path.push(1);
+            render_node(ui, right_rect, &mut children.1, path, mutated, params, out);
+            path.pop();
+            // Registered after both children so it sits on top of any pane frame
+            // stroke/margin that overlaps the bar; the hit area is wider than the
+            // painted bar so it is easy to grab.
             let id = ui.make_persistent_id(("splitter", path.clone()));
-            let resp = ui.interact(bar_rect, id, Sense::drag());
+            let hit = match dir {
+                SplitDir::Vertical => bar_rect.expand2(Vec2::new(3.0, 0.0)),
+                SplitDir::Horizontal => bar_rect.expand2(Vec2::new(0.0, 3.0)),
+            };
+            let resp = ui.interact(hit, id, Sense::click_and_drag());
             if resp.hovered() || resp.dragged() {
                 let icon = match dir {
                     SplitDir::Vertical => CursorIcon::ResizeHorizontal,
@@ -171,27 +189,28 @@ fn render_node(
                     .rect_filled(line, CornerRadius::same(2), params.theme.accent);
             }
             if resp.dragged() {
-                let delta = resp.drag_delta();
-                let total = match dir {
-                    SplitDir::Vertical => (rect.width() - splitter_thickness).max(80.0),
-                    SplitDir::Horizontal => (rect.height() - splitter_thickness).max(80.0),
-                };
-                let d = match dir {
-                    SplitDir::Vertical => delta.x,
-                    SplitDir::Horizontal => delta.y,
-                };
-                *ratio = (*ratio + d / total).clamp(0.15, 0.85);
-                let v = *ratio;
-                ui.ctx().data_mut(|m| m.insert_temp(ratio_id, v));
+                // Absolute pointer position -> ratio, so it never depends on the
+                // (stale) snapshot ratio or accumulated per-frame deltas.
+                if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos()) {
+                    let (offset, total) = match dir {
+                        SplitDir::Vertical => (
+                            pos.x - rect.min.x,
+                            (rect.width() - splitter_thickness).max(80.0),
+                        ),
+                        SplitDir::Horizontal => (
+                            pos.y - rect.min.y,
+                            (rect.height() - splitter_thickness).max(80.0),
+                        ),
+                    };
+                    let v = ((offset - splitter_thickness / 2.0) / total).clamp(0.15, 0.85);
+                    *ratio = v;
+                    ui.ctx().data_mut(|m| m.insert_temp(ratio_id, (v, now)));
+                    ui.ctx().request_repaint();
+                }
             }
             if resp.drag_stopped() {
-                ui.ctx().data_mut(|m| m.remove::<f32>(ratio_id));
                 *mutated = true;
             }
-
-            path.push(1);
-            render_node(ui, right_rect, &mut children.1, path, mutated, params, out);
-            path.pop();
         }
         LayoutNode::Stack { panes, active } => {
             if panes.is_empty() {
