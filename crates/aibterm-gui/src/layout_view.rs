@@ -435,3 +435,105 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         out
     }
 }
+
+#[cfg(test)]
+mod splitter_tests {
+    use super::*;
+    use crate::prefs::ThemeId;
+    use aibterm_core::{auto_layout, AutoLayoutMode};
+    use egui::{Event, PointerButton, RawInput};
+
+    fn info(id: SessionId) -> SessionInfo {
+        SessionInfo {
+            id,
+            title: "t".into(),
+            cwd: "/".into(),
+            pwd: None,
+            cols: 80,
+            rows: 24,
+            alive: true,
+            harness: None,
+            created_at: "now".into(),
+        }
+    }
+
+    fn ratio_of(l: &LayoutSpec) -> f32 {
+        match &l.root {
+            LayoutNode::Split { ratio, .. } => *ratio,
+            other => panic!("not a split: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dragging_divider_changes_ratio() {
+        let (a, b) = (SessionId::new(), SessionId::new());
+        let layout = auto_layout(AutoLayoutMode::Tile, &[a, b]);
+        assert!(matches!(layout.root, LayoutNode::Split { .. }));
+        let sessions = vec![info(a), info(b)];
+        let screens = HashMap::new();
+        let theme = ThemePalette::for_id(ThemeId::default());
+        let bells = HashSet::new();
+        let mut accums = HashMap::new();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+
+        let mut last_updated: Option<LayoutSpec> = None;
+        let mut frame = |events: Vec<Event>| {
+            let mut raw = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            raw.events = events;
+            let mut got = None;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::new())
+                    .show(ctx, |ui| {
+                        let mut params = LayoutRenderParams {
+                            layout: &layout,
+                            sessions: &sessions,
+                            screens: &screens,
+                            focused: Some(a),
+                            term_focus_id: egui::Id::new("term"),
+                            selection: None,
+                            bell_flashes: &bells,
+                            cursor_style: crate::prefs::CursorStyle::default(),
+                            blink_hz: 1.0,
+                            font_size: 14.0,
+                            theme: &theme,
+                            scroll_accums: &mut accums,
+                        };
+                        let out = render_layout(ui, &mut params);
+                        if out.updated_layout.is_some() {
+                            got = out.updated_layout;
+                        }
+                    });
+            });
+            if got.is_some() {
+                last_updated = got;
+            }
+        };
+
+        let y = 300.0;
+        let bar_x = 500.0;
+        let mv = |x: f32| Event::PointerMoved(Pos2::new(x, y));
+        let btn = |x: f32, pressed: bool| Event::PointerButton {
+            pos: Pos2::new(x, y),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![]);
+        frame(vec![mv(bar_x)]);
+        frame(vec![mv(bar_x)]);
+        frame(vec![btn(bar_x, true)]);
+        for i in 1..=6 {
+            frame(vec![mv(bar_x + 10.0 * i as f32)]);
+        }
+        frame(vec![btn(bar_x + 60.0, false)]);
+        frame(vec![]);
+        let l = last_updated.expect("drag must produce an updated layout");
+        let r = ratio_of(&l);
+        assert!(r > 0.55, "ratio should grow after dragging right, got {r}");
+    }
+}
