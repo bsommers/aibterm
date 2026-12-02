@@ -24,6 +24,8 @@ KEYS (TUI)
   Ctrl-b then g     Auto-grid sessions
   Ctrl-b then w     Save layout as "default"
   Ctrl-b then c     Checkpoint focused session
+  Ctrl-b then R     Restart daemon (asks to confirm; sessions end)
+  Ctrl-b then X     Stop daemon (asks to confirm; sessions end)
   Right-click       Context menu (when mouse enabled)
 
 KEYS (GUI)
@@ -51,7 +53,8 @@ REMOTE / SSH
 
 CLI EXAMPLES
   aibterm init && aibterm doctor
-  aibterm daemon start
+  aibterm daemon start | stop | restart | status   (stop/restart end running sessions; -y skips the prompt)
+  GUI: Daemon menu → Restart / Stop
   aibterm session create
   aibterm session list
   aibterm session screen <id>

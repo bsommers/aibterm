@@ -459,6 +459,8 @@ pub enum UiAction {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     DaemonStatus,
+    /// Gracefully stop the daemon (sessions end; socket is removed).
+    DaemonShutdown,
     Help,
     SessionCreate {
         cwd: String,

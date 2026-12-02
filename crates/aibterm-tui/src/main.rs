@@ -26,6 +26,57 @@ struct App {
     context_menu: Option<(u16, u16)>,
     status: String,
     prefix: bool,
+    /// Pending daemon action awaiting y/n confirmation.
+    confirm: Option<DaemonOp>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DaemonOp {
+    Restart,
+    Stop,
+}
+
+impl App {
+    fn ask_daemon_op(&mut self, op: DaemonOp) {
+        let verb = if op == DaemonOp::Restart { "Restart" } else { "Stop" };
+        self.status = format!(
+            "{verb} daemon? {} session(s) will end — press y to confirm, any other key cancels",
+            self.sessions.len()
+        );
+        self.confirm = Some(op);
+    }
+
+    /// Returns true when the TUI should exit (daemon stopped).
+    async fn run_daemon_op(&mut self, op: DaemonOp) -> Result<bool> {
+        use aibterm_client::daemon;
+        let opts = ConnectOpts::default();
+        let t = Duration::from_secs(8);
+        match op {
+            DaemonOp::Stop => match daemon::stop(&opts, t).await {
+                Ok(_) => {
+                    eprintln!("daemon stopped");
+                    Ok(true)
+                }
+                Err(e) => {
+                    self.status = format!("stop failed: {e}");
+                    Ok(false)
+                }
+            },
+            DaemonOp::Restart => match daemon::restart(&opts, None, t).await {
+                Ok((_, pid)) => {
+                    self.client = Client::connect(ConnectOpts::default()).await?;
+                    self.focus = 0;
+                    self.refresh().await?;
+                    self.status = format!("daemon restarted (pid {pid})");
+                    Ok(false)
+                }
+                Err(e) => {
+                    self.status = format!("restart failed: {e}");
+                    Ok(false)
+                }
+            },
+        }
+    }
 }
 
 #[tokio::main]
@@ -41,6 +92,7 @@ async fn main() -> Result<()> {
         context_menu: None,
         status: "connected — press ? for help".into(),
         prefix: false,
+        confirm: None,
     };
     app.refresh().await?;
 
@@ -96,9 +148,21 @@ async fn run_loop(
                         }
                         continue;
                     }
+                    if let Some(op) = app.confirm.take() {
+                        if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                            if app.run_daemon_op(op).await? {
+                                break;
+                            }
+                        } else {
+                            app.status = "cancelled".into();
+                        }
+                        continue;
+                    }
                     if app.prefix {
                         app.prefix = false;
                         match key.code {
+                            KeyCode::Char('R') => app.ask_daemon_op(DaemonOp::Restart),
+                            KeyCode::Char('X') => app.ask_daemon_op(DaemonOp::Stop),
                             KeyCode::Char('q') | KeyCode::Char('d') => break,
                             KeyCode::Char('n') => app.create_session().await?,
                             KeyCode::Char('?') | KeyCode::F(1) => app.help = true,

@@ -517,3 +517,25 @@ async fn sigterm_removes_socket() {
     assert!(!guard.sock.exists(), "socket should be removed on SIGTERM");
     let _ = guard.child.wait();
 }
+
+#[tokio::test]
+async fn shutdown_command_stops_daemon_and_removes_socket() {
+    let mut guard = start_daemon();
+    let opts = ConnectOpts {
+        unix: Some(guard.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let before = aibterm_client::daemon::stop(&opts, Duration::from_secs(8))
+        .await
+        .expect("stop")
+        .expect("daemon was running");
+    assert_eq!(before.pid, guard.child.id());
+    assert!(!guard.sock.exists(), "socket removed after shutdown");
+    // Stopping again is a no-op.
+    assert!(aibterm_client::daemon::stop(&opts, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .is_none());
+    let _ = guard.child.wait();
+}

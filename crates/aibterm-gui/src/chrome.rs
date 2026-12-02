@@ -56,6 +56,8 @@ pub enum TopBarAction {
     SpawnHarness(HarnessKind),
     OpenPalette,
     ToggleHelp,
+    RestartDaemon,
+    StopDaemon,
 }
 
 pub fn draw_top_bar(
@@ -234,6 +236,17 @@ pub fn draw_top_bar(
                                 actions.push(TopBarAction::SetCursor(*style));
                                 ui.close_menu();
                             }
+                        }
+                    });
+
+                    ui.menu_button(RichText::new("Daemon").color(theme.muted).size(12.5), |ui| {
+                        if ui.button("Restart daemon…").clicked() {
+                            actions.push(TopBarAction::RestartDaemon);
+                            ui.close_menu();
+                        }
+                        if ui.button("Stop daemon…").clicked() {
+                            actions.push(TopBarAction::StopDaemon);
+                            ui.close_menu();
                         }
                     });
 
@@ -711,4 +724,57 @@ pub fn centered_card(ui: &mut Ui, theme: &ThemePalette, add: impl FnOnce(&mut Ui
                 add(ui);
             });
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonAction {
+    Restart,
+    Stop,
+}
+
+/// Confirmation modal: running sessions end when the daemon stops.
+/// Returns `Some(action)` once the user confirms.
+pub fn draw_daemon_confirm(
+    ctx: &egui::Context,
+    pending: &mut Option<DaemonAction>,
+    session_count: usize,
+    theme: &ThemePalette,
+) -> Option<DaemonAction> {
+    let action = (*pending)?;
+    let verb = match action {
+        DaemonAction::Restart => "Restart",
+        DaemonAction::Stop => "Stop",
+    };
+    let mut confirmed = None;
+    let mut close = false;
+    egui::Window::new(format!("{verb} daemon?"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            Frame::new()
+                .fill(theme.panel)
+                .stroke(Stroke::new(1.0, theme.hairline))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "{session_count} running session(s) will end. Checkpoints are kept."
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary_btn(verb, theme)).clicked() {
+                    confirmed = Some(action);
+                    close = true;
+                }
+                if ui.add(ghost_btn("Cancel", theme)).clicked() {
+                    close = true;
+                }
+            });
+        });
+    if close {
+        *pending = None;
+    }
+    confirmed
 }

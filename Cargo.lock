@@ -67,9 +67,11 @@ version = "0.1.0"
 dependencies = [
  "aibterm-core",
  "anyhow",
+ "libc",
  "serde_json",
  "tokio",
  "tracing",
+ "which",
 ]
 
 [[package]]

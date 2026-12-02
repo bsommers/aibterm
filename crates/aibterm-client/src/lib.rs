@@ -1,5 +1,7 @@
 //! Client for talking to `aibtermd` over Unix socket or TCP.
 
+pub mod daemon;
+
 use aibterm_core::{
     decode_line, encode_line, socket_path, Command, CommandResult, Request, Response,
     PROTOCOL_VERSION,

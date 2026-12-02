@@ -75,17 +75,28 @@ async fn main() -> Result<()> {
         });
     }
 
+    let shutdown_notify = state.lock().await.shutdown.clone();
     let shutdown = async {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
             let mut term = signal(SignalKind::terminate()).expect("sigterm handler");
             let mut int = signal(SignalKind::interrupt()).expect("sigint handler");
-            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = int.recv() => {},
+                _ = shutdown_notify.notified() => {
+                    // let the DaemonShutdown reply reach the client first
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            }
         }
         #[cfg(not(unix))]
         {
-            let _ = tokio::signal::ctrl_c().await;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = shutdown_notify.notified() => {}
+            }
         }
     };
 

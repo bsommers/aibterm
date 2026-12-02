@@ -17,6 +17,8 @@ pub struct DaemonState {
     pub socket_display: String,
     pub tcp_listen: Option<String>,
     pub auth_token: Option<String>,
+    /// Signalled by `DaemonShutdown`; `main` exits gracefully when notified.
+    pub shutdown: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl DaemonState {
@@ -32,6 +34,7 @@ impl DaemonState {
             socket_display,
             tcp_listen,
             auth_token,
+            shutdown: std::sync::Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -71,6 +74,13 @@ impl DaemonState {
                 session_count: self.sessions.len(),
                 uptime_secs: self.started.elapsed().as_secs(),
             }),
+            Command::DaemonShutdown => {
+                tracing::info!("shutdown requested by client");
+                self.shutdown.notify_one();
+                CommandResult::UiAck {
+                    detail: "daemon shutting down".into(),
+                }
+            }
             Command::Help => CommandResult::Help {
                 text: help_text(),
             },

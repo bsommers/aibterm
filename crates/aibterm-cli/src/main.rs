@@ -3,7 +3,6 @@ use aibterm_core::*;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use std::process::Stdio;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -90,6 +89,23 @@ enum DaemonCmd {
         #[arg(long)]
         listen: Option<String>,
     },
+    /// Gracefully stop the daemon (running sessions end)
+    Stop {
+        /// Do not ask for confirmation when sessions are running
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Stop then start the daemon (running sessions end)
+    Restart {
+        /// TCP listen address for the new daemon (default: keep the previous one)
+        #[arg(long)]
+        listen: Option<String>,
+        /// Do not ask for confirmation when sessions are running
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Show whether the daemon is running
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -195,21 +211,7 @@ async fn main() -> Result<()> {
             print_guide();
             Ok(())
         }
-        Commands::Daemon { action } => match action {
-            DaemonCmd::Start { listen } => {
-                let bin = resolve_sibling_bin("aibtermd")?;
-                let mut cmd = std::process::Command::new(&bin);
-                if let Some(addr) = listen {
-                    cmd.arg("--listen").arg(addr);
-                }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let child = cmd.spawn()?;
-                println!("started aibtermd ({}) pid {}", bin.display(), child.id());
-                Ok(())
-            }
-        },
+        Commands::Daemon { action } => cmd_daemon(action, opts).await,
         Commands::Tui => exec_sibling("aibterm-tui"),
         Commands::Gui => exec_sibling("aibterm-gui"),
         Commands::Remote { action } => match action {
@@ -538,4 +540,75 @@ fn print_guide() {
    README.md · docs/README.md · docs/index.html · AGENTS.md
 "#
     );
+}
+
+async fn cmd_daemon(action: DaemonCmd, opts: ConnectOpts) -> Result<()> {
+    use aibterm_client::daemon;
+    use std::time::Duration;
+    const T: Duration = Duration::from_secs(8);
+    match action {
+        DaemonCmd::Start { listen } => {
+            let pid = daemon::start(&opts, listen.as_deref(), T).await?;
+            println!("started aibtermd pid {pid}");
+        }
+        DaemonCmd::Status => match daemon::status(&opts).await {
+            Some(s) => println!(
+                "running: pid {} v{} sessions {} uptime {}s socket {}{}",
+                s.pid,
+                s.version,
+                s.session_count,
+                s.uptime_secs,
+                s.socket,
+                s.tcp_listen.map(|t| format!(" tcp {t}")).unwrap_or_default()
+            ),
+            None => {
+                println!("not running");
+                std::process::exit(1);
+            }
+        },
+        DaemonCmd::Stop { yes } => {
+            confirm_if_sessions(&opts, yes, "stop").await?;
+            match daemon::stop(&opts, T).await? {
+                Some(s) => println!("stopped aibtermd pid {} ({} session(s) ended)", s.pid, s.session_count),
+                None => println!("daemon was not running"),
+            }
+        }
+        DaemonCmd::Restart { listen, yes } => {
+            if opts.tcp.is_some() {
+                bail!("restart is local only (it must spawn aibtermd on this machine); use `daemon stop` over --tcp");
+            }
+            confirm_if_sessions(&opts, yes, "restart").await?;
+            let (before, pid) = daemon::restart(&opts, listen, T).await?;
+            match before {
+                Some(s) => println!("restarted aibtermd: pid {} -> {pid} ({} session(s) ended)", s.pid, s.session_count),
+                None => println!("daemon was not running; started aibtermd pid {pid}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sessions die with the daemon, so require consent when any are running.
+async fn confirm_if_sessions(opts: &ConnectOpts, yes: bool, verb: &str) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let Some(s) = aibterm_client::daemon::status(opts).await else {
+        return Ok(());
+    };
+    if s.session_count == 0 || yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "{} session(s) are running and would end; re-run with --yes to {verb} anyway",
+            s.session_count
+        );
+    }
+    eprint!("{} session(s) are running and will end. {verb} anyway? [y/N] ", s.session_count);
+    std::io::stderr().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        bail!("cancelled");
+    }
+    Ok(())
 }

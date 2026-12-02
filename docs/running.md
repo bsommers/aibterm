@@ -61,6 +61,9 @@ cargo run -p aibterm-daemon
 aibterm help | guide | init [--force] | doctor
 aibterm status
 aibterm daemon start [--listen ADDR]
+aibterm daemon status                  # exit 1 when not running
+aibterm daemon stop [-y]               # graceful; running sessions end (prompts unless -y / non-tty needs -y)
+aibterm daemon restart [--listen ADDR] [-y]   # stop + start; keeps previous --listen unless overridden
 aibterm session create [--cwd PATH] [--cols N] [--rows N] [--shell BIN]
 aibterm session list
 aibterm session screen <id>

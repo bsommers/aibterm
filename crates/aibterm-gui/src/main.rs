@@ -53,6 +53,7 @@ struct GuiApp {
     focused: Option<SessionId>,
     auto_spawned_initial: bool,
     show_help: bool,
+    pending_daemon: Option<chrome::DaemonAction>,
     show_palette: bool,
     palette_query: String,
     palette_selected: usize,
@@ -80,6 +81,7 @@ impl GuiApp {
             focused: None,
             auto_spawned_initial: false,
             show_help: false,
+            pending_daemon: None,
             show_palette: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -160,6 +162,22 @@ impl GuiApp {
         self.prefs.interaction = mode;
         self.prefs.save();
         self.term_wants_focus = true;
+    }
+
+    /// Ask for confirmation when sessions would end; otherwise act immediately.
+    fn request_daemon_action(&mut self, snap: &RpcSnapshot, act: chrome::DaemonAction) {
+        if snap.connected && !snap.sessions.is_empty() {
+            self.pending_daemon = Some(act);
+        } else {
+            self.send_daemon_action(act);
+        }
+    }
+
+    fn send_daemon_action(&mut self, act: chrome::DaemonAction) {
+        self.rpc.send(match act {
+            chrome::DaemonAction::Restart => RpcReq::RestartDaemon,
+            chrome::DaemonAction::Stop => RpcReq::StopDaemon,
+        });
     }
 
     fn focus_session(&mut self, snap: &RpcSnapshot, id: SessionId) {
@@ -501,6 +519,8 @@ impl GuiApp {
                 self.rpc.send(RpcReq::CheckpointList);
             }
             TopBarAction::ToggleHelp => self.show_help = !self.show_help,
+            TopBarAction::RestartDaemon => self.request_daemon_action(snap, chrome::DaemonAction::Restart),
+            TopBarAction::StopDaemon => self.request_daemon_action(snap, chrome::DaemonAction::Stop),
         }
     }
 }
@@ -925,5 +945,14 @@ impl eframe::App for GuiApp {
         }
 
         draw_help_window(ctx, &mut self.show_help, &theme);
+
+        if let Some(act) = chrome::draw_daemon_confirm(
+            ctx,
+            &mut self.pending_daemon,
+            snap.sessions.len(),
+            &theme,
+        ) {
+            self.send_daemon_action(act);
+        }
     }
 }

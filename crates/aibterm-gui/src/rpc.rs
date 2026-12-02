@@ -8,8 +8,6 @@ use aibterm_core::{
 };
 use eframe::egui;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -43,6 +41,8 @@ pub struct RpcSnapshot {
 pub enum RpcReq {
     Connect,
     StartDaemon,
+    StopDaemon,
+    RestartDaemon,
     CreateSession {
         cwd: String,
         cols: u16,
@@ -348,19 +348,12 @@ async fn handle_req(
             }
         }
         RpcReq::StartDaemon => {
-            match resolve_sibling_bin("aibtermd").and_then(|p| {
-                std::process::Command::new(&p)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map(|c| c.id())
-                    .map_err(|e| e.to_string())
-            }) {
+            let opts = ConnectOpts::default();
+            state.lock().unwrap().status = "starting daemon…".into();
+            match aibterm_client::daemon::start(&opts, None, Duration::from_secs(8)).await {
                 Ok(pid) => {
-                    state.lock().unwrap().status = format!("starting daemon (pid {pid})");
-                    tokio::time::sleep(Duration::from_millis(350)).await;
                     *client = try_connect_inner(state).await;
+                    state.lock().unwrap().status = format!("daemon started (pid {pid})");
                     if client.is_some() {
                         sync_metadata(client, state).await;
                         sync_screens(client, state).await;
@@ -368,9 +361,37 @@ async fn handle_req(
                 }
                 Err(e) => {
                     let mut g = state.lock().unwrap();
-                    g.connect_error = Some(e);
+                    g.connect_error = Some(e.to_string());
                     g.status = "daemon start failed".into();
                 }
+            }
+        }
+        RpcReq::StopDaemon => {
+            let opts = ConnectOpts::default();
+            *client = None; // release our own connection first
+            state.lock().unwrap().status = "stopping daemon…".into();
+            let res = aibterm_client::daemon::stop(&opts, Duration::from_secs(8)).await;
+            *client = try_connect_inner(state).await;
+            let mut g = state.lock().unwrap();
+            g.status = match res {
+                Ok(Some(_)) => "daemon stopped".into(),
+                Ok(None) => "daemon was not running".into(),
+                Err(e) => format!("daemon stop failed: {e}"),
+            };
+        }
+        RpcReq::RestartDaemon => {
+            let opts = ConnectOpts::default();
+            *client = None;
+            state.lock().unwrap().status = "restarting daemon…".into();
+            let res = aibterm_client::daemon::restart(&opts, None, Duration::from_secs(8)).await;
+            *client = try_connect_inner(state).await;
+            state.lock().unwrap().status = match &res {
+                Ok((_, pid)) => format!("daemon restarted (pid {pid})"),
+                Err(e) => format!("daemon restart failed: {e}"),
+            };
+            if client.is_some() {
+                sync_metadata(client, state).await;
+                sync_screens(client, state).await;
             }
         }
         RpcReq::CreateSession {
@@ -620,14 +641,3 @@ async fn handle_req(
     }
 }
 
-fn resolve_sibling_bin(name: &str) -> Result<PathBuf, String> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    which::which(name).map_err(|e| format!("{e}; aibterm daemon start"))
-}
