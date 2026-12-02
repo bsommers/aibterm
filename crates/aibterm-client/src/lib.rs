@@ -101,8 +101,11 @@ impl Client {
         if n == 0 {
             bail!("daemon closed connection");
         }
-        let resp: Response = decode_line(line.trim_end().as_bytes())
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let resp: Response =
+            decode_line(line.trim_end().as_bytes()).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if let CommandResult::Busy { retry_ms } = resp.result {
+            return Err(Busy { retry_ms }.into());
+        }
         if resp.id != id {
             bail!("response id mismatch: expected {id}, got {}", resp.id);
         }
@@ -110,12 +113,167 @@ impl Client {
     }
 }
 
+/// The daemon is shedding load; callers should wait `retry_ms` (plus jitter) and retry.
+#[derive(Debug, Clone, Copy)]
+pub struct Busy {
+    pub retry_ms: u64,
+}
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "daemon busy, retry in {} ms", self.retry_ms)
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Cheap jitter in `0..max` without a RNG dependency (per-process counter mixed with the clock).
+fn jitter_ms(max: u64) -> u64 {
+    static CTR: AtomicU64 = AtomicU64::new(0x9E37_79B9);
+    let n = CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = n ^ t.rotate_left(17) ^ u64::from(std::process::id());
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    if max == 0 {
+        0
+    } else {
+        x % max
+    }
+}
+
+/// Exponential backoff with full jitter (half fixed, half random) so a fleet of
+/// clients that lost the daemon together does not reconnect in lockstep.
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    base: std::time::Duration,
+    max: std::time::Duration,
+    attempt: u32,
+}
+
+impl Backoff {
+    pub fn new(base: std::time::Duration, max: std::time::Duration) -> Self {
+        Self {
+            base,
+            max,
+            attempt: 0,
+        }
+    }
+
+    /// Defaults suited to interactive clients: 100 ms doubling to 5 s.
+    pub fn interactive() -> Self {
+        Self::new(
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        )
+    }
+
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempt
+    }
+
+    /// Next delay: `min(max, base * 2^attempt)`, jittered into `[d/2, d)`.
+    pub fn next_delay(&mut self) -> std::time::Duration {
+        let exp = self.base.saturating_mul(1u32 << self.attempt.min(16));
+        let d = exp.min(self.max);
+        self.attempt = self.attempt.saturating_add(1);
+        let half = (d.as_millis() as u64) / 2;
+        std::time::Duration::from_millis(half + jitter_ms(half.max(1)))
+    }
+
+    /// Delay honouring a server `Busy` hint (never shorter than the hint).
+    pub fn busy_delay(&mut self, busy: Busy) -> std::time::Duration {
+        self.next_delay()
+            .max(std::time::Duration::from_millis(busy.retry_ms))
+    }
+}
+
+impl Client {
+    /// Connect, retrying with jittered exponential backoff until `deadline` elapses.
+    pub async fn connect_retry(opts: ConnectOpts, deadline: std::time::Duration) -> Result<Self> {
+        let start = std::time::Instant::now();
+        let mut backoff = Backoff::interactive();
+        loop {
+            let err = match Self::connect(opts.clone()).await {
+                Ok(mut c) => match c.hello("client").await {
+                    Ok(_) => return Ok(c),
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+            let wait = match err.downcast_ref::<Busy>() {
+                Some(b) => backoff.busy_delay(*b),
+                None => backoff.next_delay(),
+            };
+            if start.elapsed() + wait >= deadline {
+                return Err(err.context(format!("gave up after {:?}", start.elapsed())));
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Handshake. Fails with `Busy` if the daemon shed this connection.
+    pub async fn hello(&mut self, client: &str) -> Result<(u32, String, u32)> {
+        match self
+            .call(Command::Hello {
+                client: client.into(),
+            })
+            .await?
+        {
+            CommandResult::Hello {
+                protocol,
+                daemon_version,
+                pid,
+                ready: true,
+            } => Ok((protocol, daemon_version, pid)),
+            CommandResult::Hello { ready: false, .. } => bail!("daemon not ready"),
+            CommandResult::Error { message } => bail!("{message}"),
+            other => bail!("unexpected hello reply: {other:?}"),
+        }
+    }
+}
+
 /// Run `ssh` with a remote local-forward helper and print connection hints.
-pub fn ssh_tunnel_command(user_host: &str, local_port: u16, remote_port: u16) -> std::process::Command {
+pub fn ssh_tunnel_command(
+    user_host: &str,
+    local_port: u16,
+    remote_port: u16,
+) -> std::process::Command {
     let mut cmd = std::process::Command::new("ssh");
     cmd.arg("-N")
         .arg("-L")
         .arg(format!("{local_port}:127.0.0.1:{remote_port}"))
         .arg(user_host);
     cmd
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn backoff_grows_is_jittered_and_capped() {
+        let mut b = Backoff::new(Duration::from_millis(100), Duration::from_secs(2));
+        let ds: Vec<_> = (0..8).map(|_| b.next_delay()).collect();
+        assert!(ds[0] >= Duration::from_millis(50) && ds[0] < Duration::from_millis(100));
+        assert!(ds.iter().all(|d| *d < Duration::from_secs(2)));
+        assert!(ds[7] >= Duration::from_secs(1));
+        b.reset();
+        assert_eq!(b.attempts(), 0);
+    }
+
+    #[test]
+    fn busy_hint_is_a_floor() {
+        let mut b = Backoff::interactive();
+        assert!(b.busy_delay(Busy { retry_ms: 700 }) >= Duration::from_millis(700));
+    }
 }

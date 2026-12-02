@@ -22,7 +22,11 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    pub fn new(socket_display: String, tcp_listen: Option<String>, auth_token: Option<String>) -> anyhow::Result<Self> {
+    pub fn new(
+        socket_display: String,
+        tcp_listen: Option<String>,
+        auth_token: Option<String>,
+    ) -> anyhow::Result<Self> {
         ensure_data_dirs()?;
         Ok(Self {
             sessions: HashMap::new(),
@@ -81,9 +85,7 @@ impl DaemonState {
                     detail: "daemon shutting down".into(),
                 }
             }
-            Command::Help => CommandResult::Help {
-                text: help_text(),
-            },
+            Command::Help => CommandResult::Help { text: help_text() },
             Command::SessionCreate {
                 cwd,
                 cols,
@@ -155,15 +157,17 @@ impl DaemonState {
                     .map_err(|e| AibError::msg(e.to_string()))?;
                 CommandResult::Empty
             }
-            Command::SessionReadScreen { id, mode } => {
+            Command::SessionReadScreen {
+                id,
+                mode,
+                since_generation,
+            } => {
                 let s = self
                     .sessions
                     .get(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                if mode == ScreenMode::Styled {
-                    let (text, cols, rows, cursor_col, cursor_row, cursor_visible, styled, generation) =
-                        s.screen_state_full();
-                    CommandResult::Screen {
+                match s.screen_slot(mode, since_generation) {
+                    ScreenSlot::Screen {
                         id,
                         text,
                         cols,
@@ -171,25 +175,42 @@ impl DaemonState {
                         cursor_col,
                         cursor_row,
                         cursor_visible,
-                        styled: Some(styled),
+                        styled,
                         generation,
+                    } => CommandResult::Screen {
+                        id,
+                        text,
+                        cols,
+                        rows,
+                        cursor_col,
+                        cursor_row,
+                        cursor_visible,
+                        styled,
+                        generation,
+                    },
+                    ScreenSlot::Unchanged { id, generation } => {
+                        CommandResult::ScreenUnchanged { id, generation }
                     }
-                } else {
-                    let (text, cols, rows, cursor_col, cursor_row, cursor_visible, generation) =
-                        s.screen_state();
-                    CommandResult::Screen {
-                        id,
-                        text,
-                        cols,
-                        rows,
-                        cursor_col,
-                        cursor_row,
-                        cursor_visible,
-                        styled: None,
-                        generation,
+                    ScreenSlot::Gone { id } => {
+                        return Err(AibError::SessionNotFound(id.to_string()))
                     }
                 }
             }
+            Command::ScreensRead { reads } => CommandResult::Screens {
+                items: reads
+                    .into_iter()
+                    .map(|r| match self.sessions.get(&r.id) {
+                        Some(s) => s.screen_slot(r.mode, r.since_generation),
+                        None => ScreenSlot::Gone { id: r.id },
+                    })
+                    .collect(),
+            },
+            Command::Hello { .. } => CommandResult::Hello {
+                protocol: PROTOCOL_VERSION,
+                daemon_version: VERSION.to_string(),
+                pid: std::process::id(),
+                ready: true,
+            },
             Command::SessionResize {
                 id,
                 cols,
@@ -210,8 +231,7 @@ impl DaemonState {
                     .sessions
                     .get(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                s.scroll(action)
-                    .map_err(|e| AibError::msg(e.to_string()))?;
+                s.scroll(action).map_err(|e| AibError::msg(e.to_string()))?;
                 CommandResult::Empty
             }
             Command::SessionKey { id, event } => {
@@ -261,11 +281,11 @@ impl DaemonState {
                 let mut layout = self.layout.clone();
                 layout.name = Some(name.clone());
                 let path = layouts_dir().join(format!("{name}.json"));
-                std::fs::create_dir_all(layouts_dir())
-                    .map_err(|e| AibError::msg(e.to_string()))?;
+                std::fs::create_dir_all(layouts_dir()).map_err(|e| AibError::msg(e.to_string()))?;
                 atomic_write(
                     &path,
-                    &serde_json::to_vec_pretty(&layout).map_err(|e| AibError::msg(e.to_string()))?,
+                    &serde_json::to_vec_pretty(&layout)
+                        .map_err(|e| AibError::msg(e.to_string()))?,
                 )
                 .map_err(|e| AibError::msg(e.to_string()))?;
                 self.layout = layout.clone();
@@ -276,8 +296,7 @@ impl DaemonState {
                     return Err(AibError::msg(format!("invalid layout name: {name:?}")));
                 }
                 let path = layouts_dir().join(format!("{name}.json"));
-                let data = std::fs::read(&path)
-                    .map_err(|_| AibError::LayoutNotFound(name))?;
+                let data = std::fs::read(&path).map_err(|_| AibError::LayoutNotFound(name))?;
                 let layout: LayoutSpec =
                     serde_json::from_slice(&data).map_err(|e| AibError::msg(e.to_string()))?;
                 self.layout = layout.clone();
@@ -445,9 +464,7 @@ impl DaemonState {
                 harnesses: self.harnesses.list(),
             },
             Command::Ui { action } => match action {
-                UiAction::ShowHelp => CommandResult::Help {
-                    text: help_text(),
-                },
+                UiAction::ShowHelp => CommandResult::Help { text: help_text() },
                 UiAction::ContextMenu { .. } => CommandResult::UiAck {
                     detail: context_menu_items().join("|"),
                 },
@@ -500,9 +517,9 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn shell_quote_path(path: &str) -> String {
     if !path.is_empty()
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':'))
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+        })
     {
         return path.to_string();
     }

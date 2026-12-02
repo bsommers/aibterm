@@ -45,7 +45,11 @@ pub async fn status(opts: &ConnectOpts) -> Option<DaemonStatus> {
 fn lock_free(socket: &str) -> bool {
     use std::os::unix::io::AsRawFd;
     let path = format!("{socket}.lock");
-    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {
+    let Ok(f) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+    else {
         return true; // no lock file: nothing holds it
     };
     // SAFETY: flock on a valid fd we own; the lock is released when `f` drops.
@@ -98,7 +102,9 @@ pub async fn start(opts: &ConnectOpts, listen: Option<&str>, timeout: Duration) 
     if let Some(addr) = listen {
         cmd.arg("--listen").arg(addr);
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let mut child = cmd.spawn()?;
     let pid = child.id();
     let deadline = Instant::now() + timeout;
@@ -128,4 +134,27 @@ pub async fn restart(
     let listen = listen.or_else(|| before.as_ref().and_then(|s| s.tcp_listen.clone()));
     let pid = start(opts, listen.as_deref(), timeout).await?;
     Ok((before, pid))
+}
+
+/// Make sure a daemon is reachable, starting one if needed. Safe to call from many
+/// processes at once: the daemon's singleton lock picks one winner and the losers
+/// simply wait for it to become ready.
+pub async fn ensure(opts: &ConnectOpts, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = crate::Backoff::interactive();
+    loop {
+        if status(opts).await.is_some() {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("daemon did not become available within {timeout:?}");
+        }
+        // Losing the start race (already running / lock held) is fine: loop and re-probe.
+        let _ = start(opts, None, left.min(Duration::from_secs(5))).await;
+        if status(opts).await.is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(backoff.next_delay()).await;
+    }
 }

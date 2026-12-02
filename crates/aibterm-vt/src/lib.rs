@@ -66,22 +66,134 @@ fn configure_terminal_defaults(terminal: &mut Terminal, cols: u16, rows: u16) ->
     let bg = RgbColor { r: 9, g: 12, b: 18 };
     let mut base = Palette::default();
     let ansi_16 = [
-        (PaletteIndex::BLACK, RgbColor { r: 21, g: 25, b: 34 }),
-        (PaletteIndex::RED, RgbColor { r: 247, g: 118, b: 142 }),
-        (PaletteIndex::GREEN, RgbColor { r: 158, g: 206, b: 106 }),
-        (PaletteIndex::YELLOW, RgbColor { r: 224, g: 175, b: 104 }),
-        (PaletteIndex::BLUE, RgbColor { r: 122, g: 162, b: 247 }),
-        (PaletteIndex::MAGENTA, RgbColor { r: 187, g: 154, b: 247 }),
-        (PaletteIndex::CYAN, RgbColor { r: 125, g: 207, b: 255 }),
-        (PaletteIndex::WHITE, RgbColor { r: 192, g: 202, b: 245 }),
-        (PaletteIndex::BRIGHT_BLACK, RgbColor { r: 86, g: 95, b: 137 }),
-        (PaletteIndex::BRIGHT_RED, RgbColor { r: 255, g: 137, b: 157 }),
-        (PaletteIndex::BRIGHT_GREEN, RgbColor { r: 175, g: 222, b: 124 }),
-        (PaletteIndex::BRIGHT_YELLOW, RgbColor { r: 242, g: 197, b: 126 }),
-        (PaletteIndex::BRIGHT_BLUE, RgbColor { r: 144, g: 182, b: 255 }),
-        (PaletteIndex::BRIGHT_MAGENTA, RgbColor { r: 206, g: 177, b: 255 }),
-        (PaletteIndex::BRIGHT_CYAN, RgbColor { r: 153, g: 220, b: 255 }),
-        (PaletteIndex::BRIGHT_WHITE, RgbColor { r: 235, g: 240, b: 250 }),
+        (
+            PaletteIndex::BLACK,
+            RgbColor {
+                r: 21,
+                g: 25,
+                b: 34,
+            },
+        ),
+        (
+            PaletteIndex::RED,
+            RgbColor {
+                r: 247,
+                g: 118,
+                b: 142,
+            },
+        ),
+        (
+            PaletteIndex::GREEN,
+            RgbColor {
+                r: 158,
+                g: 206,
+                b: 106,
+            },
+        ),
+        (
+            PaletteIndex::YELLOW,
+            RgbColor {
+                r: 224,
+                g: 175,
+                b: 104,
+            },
+        ),
+        (
+            PaletteIndex::BLUE,
+            RgbColor {
+                r: 122,
+                g: 162,
+                b: 247,
+            },
+        ),
+        (
+            PaletteIndex::MAGENTA,
+            RgbColor {
+                r: 187,
+                g: 154,
+                b: 247,
+            },
+        ),
+        (
+            PaletteIndex::CYAN,
+            RgbColor {
+                r: 125,
+                g: 207,
+                b: 255,
+            },
+        ),
+        (
+            PaletteIndex::WHITE,
+            RgbColor {
+                r: 192,
+                g: 202,
+                b: 245,
+            },
+        ),
+        (
+            PaletteIndex::BRIGHT_BLACK,
+            RgbColor {
+                r: 86,
+                g: 95,
+                b: 137,
+            },
+        ),
+        (
+            PaletteIndex::BRIGHT_RED,
+            RgbColor {
+                r: 255,
+                g: 137,
+                b: 157,
+            },
+        ),
+        (
+            PaletteIndex::BRIGHT_GREEN,
+            RgbColor {
+                r: 175,
+                g: 222,
+                b: 124,
+            },
+        ),
+        (
+            PaletteIndex::BRIGHT_YELLOW,
+            RgbColor {
+                r: 242,
+                g: 197,
+                b: 126,
+            },
+        ),
+        (
+            PaletteIndex::BRIGHT_BLUE,
+            RgbColor {
+                r: 144,
+                g: 182,
+                b: 255,
+            },
+        ),
+        (
+            PaletteIndex::BRIGHT_MAGENTA,
+            RgbColor {
+                r: 206,
+                g: 177,
+                b: 255,
+            },
+        ),
+        (
+            PaletteIndex::BRIGHT_CYAN,
+            RgbColor {
+                r: 153,
+                g: 220,
+                b: 255,
+            },
+        ),
+        (
+            PaletteIndex::BRIGHT_WHITE,
+            RgbColor {
+                r: 235,
+                g: 240,
+                b: 250,
+            },
+        ),
     ];
     for (idx, color) in ansi_16 {
         base.set(idx, color);
@@ -214,12 +326,9 @@ impl VtEmulator {
     }
 
     pub fn pwd(&self) -> Option<String> {
-        self.last_pwd.clone().or_else(|| {
-            self.terminal
-                .pwd()
-                .ok()
-                .and_then(decode_osc7_pwd)
-        })
+        self.last_pwd
+            .clone()
+            .or_else(|| self.terminal.pwd().ok().and_then(decode_osc7_pwd))
     }
 
     pub fn current_title(&self) -> Option<String> {
@@ -236,11 +345,12 @@ impl VtEmulator {
     /// `DECNKM`, `DEC 1036`, xterm `modifyOtherKeys=2`, Kitty keyboard protocol).
     pub fn encode_key(&mut self, ev: &TerminalKeyEvent) -> VtResult<Vec<u8>> {
         self.key_encoder.set_options_from_terminal(&self.terminal);
-        self.key_encoder.set_macos_option_as_alt(if ev.option_as_alt {
-            OptionAsAlt::True
-        } else {
-            OptionAsAlt::False
-        });
+        self.key_encoder
+            .set_macos_option_as_alt(if ev.option_as_alt {
+                OptionAsAlt::True
+            } else {
+                OptionAsAlt::False
+            });
 
         self.key_event.set_action(match ev.action {
             KeyAction::Press => key::Action::Press,
@@ -277,8 +387,7 @@ impl VtEmulator {
         if !self.terminal.is_mouse_tracking().unwrap_or(false) {
             return Ok(Vec::new());
         }
-        self.mouse_encoder
-            .set_options_from_terminal(&self.terminal);
+        self.mouse_encoder.set_options_from_terminal(&self.terminal);
         self.mouse_encoder
             .set_size(mouse::EncoderSize {
                 screen_width: ev.screen_width_px.max(1),
@@ -373,9 +482,8 @@ impl VtEmulator {
     }
 
     fn screen_text_opts(&self, trim: bool) -> VtResult<String> {
-        let mut formatter =
-            Formatter::new(&self.terminal, FormatterOptions::new().with_trim(trim))
-                .map_err(map_err)?;
+        let mut formatter = Formatter::new(&self.terminal, FormatterOptions::new().with_trim(trim))
+            .map_err(map_err)?;
         let bytes = formatter.format_alloc().map_err(map_err)?;
         Ok(String::from_utf8_lossy(bytes.as_ref()).into_owned())
     }
@@ -466,8 +574,7 @@ impl VtEmulator {
                         text.push(' ');
                     }
 
-                    let is_narrow_ascii =
-                        cell_width == 1 && text.len() == 1 && text.is_ascii();
+                    let is_narrow_ascii = cell_width == 1 && text.len() == 1 && text.is_ascii();
                     let coalesced = if is_narrow_ascii {
                         if let Some(p) = pending.as_mut() {
                             if p.col + p.width == col
@@ -535,9 +642,15 @@ impl VtEmulator {
             default_bg: colors
                 .as_ref()
                 .map(|c| [c.background.r, c.background.g, c.background.b]),
-            scroll_total: scrollbar.as_ref().map(|s| s.total).unwrap_or(self.rows as u64),
+            scroll_total: scrollbar
+                .as_ref()
+                .map(|s| s.total)
+                .unwrap_or(self.rows as u64),
             scroll_offset: scrollbar.as_ref().map(|s| s.offset).unwrap_or(0),
-            scroll_len: scrollbar.as_ref().map(|s| s.len).unwrap_or(self.rows as u64),
+            scroll_len: scrollbar
+                .as_ref()
+                .map(|s| s.len)
+                .unwrap_or(self.rows as u64),
             viewport_active,
             alt_screen,
             app_cursor,
@@ -844,9 +957,18 @@ mod tests {
         let s = vt.styled_screen().unwrap();
         let spans = &s.rows[0].spans;
         assert_eq!(spans.len(), 3);
-        assert_eq!((spans[0].col, spans[0].width, spans[0].text.as_str()), (0, 1, "A"));
-        assert_eq!((spans[1].col, spans[1].width, spans[1].text.as_str()), (1, 2, "中"));
-        assert_eq!((spans[2].col, spans[2].width, spans[2].text.as_str()), (3, 1, "B"));
+        assert_eq!(
+            (spans[0].col, spans[0].width, spans[0].text.as_str()),
+            (0, 1, "A")
+        );
+        assert_eq!(
+            (spans[1].col, spans[1].width, spans[1].text.as_str()),
+            (1, 2, "中")
+        );
+        assert_eq!(
+            (spans[2].col, spans[2].width, spans[2].text.as_str()),
+            (3, 1, "B")
+        );
     }
 
     #[test]
@@ -883,12 +1005,16 @@ mod tests {
     #[test]
     fn key_encoder_escape_legacy_and_kitty() {
         let mut vt = VtEmulator::new(80, 24, 1000).unwrap();
-        let esc = vt.encode_key(&key_ev(TermKey::Escape, KeyMods::default())).unwrap();
+        let esc = vt
+            .encode_key(&key_ev(TermKey::Escape, KeyMods::default()))
+            .unwrap();
         assert_eq!(esc, b"\x1b");
 
         // Enable Kitty keyboard disambiguate mode (like Vim/Neovim).
         vt.feed(b"\x1b[>1u");
-        let esc_kitty = vt.encode_key(&key_ev(TermKey::Escape, KeyMods::default())).unwrap();
+        let esc_kitty = vt
+            .encode_key(&key_ev(TermKey::Escape, KeyMods::default()))
+            .unwrap();
         assert_eq!(esc_kitty, b"\x1b[27u");
     }
 
@@ -896,34 +1022,51 @@ mod tests {
     fn key_encoder_vt100_decckm_decbkm_modify_other_keys() {
         let mut vt = VtEmulator::new(80, 24, 1000).unwrap();
         assert_eq!(
-            vt.encode_key(&key_ev(TermKey::ArrowUp, KeyMods::default())).unwrap(),
+            vt.encode_key(&key_ev(TermKey::ArrowUp, KeyMods::default()))
+                .unwrap(),
             b"\x1b[A"
         );
         assert_eq!(
-            vt.encode_key(&key_ev(TermKey::Backspace, KeyMods::default())).unwrap(),
+            vt.encode_key(&key_ev(TermKey::Backspace, KeyMods::default()))
+                .unwrap(),
             b"\x7f"
         );
         assert_eq!(
-            vt.encode_key(&key_ev(TermKey::F1, KeyMods::default())).unwrap(),
+            vt.encode_key(&key_ev(TermKey::F1, KeyMods::default()))
+                .unwrap(),
             b"\x1bOP"
         );
 
-        let mut ctrl_c = key_ev(TermKey::C, KeyMods { ctrl: true, ..Default::default() });
+        let mut ctrl_c = key_ev(
+            TermKey::C,
+            KeyMods {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
         ctrl_c.unshifted_codepoint = Some('c');
         assert_eq!(vt.encode_key(&ctrl_c).unwrap(), b"\x03");
 
         // Enable DECCKM + DECBKM + modifyOtherKeys=2
         vt.feed(b"\x1b[?1h\x1b[?67h\x1b[>4;2m");
         assert_eq!(
-            vt.encode_key(&key_ev(TermKey::ArrowUp, KeyMods::default())).unwrap(),
+            vt.encode_key(&key_ev(TermKey::ArrowUp, KeyMods::default()))
+                .unwrap(),
             b"\x1bOA"
         );
         assert_eq!(
-            vt.encode_key(&key_ev(TermKey::Backspace, KeyMods::default())).unwrap(),
+            vt.encode_key(&key_ev(TermKey::Backspace, KeyMods::default()))
+                .unwrap(),
             b"\x08"
         );
         let shift_enter = vt
-            .encode_key(&key_ev(TermKey::Enter, KeyMods { shift: true, ..Default::default() }))
+            .encode_key(&key_ev(
+                TermKey::Enter,
+                KeyMods {
+                    shift: true,
+                    ..Default::default()
+                },
+            ))
             .unwrap();
         assert_eq!(shift_enter, b"\x1b[27;2;13~");
     }
@@ -937,8 +1080,14 @@ mod tests {
         assert!(reply.contains("\x1b[>1;"), "missing DA2 in {reply:?}");
         assert!(reply.contains("\x1b[1;1R"), "missing CPR in {reply:?}");
         assert!(reply.contains("aibterm"), "missing XTVERSION in {reply:?}");
-        assert!(reply.contains("\x1b[?997;1n"), "missing color scheme in {reply:?}");
-        assert!(reply.contains("11;rgb:"), "missing OSC 11 reply in {reply:?}");
+        assert!(
+            reply.contains("\x1b[?997;1n"),
+            "missing color scheme in {reply:?}"
+        );
+        assert!(
+            reply.contains("11;rgb:"),
+            "missing OSC 11 reply in {reply:?}"
+        );
     }
 
     #[test]

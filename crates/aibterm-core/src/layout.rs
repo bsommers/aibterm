@@ -145,12 +145,7 @@ fn replace_in_node(node: &mut LayoutNode, old: SessionId, new: SessionId) -> boo
     }
 }
 
-fn split_node(
-    node: &mut LayoutNode,
-    target: SessionId,
-    dir: SplitDir,
-    new_id: SessionId,
-) -> bool {
+fn split_node(node: &mut LayoutNode, target: SessionId, dir: SplitDir, new_id: SessionId) -> bool {
     match node {
         LayoutNode::Pane { session_id } if *session_id == Some(target) => {
             *node = LayoutNode::Split {
@@ -231,7 +226,11 @@ fn prune_node(node: &mut LayoutNode, target: SessionId) -> bool {
             }
             // If the active pane itself was removed, the pane that took its
             // slot (or the last one) becomes active.
-            *active = if active_kept { new_active } else { new_active.min(panes.len() - 1) };
+            *active = if active_kept {
+                new_active
+            } else {
+                new_active.min(panes.len() - 1)
+            };
             if panes.len() == 1 {
                 *node = panes.remove(0);
             }
@@ -366,7 +365,9 @@ mod tests {
         l.remove_session(a);
         match &l.root {
             LayoutNode::Stack { panes, active } => {
-                assert!(matches!(&panes[*active], LayoutNode::Pane { session_id } if *session_id == Some(b)));
+                assert!(
+                    matches!(&panes[*active], LayoutNode::Pane { session_id } if *session_id == Some(b))
+                );
             }
             other => panic!("expected stack, got {other:?}"),
         }

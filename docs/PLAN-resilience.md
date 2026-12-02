@@ -26,7 +26,7 @@ Decisions (user, 2026-12-01): plan lives here; **Windows crash survival is a lat
 
 ## 2. Phases
 
-### Phase 0 — Safety and honesty (~3 days) — NEXT
+### Phase 0 — Safety and honesty (~3 days) — DONE (2026-12-01)
 1. Validate layout/checkpoint names (`[A-Za-z0-9_-]{1,64}`).
 2. Cap request line length (~1 MiB), base64 payload, and connections.
 3. Single-instance `flock` + probe socket before unlinking; SIGTERM/SIGINT graceful exit that removes the socket.
@@ -39,7 +39,11 @@ Decisions (user, 2026-12-01): plan lives here; **Windows crash survival is a lat
 ### Phase 0b — Code-review fixes (small, GUI/daemon)
 Splitter drag never resizes; paste sent 2–3×; stale OSC 52 overwrites clipboard on attach; selection/copy wrong after wide chars; Ctrl chords wrong on non-QWERTY; GUI Restart loses harness and layout slot; stack `active` index after pane removal; mouse release outside pane; TUI `unshifted_codepoint`; command-bar Ctrl-C on Linux/Windows; AltGr on Windows; `exec_sibling` exit codes.
 
-### Phase 1 — Kill the storm (~4 days)
+### Phase 1 — Kill the storm (~4 days) — DONE except as noted (2026-12-02)
+Shipped: `Hello` handshake; `since_generation` → `ScreenUnchanged`; batched `ScreensRead`; `Busy { retry_ms }` shedding past the connection cap (`AIBTERM_MAX_CONNECTIONS` override); `Backoff` + `Client::connect_retry` + `daemon::ensure` (single-flight start); auto-reconnect in GUI (jittered, adaptive 35→150 ms poll), TUI and MCP (reads replayed, writes never replayed); scrollback text rebuilt at most every 100 ms with a trailing flush. Tests: Hello, unchanged/batch/gone, Busy, 150-client storm, late daemon.
+Not done (deferred): clone screens outside the global lock, mailbox `Notify` (still 25 ms poll, capped 500 ms), PTY-spawn semaphore (spawns are already serialised by the state lock), subscribe/push stream, launchd/systemd (Phase 2).
+
+Original scope:
 `Hello` (version, readiness); `since_generation` → `ScreenUnchanged`; batch read; clone screens outside the global lock and keep plain text to the viewport; mailbox `Notify`; shared client reconnect helper with jittered exponential backoff (GUI/TUI/MCP); lock-guarded `ensure_daemon()`; `Busy { retry_ms }`, PTY-spawn semaphore, staggered resync; later a subscribe/push stream.
 
 ### Phase 2 — Persistence (~3 days)

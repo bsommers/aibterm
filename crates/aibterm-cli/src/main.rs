@@ -121,9 +121,16 @@ enum SessionCmd {
         shell: Option<String>,
     },
     List,
-    Kill { id: String },
-    Screen { id: String },
-    Write { id: String, text: String },
+    Kill {
+        id: String,
+    },
+    Screen {
+        id: String,
+    },
+    Write {
+        id: String,
+        text: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -145,7 +152,9 @@ enum CheckpointCmd {
         #[arg(long)]
         session: Option<String>,
     },
-    Restore { id: String },
+    Restore {
+        id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -242,7 +251,8 @@ async fn main() -> Result<()> {
                     print_result(client.call(Command::DaemonStatus).await?)?;
                     let _ = child.kill();
                 } else {
-                    let status = ssh_tunnel_command(&user_host, local_port, remote_port).status()?;
+                    let status =
+                        ssh_tunnel_command(&user_host, local_port, remote_port).status()?;
                     if !status.success() {
                         bail!("ssh exited with {status}");
                     }
@@ -276,6 +286,7 @@ async fn main() -> Result<()> {
                     SessionCmd::Screen { id } => Command::SessionReadScreen {
                         id: id.parse().map_err(|e| anyhow::anyhow!("{e}"))?,
                         mode: ScreenMode::Plain,
+                        since_generation: None,
                     },
                     SessionCmd::Write { id, text } => Command::SessionWrite {
                         id: id.parse().map_err(|e| anyhow::anyhow!("{e}"))?,
@@ -444,7 +455,13 @@ async fn cmd_doctor(opts: ConnectOpts) -> Result<()> {
         }
     };
 
-    for bin in ["aibterm", "aibtermd", "aibterm-tui", "aibterm-gui", "aibterm-mcp"] {
+    for bin in [
+        "aibterm",
+        "aibtermd",
+        "aibterm-tui",
+        "aibterm-gui",
+        "aibterm-mcp",
+    ] {
         let found = which::which(bin).is_ok();
         if !found {
             ok = false;
@@ -470,7 +487,10 @@ async fn cmd_doctor(opts: ConnectOpts) -> Result<()> {
         Ok(mut client) => match client.call(Command::DaemonStatus).await {
             Ok(CommandResult::DaemonStatus(s)) => {
                 check(
-                    &format!("daemon reachable (pid {}, {} sessions)", s.pid, s.session_count),
+                    &format!(
+                        "daemon reachable (pid {}, {} sessions)",
+                        s.pid, s.session_count
+                    ),
                     true,
                     "",
                 );
@@ -485,7 +505,11 @@ async fn cmd_doctor(opts: ConnectOpts) -> Result<()> {
             }
             Err(e) => {
                 ok = false;
-                check("daemon reachable", false, &format!("{e:#}; start with: aibterm daemon start"));
+                check(
+                    "daemon reachable",
+                    false,
+                    &format!("{e:#}; start with: aibterm daemon start"),
+                );
             }
         },
         Err(e) => {
@@ -559,7 +583,9 @@ async fn cmd_daemon(action: DaemonCmd, opts: ConnectOpts) -> Result<()> {
                 s.session_count,
                 s.uptime_secs,
                 s.socket,
-                s.tcp_listen.map(|t| format!(" tcp {t}")).unwrap_or_default()
+                s.tcp_listen
+                    .map(|t| format!(" tcp {t}"))
+                    .unwrap_or_default()
             ),
             None => {
                 println!("not running");
@@ -569,7 +595,10 @@ async fn cmd_daemon(action: DaemonCmd, opts: ConnectOpts) -> Result<()> {
         DaemonCmd::Stop { yes } => {
             confirm_if_sessions(&opts, yes, "stop").await?;
             match daemon::stop(&opts, T).await? {
-                Some(s) => println!("stopped aibtermd pid {} ({} session(s) ended)", s.pid, s.session_count),
+                Some(s) => println!(
+                    "stopped aibtermd pid {} ({} session(s) ended)",
+                    s.pid, s.session_count
+                ),
                 None => println!("daemon was not running"),
             }
         }
@@ -580,7 +609,10 @@ async fn cmd_daemon(action: DaemonCmd, opts: ConnectOpts) -> Result<()> {
             confirm_if_sessions(&opts, yes, "restart").await?;
             let (before, pid) = daemon::restart(&opts, listen, T).await?;
             match before {
-                Some(s) => println!("restarted aibtermd: pid {} -> {pid} ({} session(s) ended)", s.pid, s.session_count),
+                Some(s) => println!(
+                    "restarted aibtermd: pid {} -> {pid} ({} session(s) ended)",
+                    s.pid, s.session_count
+                ),
                 None => println!("daemon was not running; started aibtermd pid {pid}"),
             }
         }
@@ -603,7 +635,10 @@ async fn confirm_if_sessions(opts: &ConnectOpts, yes: bool, verb: &str) -> Resul
             s.session_count
         );
     }
-    eprint!("{} session(s) are running and will end. {verb} anyway? [y/N] ", s.session_count);
+    eprint!(
+        "{} session(s) are running and will end. {verb} anyway? [y/N] ",
+        s.session_count
+    );
     std::io::stderr().flush().ok();
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;

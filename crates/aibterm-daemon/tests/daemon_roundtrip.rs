@@ -21,6 +21,10 @@ impl Drop for DaemonGuard {
 }
 
 fn start_daemon() -> DaemonGuard {
+    start_daemon_env(&[])
+}
+
+fn start_daemon_env(extra: &[(&str, &str)]) -> DaemonGuard {
     let home = tempfile::tempdir().expect("tmpdir");
     let sock = home.path().join("aibtermd.sock");
     let bin = env!("CARGO_BIN_EXE_aibtermd");
@@ -28,6 +32,7 @@ fn start_daemon() -> DaemonGuard {
         .env("AIBTERM_HOME", home.path())
         .env("AIBTERM_SOCK", &sock)
         .env("RUST_LOG", "error")
+        .envs(extra.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -99,6 +104,7 @@ async fn create_write_screen_kill() {
         .call(Command::SessionReadScreen {
             id,
             mode: ScreenMode::Styled,
+            since_generation: None,
         })
         .await
         .unwrap();
@@ -223,13 +229,8 @@ async fn create_write_screen_kill() {
         .unwrap();
     assert!(matches!(harnessed, CommandResult::Session(_)));
 
-    client
-        .call(Command::SessionKill { id })
-        .await
-        .unwrap();
-    let _ = client
-        .call(Command::SessionKill { id: restored_id })
-        .await;
+    client.call(Command::SessionKill { id }).await.unwrap();
+    let _ = client.call(Command::SessionKill { id: restored_id }).await;
 }
 
 #[tokio::test]
@@ -282,6 +283,7 @@ async fn vim_escape_and_exit() {
             .call(Command::SessionReadScreen {
                 id,
                 mode: ScreenMode::Styled,
+                since_generation: None,
             })
             .await
             .unwrap()
@@ -325,6 +327,7 @@ async fn vim_escape_and_exit() {
         .call(Command::SessionReadScreen {
             id,
             mode: ScreenMode::Plain,
+            since_generation: None,
         })
         .await
         .unwrap();
@@ -368,6 +371,7 @@ async fn vim_escape_and_exit() {
             .call(Command::SessionReadScreen {
                 id,
                 mode: ScreenMode::Styled,
+                since_generation: None,
             })
             .await
             .unwrap()
@@ -393,6 +397,7 @@ async fn vim_escape_and_exit() {
         .call(Command::SessionReadScreen {
             id,
             mode: ScreenMode::Plain,
+            since_generation: None,
         })
         .await
         .unwrap();
@@ -430,15 +435,23 @@ async fn layout_names_reject_traversal() {
             .call(Command::LayoutSave { name: bad.into() })
             .await
             .unwrap();
-        assert!(matches!(r, CommandResult::Error { .. }), "save {bad:?}: {r:?}");
+        assert!(
+            matches!(r, CommandResult::Error { .. }),
+            "save {bad:?}: {r:?}"
+        );
         let r = client
             .call(Command::LayoutLoad { name: bad.into() })
             .await
             .unwrap();
-        assert!(matches!(r, CommandResult::Error { .. }), "load {bad:?}: {r:?}");
+        assert!(
+            matches!(r, CommandResult::Error { .. }),
+            "load {bad:?}: {r:?}"
+        );
     }
     let r = client
-        .call(Command::LayoutSave { name: "good-1".into() })
+        .call(Command::LayoutSave {
+            name: "good-1".into(),
+        })
         .await
         .unwrap();
     assert!(matches!(r, CommandResult::Layout(_)), "{r:?}");
@@ -482,7 +495,11 @@ fn second_daemon_on_same_socket_refuses_and_first_survives() {
 async fn corrupt_checkpoint_does_not_break_listing() {
     let guard = start_daemon();
     let mut client = connect(&guard).await;
-    std::fs::write(guard._home.path().join("checkpoints/junk.json"), b"{truncated").unwrap();
+    std::fs::write(
+        guard._home.path().join("checkpoints/junk.json"),
+        b"{truncated",
+    )
+    .unwrap();
     let r = client
         .call(Command::CheckpointList { session_id: None })
         .await
@@ -496,7 +513,12 @@ async fn wrong_protocol_version_is_rejected() {
     let guard = start_daemon();
     let raw = tokio::net::UnixStream::connect(&guard.sock).await.unwrap();
     let (r, mut w) = raw.into_split();
-    let req = Request { v: 999, id: 7, auth: None, cmd: Command::DaemonStatus };
+    let req = Request {
+        v: 999,
+        id: 7,
+        auth: None,
+        cmd: Command::DaemonStatus,
+    };
     w.write_all(&encode_line(&req).unwrap()).await.unwrap();
     let mut line = String::new();
     BufReader::new(r).read_line(&mut line).await.unwrap();
@@ -538,4 +560,195 @@ async fn shutdown_command_stops_daemon_and_removes_socket() {
         .unwrap()
         .is_none());
     let _ = guard.child.wait();
+}
+
+fn opts(g: &DaemonGuard) -> ConnectOpts {
+    ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    }
+}
+
+async fn new_shell(c: &mut Client) -> SessionId {
+    match c
+        .call(Command::SessionCreate {
+            cwd: std::env::temp_dir().display().to_string(),
+            cols: 40,
+            rows: 10,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn hello_reports_protocol_and_ready() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let (proto, ver, pid) = c.hello("test").await.unwrap();
+    assert_eq!(proto, PROTOCOL_VERSION);
+    assert!(!ver.is_empty() && pid > 0);
+}
+
+#[tokio::test]
+async fn since_generation_returns_unchanged_and_batch_reports_gone() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let id = new_shell(&mut c).await;
+    c.call(Command::SessionWrite {
+        id,
+        data: "echo gen-test\n".into(),
+    })
+    .await
+    .unwrap();
+    // Wait for output to settle, then the same generation must come back as Unchanged.
+    let mut generation = 0;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let CommandResult::Screen {
+            generation: gn,
+            text,
+            ..
+        } = c
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if text.contains("gen-test") {
+                generation = gn;
+                break;
+            }
+        }
+    }
+    assert!(generation > 0, "output never appeared");
+    let mut unchanged = false;
+    for _ in 0..20 {
+        let r = c
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Styled,
+                since_generation: Some(generation),
+            })
+            .await
+            .unwrap();
+        match r {
+            CommandResult::ScreenUnchanged { generation: gn, .. } => {
+                assert_eq!(gn, generation);
+                unchanged = true;
+                break;
+            }
+            // trailing text flush may bump the generation once; follow it
+            CommandResult::Screen { generation: gn, .. } => generation = gn,
+            other => panic!("{other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(unchanged, "never reached a stable generation");
+
+    let ghost = SessionId::new();
+    let r = c
+        .call(Command::ScreensRead {
+            reads: vec![
+                ScreenRead {
+                    id,
+                    mode: ScreenMode::Plain,
+                    since_generation: Some(generation),
+                },
+                ScreenRead {
+                    id: ghost,
+                    mode: ScreenMode::Plain,
+                    since_generation: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    match r {
+        CommandResult::Screens { items } => {
+            assert!(matches!(items[0], ScreenSlot::Unchanged { .. }));
+            assert_eq!(items[1], ScreenSlot::Gone { id: ghost });
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn over_limit_connections_get_busy_not_silence() {
+    let g = start_daemon_env(&[("AIBTERM_MAX_CONNECTIONS", "3")]);
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let mut c = connect(&g).await;
+        c.hello("holder").await.unwrap();
+        held.push(c);
+    }
+    let mut extra = Client::connect(opts(&g)).await.unwrap();
+    let err = extra.hello("extra").await.unwrap_err();
+    assert!(
+        err.downcast_ref::<aibterm_client::Busy>().is_some(),
+        "{err:#}"
+    );
+    // Freeing a slot lets connect_retry succeed.
+    drop(held.pop());
+    let c = Client::connect_retry(opts(&g), Duration::from_secs(5)).await;
+    assert!(c.is_ok(), "{:?}", c.err());
+}
+
+#[tokio::test]
+async fn reconnect_storm_of_150_clients_all_succeed() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let _ = new_shell(&mut c).await;
+    let mut tasks = Vec::new();
+    for _ in 0..150 {
+        let o = opts(&g);
+        tasks.push(tokio::spawn(async move {
+            let mut c = Client::connect_retry(o, Duration::from_secs(10)).await?;
+            for _ in 0..5 {
+                c.call(Command::SessionList).await?;
+            }
+            anyhow::Ok(())
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    // Daemon still healthy afterwards.
+    assert!(matches!(
+        c.call(Command::DaemonStatus).await.unwrap(),
+        CommandResult::DaemonStatus(_)
+    ));
+}
+
+#[tokio::test]
+async fn connect_retry_waits_for_a_daemon_that_starts_late() {
+    let home = tempfile::tempdir().unwrap();
+    let sock = home.path().join("late.sock");
+    let o = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let waiter = tokio::spawn(Client::connect_retry(o, Duration::from_secs(10)));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let mut child = ProcessCommand::new(env!("CARGO_BIN_EXE_aibtermd"))
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let res = waiter.await.unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(res.is_ok(), "{:?}", res.err());
 }

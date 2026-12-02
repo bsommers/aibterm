@@ -1,6 +1,4 @@
-use aibterm_core::{
-    checkpoints_dir, AgentMeta, CheckpointId, CheckpointInfo, SessionId,
-};
+use aibterm_core::{checkpoints_dir, AgentMeta, CheckpointId, CheckpointInfo, SessionId};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -88,7 +86,10 @@ impl CheckpointStore {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::warn!("skipping corrupt checkpoint {}: {e}", entry.path().display());
+                    tracing::warn!(
+                        "skipping corrupt checkpoint {}: {e}",
+                        entry.path().display()
+                    );
                     continue;
                 }
             };
@@ -105,8 +106,7 @@ impl CheckpointStore {
 
     pub fn load(&self, id: CheckpointId) -> anyhow::Result<CheckpointRecord> {
         let path = self.dir.join(format!("{id}.json"));
-        let data = fs::read(&path)
-            .map_err(|_| anyhow::anyhow!("checkpoint not found: {id}"))?;
+        let data = fs::read(&path).map_err(|_| anyhow::anyhow!("checkpoint not found: {id}"))?;
         Ok(serde_json::from_slice(&data)?)
     }
 }

@@ -15,7 +15,13 @@ pub const MAX_CONNECTIONS: usize = 256;
 pub type Conns = Arc<Semaphore>;
 
 pub fn new_conns() -> Conns {
-    Arc::new(Semaphore::new(MAX_CONNECTIONS))
+    // Overridable for tests / constrained hosts.
+    let max = std::env::var("AIBTERM_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_CONNECTIONS);
+    Arc::new(Semaphore::new(max))
 }
 
 /// Take an exclusive advisory lock next to the socket so only one daemon runs
@@ -72,9 +78,10 @@ pub async fn serve_unix(
     let listener = bound?;
     tracing::info!("listening on unix {}", path.display());
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _) = listener.accept().await?;
         let Ok(permit) = conns.clone().try_acquire_owned() else {
-            tracing::warn!("connection limit reached; dropping unix client");
+            tracing::warn!("connection limit reached; shedding unix client");
+            tokio::spawn(async move { shed_busy(&mut stream).await });
             continue;
         };
         let state = state.clone();
@@ -92,9 +99,10 @@ pub async fn serve_tcp(addr: &str, state: Arc<Mutex<DaemonState>>, conns: Conns)
     let listener = TcpListener::bind(addr).await?;
     tracing::info!("listening on tcp {addr}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (mut stream, peer) = listener.accept().await?;
         let Ok(permit) = conns.clone().try_acquire_owned() else {
-            tracing::warn!("connection limit reached; dropping tcp client {peer}");
+            tracing::warn!("connection limit reached; shedding tcp client {peer}");
+            tokio::spawn(async move { shed_busy(&mut stream).await });
             continue;
         };
         tracing::info!("tcp accept from {peer}");
@@ -106,6 +114,26 @@ pub async fn serve_tcp(addr: &str, state: Arc<Mutex<DaemonState>>, conns: Conns)
             }
             drop(permit);
         });
+    }
+}
+
+/// Tell an over-limit client to come back later (jittered) instead of hanging up silently.
+async fn shed_busy<W: AsyncWrite + Unpin>(w: &mut W) {
+    let jitter = u64::from(
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)),
+    ) % 500;
+    let resp = Response::ok(
+        0,
+        CommandResult::Busy {
+            retry_ms: 500 + jitter,
+        },
+    );
+    if let Ok(bytes) = encode_line(&resp) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), w.write_all(&bytes)).await;
     }
 }
 

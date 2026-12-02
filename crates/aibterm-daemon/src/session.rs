@@ -1,8 +1,8 @@
 //! Per-session PTY + VT worker thread.
 
 use aibterm_core::{
-    HarnessKind, KeyAction, ScrollAction, SessionId, SessionInfo, StyledScreen, TerminalKeyEvent,
-    TerminalMouseEvent,
+    HarnessKind, KeyAction, ScreenMode, ScreenSlot, ScrollAction, SessionId, SessionInfo,
+    StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
 };
 use aibterm_pty::PtySession;
 use aibterm_vt::VtEmulator;
@@ -217,31 +217,26 @@ impl Session {
         (g.text.clone(), g.cols, g.rows)
     }
 
-    pub fn screen_state(&self) -> (String, u16, u16, u16, u16, bool, u64) {
+    /// Read the screen, short-circuiting when `since` equals the current generation.
+    pub fn screen_slot(&self, mode: ScreenMode, since: Option<u64>) -> ScreenSlot {
         let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            g.text.clone(),
-            g.cols,
-            g.rows,
-            g.cursor_col,
-            g.cursor_row,
-            g.cursor_visible,
-            g.generation,
-        )
-    }
-
-    pub fn screen_state_full(&self) -> (String, u16, u16, u16, u16, bool, StyledScreen, u64) {
-        let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            g.text.clone(),
-            g.cols,
-            g.rows,
-            g.cursor_col,
-            g.cursor_row,
-            g.cursor_visible,
-            g.styled.clone(),
-            g.generation,
-        )
+        if since == Some(g.generation) {
+            return ScreenSlot::Unchanged {
+                id: self.id,
+                generation: g.generation,
+            };
+        }
+        ScreenSlot::Screen {
+            id: self.id,
+            text: g.text.clone(),
+            cols: g.cols,
+            rows: g.rows,
+            cursor_col: g.cursor_col,
+            cursor_row: g.cursor_row,
+            cursor_visible: g.cursor_visible,
+            styled: (mode == ScreenMode::Styled).then(|| g.styled.clone()),
+            generation: g.generation,
+        }
     }
 
     pub fn snapshot_bytes(&self) -> anyhow::Result<Vec<u8>> {
@@ -288,14 +283,24 @@ fn worker_loop(
         }
     };
 
+    let mut rf = Refresher::new();
     loop {
-        match rx.recv_timeout(Duration::from_millis(200)) {
+        let wait = if rf.text_dirty {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(200)
+        };
+        match rx.recv_timeout(wait) {
             Ok(msg) => {
-                if !handle_msg(msg, &mut pty, &mut vt, &rx, &screen) {
+                if !handle_msg(msg, &mut pty, &mut vt, &rx, &screen, &mut rf) {
                     return;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                if rf.text_dirty {
+                    // Output paused: flush the throttled text so readers see the final state.
+                    refresh_screen(&mut vt, &screen, &mut rf, true);
+                }
                 if !pty.alive() {
                     if let Ok(mut g) = screen.lock() {
                         g.alive = false;
@@ -316,6 +321,7 @@ fn handle_msg(
     vt: &mut VtEmulator,
     rx: &Receiver<WorkerMsg>,
     screen: &Arc<Mutex<SharedScreen>>,
+    rf: &mut Refresher,
 ) -> bool {
     match msg {
         WorkerMsg::PtyData(data) => {
@@ -335,16 +341,16 @@ fn handle_msg(
             if !reply.is_empty() {
                 let _ = pty.write_all(&reply);
             }
-            refresh_screen(vt, screen);
+            refresh_screen(vt, screen, rf, false);
             if let Some(next_msg) = deferred {
-                return handle_msg(next_msg, pty, vt, rx, screen);
+                return handle_msg(next_msg, pty, vt, rx, screen, rf);
             }
             true
         }
         WorkerMsg::Write(data) => {
             if !vt.is_viewport_active() {
                 vt.scroll_viewport(ScrollAction::Bottom);
-                refresh_screen(vt, screen);
+                refresh_screen(vt, screen, rf, false);
             }
             let _ = pty.write_all(&data);
             true
@@ -352,7 +358,7 @@ fn handle_msg(
         WorkerMsg::Key(ev) => {
             if ev.action != KeyAction::Release && !vt.is_viewport_active() {
                 vt.scroll_viewport(ScrollAction::Bottom);
-                refresh_screen(vt, screen);
+                refresh_screen(vt, screen, rf, false);
             }
             if let Ok(bytes) = vt.encode_key(&ev) {
                 if !bytes.is_empty() {
@@ -372,7 +378,7 @@ fn handle_msg(
         WorkerMsg::Paste(text) => {
             if !vt.is_viewport_active() {
                 vt.scroll_viewport(ScrollAction::Bottom);
-                refresh_screen(vt, screen);
+                refresh_screen(vt, screen, rf, false);
             }
             let bytes = vt.encode_paste(&text);
             if !bytes.is_empty() {
@@ -401,12 +407,12 @@ fn handle_msg(
             if !reply.is_empty() {
                 let _ = pty.write_all(&reply);
             }
-            refresh_screen(vt, screen);
+            refresh_screen(vt, screen, rf, false);
             true
         }
         WorkerMsg::Scroll(action) => {
             vt.scroll_viewport(action);
-            refresh_screen(vt, screen);
+            refresh_screen(vt, screen, rf, false);
             true
         }
         WorkerMsg::Snapshot(resp) => {
@@ -433,31 +439,63 @@ fn handle_msg(
     }
 }
 
-fn refresh_screen(vt: &mut VtEmulator, screen: &Arc<Mutex<SharedScreen>>) {
-    let text = vt.screen_text_full().or_else(|_| vt.screen_text());
+/// Full-scrollback text is expensive to format (ms at 10 MB), so it is rebuilt at most
+/// this often while output is streaming; a trailing flush runs once output pauses.
+const TEXT_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+struct Refresher {
+    last_text: std::time::Instant,
+    text_dirty: bool,
+}
+
+impl Refresher {
+    fn new() -> Self {
+        Self {
+            last_text: std::time::Instant::now() - TEXT_MIN_INTERVAL,
+            text_dirty: false,
+        }
+    }
+}
+
+fn refresh_screen(
+    vt: &mut VtEmulator,
+    screen: &Arc<Mutex<SharedScreen>>,
+    rf: &mut Refresher,
+    force_text: bool,
+) {
+    let want_text = force_text || rf.last_text.elapsed() >= TEXT_MIN_INTERVAL;
+    let text = if want_text {
+        rf.last_text = std::time::Instant::now();
+        rf.text_dirty = false;
+        Some(vt.screen_text_full().or_else(|_| vt.screen_text()))
+    } else {
+        rf.text_dirty = true;
+        None
+    };
     let styled = vt.styled_screen().ok();
     let title = vt.current_title();
     let pwd = vt.pwd();
-    if let Ok(text) = text {
-        if let Ok(mut g) = screen.lock() {
+    let cursor = vt.cursor().ok();
+    if let Ok(mut g) = screen.lock() {
+        if let Some(Ok(text)) = text {
             g.text = text;
-            if let Some(s) = styled {
-                g.styled = s;
-            }
-            g.cols = vt.cols;
-            g.rows = vt.rows;
-            if let Some(t) = title {
-                g.title = t;
-            }
-            if pwd.is_some() {
-                g.pwd = pwd;
-            }
-            if let Ok((cx, cy, vis)) = vt.cursor() {
-                g.cursor_col = cx;
-                g.cursor_row = cy;
-                g.cursor_visible = vis;
-            }
-            g.generation = g.generation.wrapping_add(1);
         }
+        if let Some(s) = styled {
+            g.styled = s;
+        }
+        g.cols = vt.cols;
+        g.rows = vt.rows;
+        if let Some(t) = title {
+            g.title = t;
+        }
+        if pwd.is_some() {
+            g.pwd = pwd;
+        }
+        if let Some((cx, cy, vis)) = cursor {
+            g.cursor_col = cx;
+            g.cursor_row = cy;
+            g.cursor_visible = vis;
+        }
+        g.generation = g.generation.wrapping_add(1);
     }
 }

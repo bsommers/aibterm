@@ -100,7 +100,16 @@ mod tests {
     #[test]
     fn names() {
         assert!(is_valid_name("work-1_a.b"));
-        for bad in ["", "..", ".hidden", "../x", "a/b", "/abs", "a\0b", &"x".repeat(65)] {
+        for bad in [
+            "",
+            "..",
+            ".hidden",
+            "../x",
+            "a/b",
+            "/abs",
+            "a\0b",
+            &"x".repeat(65),
+        ] {
             assert!(!is_valid_name(bad), "{bad:?}");
         }
     }
@@ -116,7 +125,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

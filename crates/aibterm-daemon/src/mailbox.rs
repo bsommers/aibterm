@@ -21,10 +21,9 @@ impl Mailbox {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            match fs::read(&path)
-                .map_err(anyhow::Error::from)
-                .and_then(|d| serde_json::from_slice::<MailEnvelope>(&d).map_err(anyhow::Error::from))
-            {
+            match fs::read(&path).map_err(anyhow::Error::from).and_then(|d| {
+                serde_json::from_slice::<MailEnvelope>(&d).map_err(anyhow::Error::from)
+            }) {
                 Ok(env) => pending.push(env),
                 Err(e) => tracing::warn!("skipping corrupt mail {}: {e}", path.display()),
             }

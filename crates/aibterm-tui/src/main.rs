@@ -30,6 +30,8 @@ struct App {
     confirm: Option<DaemonOp>,
     /// Command palette (Ctrl-b : or Ctrl-b p).
     palette: Option<Palette>,
+    /// Last screen text per session with its generation (for `since_generation`).
+    cache: std::collections::HashMap<SessionId, (u64, String)>,
 }
 
 #[derive(Default)]
@@ -203,6 +205,7 @@ async fn main() -> Result<()> {
         status: "connected — press ? for help".into(),
         prefix: false,
         palette: None,
+        cache: Default::default(),
         confirm: None,
     };
     app.refresh().await?;
@@ -225,7 +228,32 @@ async fn main() -> Result<()> {
     result
 }
 
+fn is_connection_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some()
+            || c.to_string().contains("daemon closed connection")
+    })
+}
+
+/// Run the UI; if the daemon connection drops, reconnect with backoff and resume.
 async fn run_loop(
+    terminal: &mut Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
+    app: &mut App,
+) -> Result<()> {
+    loop {
+        match run_loop_inner(terminal, app).await {
+            Ok(()) => return Ok(()),
+            Err(e) if is_connection_error(&e) => {
+                if app.reconnect(terminal).await? {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn run_loop_inner(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
     app: &mut App,
 ) -> Result<()> {
@@ -472,22 +500,94 @@ impl App {
         self.refresh_screens().await
     }
 
+    /// One batched round trip; sessions whose generation is unchanged cost almost nothing.
     async fn refresh_screens(&mut self) -> Result<()> {
-        for (i, s) in self.sessions.iter().enumerate() {
-            if let CommandResult::Screen { text, .. } = self
-                .client
-                .call(Command::SessionReadScreen {
-                    id: s.id,
-                    mode: ScreenMode::Plain,
-                })
-                .await?
-            {
-                if let Some(slot) = self.screens.get_mut(i) {
-                    *slot = text;
+        let reads: Vec<ScreenRead> = self
+            .sessions
+            .iter()
+            .map(|s| ScreenRead {
+                id: s.id,
+                mode: ScreenMode::Plain,
+                since_generation: self.cache.get(&s.id).map(|(g, _)| *g),
+            })
+            .collect();
+        if reads.is_empty() {
+            self.screens.clear();
+            return Ok(());
+        }
+        if let CommandResult::Screens { items } =
+            self.client.call(Command::ScreensRead { reads }).await?
+        {
+            for it in items {
+                match it {
+                    ScreenSlot::Screen {
+                        id,
+                        text,
+                        generation,
+                        ..
+                    } => {
+                        self.cache.insert(id, (generation, text));
+                    }
+                    ScreenSlot::Gone { id } => {
+                        self.cache.remove(&id);
+                    }
+                    ScreenSlot::Unchanged { .. } => {}
                 }
             }
         }
+        self.screens = self
+            .sessions
+            .iter()
+            .map(|s| {
+                self.cache
+                    .get(&s.id)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
         Ok(())
+    }
+
+    /// Daemon went away: retry with jittered backoff, keeping the UI alive.
+    /// Returns Ok(true) if the user quit while waiting.
+    async fn reconnect(
+        &mut self,
+        terminal: &mut Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
+    ) -> Result<bool> {
+        let mut backoff = aibterm_client::Backoff::interactive();
+        loop {
+            self.status = format!(
+                "daemon connection lost — reconnecting (attempt {}) · q quits",
+                backoff.attempts() + 1
+            );
+            terminal.draw(|f| ui(f, self))?;
+            // Make sure a daemon exists (no-op if one is up), then reconnect.
+            let opts = ConnectOpts::default();
+            if opts.tcp.is_none() {
+                let _ = aibterm_client::daemon::ensure(&opts, Duration::from_secs(3)).await;
+            }
+            if let Ok(mut c) = Client::connect(opts).await {
+                if c.hello("tui").await.is_ok() {
+                    self.client = c;
+                    self.cache.clear();
+                    self.refresh().await?;
+                    self.status = "reconnected".into();
+                    return Ok(false);
+                }
+            }
+            let wait = backoff.next_delay();
+            if event::poll(wait)? {
+                if let Event::Key(k) = event::read()? {
+                    if k.kind == KeyEventKind::Press
+                        && (k.code == KeyCode::Char('q')
+                            || (k.code == KeyCode::Char('c')
+                                && k.modifiers.contains(KeyModifiers::CONTROL)))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
     }
 
     async fn create_session(&mut self) -> Result<()> {

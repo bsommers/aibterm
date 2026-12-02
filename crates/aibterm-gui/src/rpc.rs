@@ -3,8 +3,9 @@
 use aibterm_client::{Client, ConnectOpts};
 use aibterm_core::{
     auto_layout, AgentMeta, AutoLayoutMode, CheckpointId, CheckpointInfo, Command, CommandResult,
-    HarnessKind, HarnessListEntry, HarnessOpts, LayoutSpec, ScreenMode, ScrollAction, SessionId,
-    SessionInfo, SplitDir, StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
+    HarnessKind, HarnessListEntry, HarnessOpts, LayoutSpec, ScreenMode, ScreenRead, ScreenSlot,
+    ScrollAction, SessionId, SessionInfo, SplitDir, StyledScreen, TerminalKeyEvent,
+    TerminalMouseEvent,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -173,17 +174,34 @@ async fn worker(
     ctx.request_repaint();
 
     let mut last_meta = Instant::now();
-    let mut screen_tick = tokio::time::interval(Duration::from_millis(35));
-    screen_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut backoff = aibterm_client::Backoff::interactive();
+    let mut next_connect = Instant::now();
+    let mut was_connected = client.is_some();
+    // Consecutive polls with no change: poll fast while things move, slow when idle.
+    let mut idle: u32 = 0;
 
     loop {
+        let delay = if client.is_none() {
+            Duration::from_millis(250)
+        } else {
+            match idle {
+                0..=40 => Duration::from_millis(35),
+                41..=120 => Duration::from_millis(80),
+                _ => Duration::from_millis(150),
+            }
+        };
         tokio::select! {
             maybe_req = rx.recv() => {
                 let Some(req) = maybe_req else { break };
+                idle = 0;
                 let mut fast_poll = false;
                 handle_req(req, &mut client, &state, &mut fast_poll).await;
                 while let Ok(more) = rx.try_recv() {
                     handle_req(more, &mut client, &state, &mut fast_poll).await;
+                }
+                if client.is_some() {
+                    backoff.reset();
+                    was_connected = true;
                 }
                 if fast_poll && client.is_some() {
                     tokio::time::sleep(Duration::from_millis(8)).await;
@@ -191,8 +209,28 @@ async fn worker(
                 }
                 ctx.request_repaint();
             }
-            _ = screen_tick.tick() => {
-                if client.is_some() {
+            _ = tokio::time::sleep(delay) => {
+                if client.is_none() {
+                    // Lost (or never had) the daemon: retry quietly with jittered backoff so a
+                    // fleet of GUIs does not hammer a restarting daemon in lockstep.
+                    if was_connected {
+                        was_connected = false;
+                        next_connect = Instant::now() + backoff.next_delay();
+                    }
+                    if Instant::now() >= next_connect {
+                        client = try_connect_inner(&state).await;
+                        if client.is_some() {
+                            backoff.reset();
+                            was_connected = true;
+                            idle = 0;
+                            sync_metadata(&mut client, &state).await;
+                            sync_screens(&mut client, &state).await;
+                        } else {
+                            next_connect = Instant::now() + backoff.next_delay();
+                        }
+                        ctx.request_repaint();
+                    }
+                } else {
                     let mut changed = false;
                     if last_meta.elapsed() >= Duration::from_millis(800) {
                         changed |= sync_metadata(&mut client, &state).await;
@@ -200,6 +238,12 @@ async fn worker(
                     }
                     changed |= sync_screens(&mut client, &state).await;
                     if changed {
+                        idle = 0;
+                        ctx.request_repaint();
+                    } else {
+                        idle = idle.saturating_add(1);
+                    }
+                    if client.is_none() {
                         ctx.request_repaint();
                     }
                 }
@@ -209,7 +253,12 @@ async fn worker(
 }
 
 async fn try_connect_inner(state: &Arc<Mutex<RpcSnapshot>>) -> Option<Client> {
-    match Client::connect(ConnectOpts::default()).await {
+    let attempt = async {
+        let mut c = Client::connect(ConnectOpts::default()).await?;
+        c.hello("gui").await?;
+        anyhow::Ok(c)
+    };
+    match attempt.await {
         Ok(c) => {
             let mut g = state.lock().unwrap();
             g.connected = true;
@@ -281,35 +330,41 @@ async fn sync_metadata(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapsho
 }
 
 async fn sync_screens(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapshot>>) -> bool {
-    let session_ids: Vec<SessionId> = {
+    // One batched round trip; unchanged sessions come back as tiny `Unchanged` slots.
+    let reads: Vec<ScreenRead> = {
         let g = state.lock().unwrap();
-        g.sessions.iter().map(|s| s.id).collect()
+        g.sessions
+            .iter()
+            .map(|s| ScreenRead {
+                id: s.id,
+                mode: ScreenMode::Styled,
+                since_generation: g.screens.get(&s.id).map(|p| p.generation),
+            })
+            .collect()
+    };
+    if reads.is_empty() {
+        return false;
+    }
+    let Some(CommandResult::Screens { items }) =
+        call_client(client, state, Command::ScreensRead { reads }).await
+    else {
+        return false;
     };
     let mut changed = false;
-    for id in session_ids {
-        if let Some(CommandResult::Screen {
-            text,
-            cols,
-            rows,
-            cursor_col,
-            cursor_row,
-            cursor_visible,
-            styled,
-            generation,
-            ..
-        }) = call_client(
-            client,
-            state,
-            Command::SessionReadScreen {
+    let mut g = state.lock().unwrap();
+    for it in items {
+        match it {
+            ScreenSlot::Screen {
                 id,
-                mode: ScreenMode::Styled,
-            },
-        )
-        .await
-        {
-            let mut g = state.lock().unwrap();
-            let prev_gen = g.screens.get(&id).map(|p| p.generation);
-            if prev_gen != Some(generation) || prev_gen.is_none() {
+                text,
+                cols,
+                rows,
+                cursor_col,
+                cursor_row,
+                cursor_visible,
+                styled,
+                generation,
+            } => {
                 changed = true;
                 g.screens.insert(
                     id,
@@ -325,6 +380,10 @@ async fn sync_screens(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapshot
                     },
                 );
             }
+            ScreenSlot::Gone { id } => {
+                changed |= g.screens.remove(&id).is_some();
+            }
+            ScreenSlot::Unchanged { .. } => {}
         }
     }
     changed

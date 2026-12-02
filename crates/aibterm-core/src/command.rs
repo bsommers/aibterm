@@ -435,6 +435,38 @@ pub struct DaemonStatus {
     pub uptime_secs: u64,
 }
 
+/// One entry of a batched `ScreensRead`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenRead {
+    pub id: SessionId,
+    pub mode: ScreenMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_generation: Option<u64>,
+}
+
+/// Result slot for one `ScreenRead`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ScreenSlot {
+    /// Full screen payload.
+    Screen {
+        id: SessionId,
+        text: String,
+        cols: u16,
+        rows: u16,
+        cursor_col: u16,
+        cursor_row: u16,
+        cursor_visible: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        styled: Option<StyledScreen>,
+        generation: u64,
+    },
+    /// Nothing changed since `since_generation`.
+    Unchanged { id: SessionId, generation: u64 },
+    /// Session no longer exists.
+    Gone { id: SessionId },
+}
+
 /// UI / pointer interaction hints (GUI + TUI mouse).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -488,6 +520,19 @@ pub enum Command {
     SessionReadScreen {
         id: SessionId,
         mode: ScreenMode,
+        /// When set and the screen's generation still equals it, the daemon
+        /// answers `ScreenUnchanged` instead of re-sending the payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_generation: Option<u64>,
+    },
+    /// Read many screens in one round trip (one lock acquisition on the daemon).
+    ScreensRead {
+        reads: Vec<ScreenRead>,
+    },
+    /// Handshake: reports protocol/daemon version and readiness. Never needs a session.
+    Hello {
+        #[serde(default)]
+        client: String,
     },
     SessionResize {
         id: SessionId,
@@ -596,6 +641,24 @@ pub enum CommandResult {
         /// Monotonic screen update generation for change detection.
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         generation: u64,
+    },
+    /// The screen has not changed since the requested generation.
+    ScreenUnchanged {
+        id: SessionId,
+        generation: u64,
+    },
+    Screens {
+        items: Vec<ScreenSlot>,
+    },
+    Hello {
+        protocol: u32,
+        daemon_version: String,
+        pid: u32,
+        ready: bool,
+    },
+    /// The daemon is shedding load; retry after `retry_ms`.
+    Busy {
+        retry_ms: u64,
     },
     Layout(LayoutSpec),
     Checkpoint(CheckpointInfo),

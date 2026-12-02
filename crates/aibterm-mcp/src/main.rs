@@ -7,11 +7,13 @@ use aibterm_client::{Client, ConnectOpts};
 use aibterm_core::*;
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut client = Client::connect(ConnectOpts::default()).await?;
+    // Connect lazily-tolerant: a daemon that is still starting must not kill the bridge.
+    let mut client: Option<Client> = connect(Duration::from_secs(10)).await.ok();
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let mut stdout = tokio::io::stdout();
@@ -52,12 +54,9 @@ async fn main() -> Result<()> {
                 "result": { "tools": tool_defs() }
             }),
             "tools/call" => {
-                let name = params
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("");
+                let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match dispatch_tool(&mut client, name, args).await {
+                match call_tool(&mut client, name, args).await {
                     Ok(text) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -124,6 +123,57 @@ fn tool_defs() -> Vec<Value> {
     .collect()
 }
 
+async fn connect(deadline: Duration) -> Result<Client> {
+    let opts = ConnectOpts::default();
+    if opts.tcp.is_none() {
+        // Single-flight daemon start; harmless if one is already up.
+        let _ = aibterm_client::daemon::ensure(&opts, deadline.min(Duration::from_secs(5))).await;
+    }
+    Client::connect_retry(opts, deadline).await
+}
+
+fn is_connection_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some()
+            || c.downcast_ref::<aibterm_client::Busy>().is_some()
+            || c.to_string().contains("daemon closed connection")
+    })
+}
+
+/// Tools that are safe to repeat after a reconnect (pure reads).
+fn is_idempotent(name: &str) -> bool {
+    matches!(
+        name,
+        "daemon_status"
+            | "help"
+            | "session_list"
+            | "session_screen"
+            | "checkpoint_list"
+            | "harness_list"
+    )
+}
+
+/// Run a tool, transparently reconnecting if the daemon restarted. Mutating tools are
+/// never replayed (the first attempt may have been applied); the next call just works.
+async fn call_tool(client: &mut Option<Client>, name: &str, args: Value) -> Result<String> {
+    if client.is_none() {
+        *client = Some(connect(Duration::from_secs(10)).await?);
+    }
+    let first = dispatch_tool(client.as_mut().expect("connected"), name, args.clone()).await;
+    match first {
+        Err(e) if is_connection_error(&e) => {
+            *client = connect(Duration::from_secs(10)).await.ok();
+            if is_idempotent(name) {
+                if let Some(c) = client.as_mut() {
+                    return dispatch_tool(c, name, args).await;
+                }
+            }
+            Err(e.context("daemon connection lost; reconnected for the next call"))
+        }
+        other => other,
+    }
+}
+
 async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<String> {
     let cmd = match name {
         "daemon_status" => Command::DaemonStatus,
@@ -145,6 +195,7 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<S
         "session_screen" => Command::SessionReadScreen {
             id: parse_id(args.get("id"))?,
             mode: ScreenMode::Plain,
+            since_generation: None,
         },
         "session_write" => Command::SessionWrite {
             id: parse_id(args.get("id"))?,
@@ -245,7 +296,11 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<S
         },
         "harness_signal" => Command::HarnessSignal {
             id: parse_id(args.get("id"))?,
-            signal: match args.get("signal").and_then(|v| v.as_str()).unwrap_or("restart") {
+            signal: match args
+                .get("signal")
+                .and_then(|v| v.as_str())
+                .unwrap_or("restart")
+            {
                 "pause" => HarnessSignal::Pause,
                 "resume" => HarnessSignal::Resume,
                 _ => HarnessSignal::Restart,
