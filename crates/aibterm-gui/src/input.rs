@@ -38,9 +38,7 @@ pub fn collect_terminal_inputs(
     kitty_report_events: bool,
     option_as_alt: bool,
 ) -> Vec<TerminalInputItem> {
-    ctx.input(|i| {
-        collect_from_events(&i.events, i.modifiers, kitty_report_events, option_as_alt)
-    })
+    ctx.input(|i| collect_from_events(&i.events, i.modifiers, kitty_report_events, option_as_alt))
 }
 
 pub fn collect_from_events(

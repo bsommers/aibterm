@@ -67,7 +67,10 @@ pub fn render_layout(ui: &mut Ui, params: &mut LayoutRenderParams<'_>) -> Layout
         .any(|id| params.sessions.iter().any(|s| s.id == *id));
 
     if !has_visible {
-        if let Some(id) = params.focused.or_else(|| params.sessions.first().map(|s| s.id)) {
+        if let Some(id) = params
+            .focused
+            .or_else(|| params.sessions.first().map(|s| s.id))
+        {
             render_single_pane(ui, avail, id, params, &mut out);
         }
         return out;
@@ -137,10 +140,7 @@ fn render_node(
                         Pos2::new(r0.max.x, rect.min.y),
                         Vec2::new(splitter_thickness, rect.height()),
                     );
-                    let r1 = Rect::from_min_max(
-                        Pos2::new(bar.max.x, rect.min.y),
-                        rect.max,
-                    );
+                    let r1 = Rect::from_min_max(Pos2::new(bar.max.x, rect.min.y), rect.max);
                     (r0, bar, r1)
                 }
                 SplitDir::Horizontal => {
@@ -151,10 +151,7 @@ fn render_node(
                         Pos2::new(rect.min.x, r0.max.y),
                         Vec2::new(rect.width(), splitter_thickness),
                     );
-                    let r1 = Rect::from_min_max(
-                        Pos2::new(rect.min.x, bar.max.y),
-                        rect.max,
-                    );
+                    let r1 = Rect::from_min_max(Pos2::new(rect.min.x, bar.max.y), rect.max);
                     (r0, bar, r1)
                 }
             };
@@ -191,7 +188,10 @@ fn render_node(
             if resp.dragged() {
                 // Absolute pointer position -> ratio, so it never depends on the
                 // (stale) snapshot ratio or accumulated per-frame deltas.
-                if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos()) {
+                if let Some(pos) = resp
+                    .interact_pointer_pos()
+                    .or_else(|| ui.ctx().pointer_latest_pos())
+                {
                     let (offset, total) = match dir {
                         SplitDir::Vertical => (
                             pos.x - rect.min.x,
@@ -326,8 +326,7 @@ fn render_single_pane(
                                         .on_hover_text("Split right (⌘D)")
                                         .clicked()
                                     {
-                                        out.actions
-                                            .push(PaneAction::Split(id, SplitDir::Vertical));
+                                        out.actions.push(PaneAction::Split(id, SplitDir::Vertical));
                                     }
                                     ui.label(
                                         RichText::new(format!("{}×{}", screen.cols, screen.rows))

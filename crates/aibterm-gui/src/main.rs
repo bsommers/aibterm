@@ -451,6 +451,7 @@ impl GuiApp {
                 self.prefs.save();
             }
             PaletteAction::ShowHelp => self.show_help = true,
+            PaletteAction::Daemon(a) => self.request_daemon_action(snap, a),
         }
         self.term_wants_focus = true;
     }
@@ -467,10 +468,12 @@ impl GuiApp {
             }),
             TopBarAction::FocusSession(id) => self.focus_session(snap, id),
             TopBarAction::KillSession(id) => self.rpc.send(RpcReq::KillSession { id }),
-            TopBarAction::CheckpointSession(session_id) => self.rpc.send(RpcReq::CheckpointCreate {
-                session_id,
-                label: "gui".into(),
-            }),
+            TopBarAction::CheckpointSession(session_id) => {
+                self.rpc.send(RpcReq::CheckpointCreate {
+                    session_id,
+                    label: "gui".into(),
+                })
+            }
             TopBarAction::CopyScreen(id) => {
                 if let Some(sc) = snap.screens.get(&id) {
                     ctx.copy_text(sc.text.clone());
@@ -519,8 +522,12 @@ impl GuiApp {
                 self.rpc.send(RpcReq::CheckpointList);
             }
             TopBarAction::ToggleHelp => self.show_help = !self.show_help,
-            TopBarAction::RestartDaemon => self.request_daemon_action(snap, chrome::DaemonAction::Restart),
-            TopBarAction::StopDaemon => self.request_daemon_action(snap, chrome::DaemonAction::Stop),
+            TopBarAction::RestartDaemon => {
+                self.request_daemon_action(snap, chrome::DaemonAction::Restart)
+            }
+            TopBarAction::StopDaemon => {
+                self.request_daemon_action(snap, chrome::DaemonAction::Stop)
+            }
         }
     }
 }
@@ -550,16 +557,23 @@ impl eframe::App for GuiApp {
 
         if let Some(id) = self.focused {
             if !snap.sessions.iter().any(|s| s.id == id) {
-                self.focused = snap.layout.focused.or_else(|| snap.sessions.first().map(|s| s.id));
+                self.focused = snap
+                    .layout
+                    .focused
+                    .or_else(|| snap.sessions.first().map(|s| s.id));
             }
         } else {
-            self.focused = snap.layout.focused.or_else(|| snap.sessions.first().map(|s| s.id));
+            self.focused = snap
+                .layout
+                .focused
+                .or_else(|| snap.sessions.first().map(|s| s.id));
         }
 
         let live_ids: HashSet<SessionId> = snap.sessions.iter().map(|s| s.id).collect();
         self.scroll_accums.retain(|id, _| live_ids.contains(id));
         self.last_resizes.retain(|id, _| live_ids.contains(id));
-        self.last_clipboard_seq.retain(|id, _| live_ids.contains(id));
+        self.last_clipboard_seq
+            .retain(|id, _| live_ids.contains(id));
         self.last_bell_seq.retain(|id, _| live_ids.contains(id));
         self.bell_until.retain(|id, _| live_ids.contains(id));
 
@@ -585,7 +599,8 @@ impl eframe::App for GuiApp {
                 }
                 Some(prev) if sc.styled.bell_seq > prev => {
                     self.last_bell_seq.insert(*id, sc.styled.bell_seq);
-                    self.bell_until.insert(*id, now + Duration::from_millis(220));
+                    self.bell_until
+                        .insert(*id, now + Duration::from_millis(220));
                 }
                 _ => {}
             }
@@ -612,7 +627,8 @@ impl eframe::App for GuiApp {
         }
 
         if self.prefs.show_status_bar {
-            if let Some(next_mode) = draw_status_bar(ctx, &snap, self.focused, &self.prefs, &theme) {
+            if let Some(next_mode) = draw_status_bar(ctx, &snap, self.focused, &self.prefs, &theme)
+            {
                 self.set_interaction(next_mode);
             }
         }
@@ -688,7 +704,11 @@ impl eframe::App for GuiApp {
 
                 if snap.sessions.is_empty() {
                     centered_card(ui, &theme, |ui| {
-                        ui.label(egui::RichText::new("No active sessions").size(22.0).strong());
+                        ui.label(
+                            egui::RichText::new("No active sessions")
+                                .size(22.0)
+                                .strong(),
+                        );
                         ui.label(
                             egui::RichText::new("Open a shell or spawn a coding harness.")
                                 .color(theme.muted)
@@ -896,10 +916,7 @@ impl eframe::App for GuiApp {
             }
         }
 
-        if let (Some(id), true) = (
-            self.focused,
-            snap.connected && !snap.sessions.is_empty(),
-        ) {
+        if let (Some(id), true) = (self.focused, snap.connected && !snap.sessions.is_empty()) {
             let win_focused = ctx.input(|i| i.focused);
             let want_focus = win_focused
                 && (self.prefs.interaction != InteractionMode::Terminal
@@ -946,12 +963,9 @@ impl eframe::App for GuiApp {
 
         draw_help_window(ctx, &mut self.show_help, &theme);
 
-        if let Some(act) = chrome::draw_daemon_confirm(
-            ctx,
-            &mut self.pending_daemon,
-            snap.sessions.len(),
-            &theme,
-        ) {
+        if let Some(act) =
+            chrome::draw_daemon_confirm(ctx, &mut self.pending_daemon, snap.sessions.len(), &theme)
+        {
             self.send_daemon_action(act);
         }
     }

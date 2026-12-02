@@ -4,9 +4,7 @@ use crate::layout_view::smart_session_title;
 use crate::prefs::{CursorStyle, GuiPrefs, InteractionMode, ThemeId};
 use crate::rpc::RpcSnapshot;
 use crate::theme::{ghost_btn, primary_btn, tab_pill, ThemePalette};
-use aibterm_core::{
-    help_text, AutoLayoutMode, CheckpointId, HarnessKind, SessionId, SplitDir,
-};
+use aibterm_core::{help_text, AutoLayoutMode, CheckpointId, HarnessKind, SessionId, SplitDir};
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Frame, Key, Margin, RichText, Stroke,
     TextEdit, Ui,
@@ -33,6 +31,7 @@ pub enum PaletteAction {
     SpawnHarness(HarnessKind),
     ToggleStatusBar,
     ShowHelp,
+    Daemon(DaemonAction),
 }
 
 #[derive(Debug, Clone)]
@@ -78,7 +77,12 @@ pub fn draw_top_bar(
         )
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new("aibterm").color(theme.text).size(15.0).strong());
+                ui.label(
+                    RichText::new("aibterm")
+                        .color(theme.text)
+                        .size(15.0)
+                        .strong(),
+                );
                 ui.add_space(6.0);
                 if ui
                     .add(primary_btn("+", theme).min_size(egui::vec2(26.0, 26.0)))
@@ -212,7 +216,11 @@ pub fn draw_top_bar(
                         ui.separator();
                         ui.label(RichText::new("Input mode").color(theme.muted).size(11.0));
                         for mode in [InteractionMode::Terminal, InteractionMode::CommandSplit] {
-                            let mark = if prefs.interaction == mode { "● " } else { "○ " };
+                            let mark = if prefs.interaction == mode {
+                                "● "
+                            } else {
+                                "○ "
+                            };
                             if ui.button(format!("{mark}{}", mode.label())).clicked() {
                                 actions.push(TopBarAction::SetInteraction(mode));
                                 ui.close_menu();
@@ -223,7 +231,11 @@ pub fn draw_top_bar(
                             actions.push(TopBarAction::ToggleOptionAsAlt);
                             ui.close_menu();
                         }
-                        let bar_mark = if prefs.show_status_bar { "☑ " } else { "☐ " };
+                        let bar_mark = if prefs.show_status_bar {
+                            "☑ "
+                        } else {
+                            "☐ "
+                        };
                         if ui.button(format!("{bar_mark}Show status bar")).clicked() {
                             actions.push(TopBarAction::ToggleStatusBar);
                             ui.close_menu();
@@ -231,7 +243,11 @@ pub fn draw_top_bar(
                         ui.separator();
                         ui.label(RichText::new("Cursor").color(theme.muted).size(11.0));
                         for style in CursorStyle::all() {
-                            let mark = if prefs.cursor_style == *style { "● " } else { "○ " };
+                            let mark = if prefs.cursor_style == *style {
+                                "● "
+                            } else {
+                                "○ "
+                            };
                             if ui.button(format!("{mark}{}", style.label())).clicked() {
                                 actions.push(TopBarAction::SetCursor(*style));
                                 ui.close_menu();
@@ -239,47 +255,53 @@ pub fn draw_top_bar(
                         }
                     });
 
-                    ui.menu_button(RichText::new("Daemon").color(theme.muted).size(12.5), |ui| {
-                        if ui.button("Restart daemon…").clicked() {
-                            actions.push(TopBarAction::RestartDaemon);
-                            ui.close_menu();
-                        }
-                        if ui.button("Stop daemon…").clicked() {
-                            actions.push(TopBarAction::StopDaemon);
-                            ui.close_menu();
-                        }
-                    });
-
-                    ui.menu_button(RichText::new("Layout").color(theme.muted).size(12.5), |ui| {
-                        if ui.button("Split right (⌘D)").clicked() {
-                            actions.push(TopBarAction::Split(SplitDir::Vertical));
-                            ui.close_menu();
-                        }
-                        if ui.button("Split down (⌘⇧D)").clicked() {
-                            actions.push(TopBarAction::Split(SplitDir::Horizontal));
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        for (name, mode) in [
-                            ("Tabs (Stack)", AutoLayoutMode::Stack),
-                            ("Tile", AutoLayoutMode::Tile),
-                            ("Grid", AutoLayoutMode::Grid),
-                        ] {
-                            if ui.button(name).clicked() {
-                                actions.push(TopBarAction::LayoutAuto(mode));
+                    ui.menu_button(
+                        RichText::new("Daemon").color(theme.muted).size(12.5),
+                        |ui| {
+                            if ui.button("Restart daemon…").clicked() {
+                                actions.push(TopBarAction::RestartDaemon);
                                 ui.close_menu();
                             }
-                        }
-                        ui.separator();
-                        if ui.button("Save default").clicked() {
-                            actions.push(TopBarAction::LayoutSave);
-                            ui.close_menu();
-                        }
-                        if ui.button("Load default").clicked() {
-                            actions.push(TopBarAction::LayoutLoad);
-                            ui.close_menu();
-                        }
-                    });
+                            if ui.button("Stop daemon…").clicked() {
+                                actions.push(TopBarAction::StopDaemon);
+                                ui.close_menu();
+                            }
+                        },
+                    );
+
+                    ui.menu_button(
+                        RichText::new("Layout").color(theme.muted).size(12.5),
+                        |ui| {
+                            if ui.button("Split right (⌘D)").clicked() {
+                                actions.push(TopBarAction::Split(SplitDir::Vertical));
+                                ui.close_menu();
+                            }
+                            if ui.button("Split down (⌘⇧D)").clicked() {
+                                actions.push(TopBarAction::Split(SplitDir::Horizontal));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            for (name, mode) in [
+                                ("Tabs (Stack)", AutoLayoutMode::Stack),
+                                ("Tile", AutoLayoutMode::Tile),
+                                ("Grid", AutoLayoutMode::Grid),
+                            ] {
+                                if ui.button(name).clicked() {
+                                    actions.push(TopBarAction::LayoutAuto(mode));
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Save default").clicked() {
+                                actions.push(TopBarAction::LayoutSave);
+                                ui.close_menu();
+                            }
+                            if ui.button("Load default").clicked() {
+                                actions.push(TopBarAction::LayoutLoad);
+                                ui.close_menu();
+                            }
+                        },
+                    );
                 });
             });
         });
@@ -389,8 +411,10 @@ pub fn draw_command_split_bar(
                             .desired_width(ui.available_width())
                             .text_color(theme.term_fg)
                             .hint_text(
-                                RichText::new("Command — Enter sends · ↑↓ history · Ctrl-C interrupts")
-                                    .color(theme.muted),
+                                RichText::new(
+                                    "Command — Enter sends · ↑↓ history · Ctrl-C interrupts",
+                                )
+                                .color(theme.muted),
                             )
                             .font(FontId::new(14.5, FontFamily::Monospace));
                         let resp = ui.add(te);
@@ -430,7 +454,11 @@ pub fn draw_status_bar(
                     let dir = s.pwd.as_deref().unwrap_or(&s.cwd);
                     ui.label(RichText::new(dir).color(theme.muted).size(11.0).monospace());
                 } else {
-                    ui.label(RichText::new("no active session").color(theme.muted).size(11.0));
+                    ui.label(
+                        RichText::new("no active session")
+                            .color(theme.muted)
+                            .size(11.0),
+                    );
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -514,13 +542,18 @@ pub fn draw_command_palette(
         ("New Shell Tab".into(), "⌘N".into(), PaletteAction::NewShell),
         ("Split Right".into(), "⌘D".into(), PaletteAction::SplitRight),
         ("Split Down".into(), "⌘⇧D".into(), PaletteAction::SplitDown),
-        ("Close Focused Pane".into(), "⌘W".into(), PaletteAction::CloseSession),
-        ("Clear Screen".into(), "⌘⇧K".into(), PaletteAction::ClearScreen),
         (
-            format!(
-                "Switch Input Mode (now: {})",
-                prefs.interaction.label()
-            ),
+            "Close Focused Pane".into(),
+            "⌘W".into(),
+            PaletteAction::CloseSession,
+        ),
+        (
+            "Clear Screen".into(),
+            "⌘⇧K".into(),
+            PaletteAction::ClearScreen,
+        ),
+        (
+            format!("Switch Input Mode (now: {})", prefs.interaction.label()),
             "View".into(),
             PaletteAction::ToggleInputMode,
         ),
@@ -539,14 +572,40 @@ pub fn draw_command_palette(
             "Layout".into(),
             PaletteAction::LayoutAuto(AutoLayoutMode::Grid),
         ),
-        ("Layout: Save Default".into(), "Layout".into(), PaletteAction::LayoutSave),
-        ("Layout: Load Default".into(), "Layout".into(), PaletteAction::LayoutLoad),
+        (
+            "Layout: Save Default".into(),
+            "Layout".into(),
+            PaletteAction::LayoutSave,
+        ),
+        (
+            "Layout: Load Default".into(),
+            "Layout".into(),
+            PaletteAction::LayoutLoad,
+        ),
         ("Zoom In".into(), "⌘+".into(), PaletteAction::ZoomIn),
         ("Zoom Out".into(), "⌘-".into(), PaletteAction::ZoomOut),
         ("Zoom Reset".into(), "⌘0".into(), PaletteAction::ZoomReset),
-        ("Create Checkpoint".into(), "Session".into(), PaletteAction::CreateCheckpoint),
-        ("Toggle Status Bar".into(), "View".into(), PaletteAction::ToggleStatusBar),
+        (
+            "Create Checkpoint".into(),
+            "Session".into(),
+            PaletteAction::CreateCheckpoint,
+        ),
+        (
+            "Toggle Status Bar".into(),
+            "View".into(),
+            PaletteAction::ToggleStatusBar,
+        ),
         ("Show Help".into(), "⌘/".into(), PaletteAction::ShowHelp),
+        (
+            "Daemon: Restart".into(),
+            "Daemon".into(),
+            PaletteAction::Daemon(DaemonAction::Restart),
+        ),
+        (
+            "Daemon: Stop".into(),
+            "Daemon".into(),
+            PaletteAction::Daemon(DaemonAction::Stop),
+        ),
     ];
 
     for tid in ThemeId::all() {
@@ -574,7 +633,11 @@ pub fn draw_command_palette(
     }
     for cp in &snap.checkpoints {
         entries.push((
-            format!("Restore Checkpoint: {} ({})", cp.label, &cp.id.to_string()[..8]),
+            format!(
+                "Restore Checkpoint: {} ({})",
+                cp.label,
+                &cp.id.to_string()[..8]
+            ),
             "Checkpoint".into(),
             PaletteAction::RestoreCheckpoint(cp.id),
         ));
@@ -633,47 +696,45 @@ pub fn draw_command_palette(
             let resp = ui.add(te);
             resp.request_focus();
             ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
-                for (idx, (label, badge, act)) in filtered.iter().enumerate() {
-                    let is_sel = idx == *selected_idx;
-                    let row_frame = Frame::new()
-                        .fill(if is_sel {
-                            theme.panel_active
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 6));
-                    let row_resp = row_frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(label)
-                                    .color(if is_sel { theme.text } else { theme.muted })
-                                    .size(13.0),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(badge)
-                                            .color(theme.accent)
-                                            .size(11.0)
-                                            .monospace(),
-                                    );
-                                },
-                            );
+            egui::ScrollArea::vertical()
+                .max_height(310.0)
+                .show(ui, |ui| {
+                    for (idx, (label, badge, act)) in filtered.iter().enumerate() {
+                        let is_sel = idx == *selected_idx;
+                        let row_frame = Frame::new()
+                            .fill(if is_sel {
+                                theme.panel_active
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 6));
+                        let row_resp = row_frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(label)
+                                        .color(if is_sel { theme.text } else { theme.muted })
+                                        .size(13.0),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(badge)
+                                                .color(theme.accent)
+                                                .size(11.0)
+                                                .monospace(),
+                                        );
+                                    },
+                                );
+                            });
                         });
-                    });
-                    if row_resp
-                        .response
-                        .interact(egui::Sense::click())
-                        .clicked()
-                    {
-                        chosen = Some(act.clone());
-                        close_now = true;
+                        if row_resp.response.interact(egui::Sense::click()).clicked() {
+                            chosen = Some(act.clone());
+                            close_now = true;
+                        }
                     }
-                }
-            });
+                });
         });
 
     if close_now {

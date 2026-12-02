@@ -38,12 +38,8 @@ impl CellMetrics {
     }
 
     pub fn grid_size(&self, rect: Rect) -> (u16, u16) {
-        let cols = ((rect.width() - 10.0) / self.w)
-            .floor()
-            .clamp(20.0, 300.0) as u16;
-        let rows = ((rect.height() - 6.0) / self.h)
-            .floor()
-            .clamp(5.0, 120.0) as u16;
+        let cols = ((rect.width() - 10.0) / self.w).floor().clamp(20.0, 300.0) as u16;
+        let rows = ((rect.height() - 6.0) / self.h).floor().clamp(5.0, 120.0) as u16;
         (cols, rows)
     }
 }
@@ -125,10 +121,7 @@ pub struct TerminalPaneResult {
     pub close_clicked: bool,
 }
 
-pub fn paint_terminal_pane(
-    ui: &mut Ui,
-    params: TerminalPaintParams<'_>,
-) -> TerminalPaneResult {
+pub fn paint_terminal_pane(ui: &mut Ui, params: TerminalPaintParams<'_>) -> TerminalPaneResult {
     let rect = ui.available_rect_before_wrap();
     ui.advance_cursor_after_rect(rect);
     let widget_id = params
@@ -238,7 +231,9 @@ pub fn paint_terminal_pane(
 
     let active_sel = match updated_selection {
         Some(inner) => inner,
-        None => params.selection.filter(|s| s.session_id == params.session_id),
+        None => params
+            .selection
+            .filter(|s| s.session_id == params.session_id),
     };
 
     if params.screen.styled.rows.is_empty() && !params.screen.text.is_empty() {
@@ -282,7 +277,11 @@ pub fn paint_terminal_pane(
                 if params.screen.styled.alt_screen {
                     let count = lines.unsigned_abs().min(8);
                     let seq = if lines > 0 {
-                        if params.screen.styled.app_cursor { "\x1bOA" } else { "\x1b[A" }
+                        if params.screen.styled.app_cursor {
+                            "\x1bOA"
+                        } else {
+                            "\x1b[A"
+                        }
                     } else if params.screen.styled.app_cursor {
                         "\x1bOB"
                     } else {
@@ -336,25 +335,28 @@ pub fn paint_terminal_pane(
             Stroke::new(1.0, params.theme.bad),
             StrokeKind::Inside,
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(banner_rect.shrink2(Vec2::new(10.0, 4.0))), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.colored_label(params.theme.bad, "● Process exited");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(crate::theme::ghost_btn("Close", params.theme))
-                        .clicked()
-                    {
-                        close_clicked = true;
-                    }
-                    if ui
-                        .add(crate::theme::primary_btn("Restart", params.theme))
-                        .clicked()
-                    {
-                        restart_clicked = true;
-                    }
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(banner_rect.shrink2(Vec2::new(10.0, 4.0))),
+            |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.colored_label(params.theme.bad, "● Process exited");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(crate::theme::ghost_btn("Close", params.theme))
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                        if ui
+                            .add(crate::theme::primary_btn("Restart", params.theme))
+                            .clicked()
+                        {
+                            restart_clicked = true;
+                        }
+                    });
                 });
-            });
-        });
+            },
+        );
     }
 
     let mut context_action = None;
@@ -593,8 +595,7 @@ fn paint_styled_rows(
             if bg != bg_default || span.flags & STYLE_INVERSE != 0 {
                 painter.rect_filled(span_rect, CornerRadius::ZERO, bg);
                 if let Some(sel) = selection {
-                    if let Some((c0, c1)) =
-                        sel.row_cols(row_idx as u16, max_cols.saturating_sub(1))
+                    if let Some((c0, c1)) = sel.row_cols(row_idx as u16, max_cols.saturating_sub(1))
                     {
                         let s0 = span.col.max(c0);
                         let s1 = (span.col + span.width.saturating_sub(1)).min(c1);
@@ -704,10 +705,7 @@ fn paint_cursor(
 
     let phase = (time * params.blink_hz).fract();
     let blink_on = phase < 0.55;
-    if effective_style.blinks()
-        && !blink_on
-        && !matches!(effective_style, CursorStyle::Spinner)
-    {
+    if effective_style.blinks() && !blink_on && !matches!(effective_style, CursorStyle::Spinner) {
         return cell;
     }
 
@@ -767,15 +765,12 @@ fn paint_scrollbar(
         return;
     }
     let track_h = (rect.height() - 12.0).max(20.0);
-    let thumb_h = ((styled.scroll_len as f32 / styled.scroll_total as f32) * track_h)
-        .clamp(18.0, track_h);
+    let thumb_h =
+        ((styled.scroll_len as f32 / styled.scroll_total as f32) * track_h).clamp(18.0, track_h);
     let max_offset = (styled.scroll_total.saturating_sub(styled.scroll_len)).max(1) as f32;
     let frac = (styled.scroll_offset as f32 / max_offset).clamp(0.0, 1.0);
     let y = rect.min.y + 6.0 + frac * (track_h - thumb_h);
-    let thumb = Rect::from_min_size(
-        Pos2::new(rect.max.x - 6.0, y),
-        Vec2::new(4.0, thumb_h),
-    );
+    let thumb = Rect::from_min_size(Pos2::new(rect.max.x - 6.0, y), Vec2::new(4.0, thumb_h));
     let color = if styled.viewport_active {
         Color32::from_rgba_unmultiplied(theme.muted.r(), theme.muted.g(), theme.muted.b(), 110)
     } else {

@@ -140,11 +140,7 @@ impl RpcHandle {
         rt.spawn(async move {
             worker(ctx, rx, state_bg).await;
         });
-        Self {
-            _rt: rt,
-            tx,
-            state,
-        }
+        Self { _rt: rt, tx, state }
     }
 
     pub fn send(&self, req: RpcReq) {
@@ -263,7 +259,8 @@ async fn sync_metadata(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapsho
             g.screens.retain(|id, _| live.contains(id));
         }
     }
-    if let Some(CommandResult::Layout(layout)) = call_client(client, state, Command::LayoutGet).await
+    if let Some(CommandResult::Layout(layout)) =
+        call_client(client, state, Command::LayoutGet).await
     {
         let mut g = state.lock().unwrap();
         if g.layout != layout {
@@ -581,12 +578,8 @@ async fn handle_req(
             }
         }
         RpcReq::CheckpointRestore { checkpoint_id } => {
-            if let Some(CommandResult::Session(info)) = call_client(
-                client,
-                state,
-                Command::CheckpointRestore { checkpoint_id },
-            )
-            .await
+            if let Some(CommandResult::Session(info)) =
+                call_client(client, state, Command::CheckpointRestore { checkpoint_id }).await
             {
                 state.lock().unwrap().last_created_session = Some(info.id);
                 sync_metadata(client, state).await;
@@ -640,4 +633,3 @@ async fn handle_req(
         }
     }
 }
-

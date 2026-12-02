@@ -225,10 +225,14 @@ pub fn install_system_fonts(ctx: &egui::Context) {
 }
 
 pub fn primary_btn(label: &str, t: &ThemePalette) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.to_owned()).color(Color32::WHITE).size(12.5))
-        .fill(t.accent)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(7))
+    egui::Button::new(
+        RichText::new(label.to_owned())
+            .color(Color32::WHITE)
+            .size(12.5),
+    )
+    .fill(t.accent)
+    .stroke(Stroke::NONE)
+    .corner_radius(CornerRadius::same(7))
 }
 
 pub fn ghost_btn(label: &str, t: &ThemePalette) -> egui::Button<'static> {
