@@ -14,6 +14,7 @@ ONBOARDING
   aibterm init | doctor | guide
 
 KEYS (TUI)
+  Ctrl-b then : / p Command palette (type to filter, Enter runs)
   Ctrl-b then ?     Help overlay
   Ctrl-b then q     Quit client (daemon keeps running)
   Ctrl-b then n     New shell session

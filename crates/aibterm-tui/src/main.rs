@@ -28,6 +28,76 @@ struct App {
     prefix: bool,
     /// Pending daemon action awaiting y/n confirmation.
     confirm: Option<DaemonOp>,
+    /// Command palette (Ctrl-b : or Ctrl-b p).
+    palette: Option<Palette>,
+}
+
+#[derive(Default)]
+struct Palette {
+    query: String,
+    sel: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PalAction {
+    NewSession,
+    NextPane,
+    PrevPane,
+    Layout(AutoLayoutMode),
+    SaveLayout,
+    Checkpoint,
+    KillFocused,
+    Help,
+    Daemon(DaemonOp),
+    Quit,
+}
+
+const PALETTE: &[(&str, &str, PalAction)] = &[
+    ("New Session", "^b n", PalAction::NewSession),
+    ("Focus Next Pane", "^b o", PalAction::NextPane),
+    ("Focus Previous Pane", "^b S-Tab", PalAction::PrevPane),
+    (
+        "Layout: Tile",
+        "^b %",
+        PalAction::Layout(AutoLayoutMode::Tile),
+    ),
+    (
+        "Layout: Grid",
+        "^b \"",
+        PalAction::Layout(AutoLayoutMode::Grid),
+    ),
+    (
+        "Layout: Stack",
+        "^b s",
+        PalAction::Layout(AutoLayoutMode::Stack),
+    ),
+    ("Layout: Save Default", "^b w", PalAction::SaveLayout),
+    ("Create Checkpoint", "^b c", PalAction::Checkpoint),
+    ("Kill Focused Session", "menu k", PalAction::KillFocused),
+    ("Show Help", "^b ?", PalAction::Help),
+    (
+        "Daemon: Restart",
+        "^b R",
+        PalAction::Daemon(DaemonOp::Restart),
+    ),
+    ("Daemon: Stop", "^b X", PalAction::Daemon(DaemonOp::Stop)),
+    ("Quit TUI", "^b q", PalAction::Quit),
+];
+
+/// Entries matching `query` (case-insensitive subsequence match).
+fn palette_matches(query: &str) -> Vec<&'static (&'static str, &'static str, PalAction)> {
+    let q: Vec<char> = query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    PALETTE
+        .iter()
+        .filter(|(label, _, _)| {
+            let mut it = label.to_lowercase().chars().collect::<Vec<_>>().into_iter();
+            q.iter().all(|c| it.any(|x| x == *c))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,12 +108,52 @@ enum DaemonOp {
 
 impl App {
     fn ask_daemon_op(&mut self, op: DaemonOp) {
-        let verb = if op == DaemonOp::Restart { "Restart" } else { "Stop" };
+        let verb = if op == DaemonOp::Restart {
+            "Restart"
+        } else {
+            "Stop"
+        };
         self.status = format!(
             "{verb} daemon? {} session(s) will end — press y to confirm, any other key cancels",
             self.sessions.len()
         );
         self.confirm = Some(op);
+    }
+
+    /// Execute a palette action. Returns true when the TUI should exit.
+    async fn run_action(&mut self, a: PalAction) -> Result<bool> {
+        match a {
+            PalAction::NewSession => self.create_session().await?,
+            PalAction::NextPane => {
+                if !self.sessions.is_empty() {
+                    self.focus = (self.focus + 1) % self.sessions.len();
+                }
+            }
+            PalAction::PrevPane => {
+                if !self.sessions.is_empty() {
+                    self.focus = (self.focus + self.sessions.len() - 1) % self.sessions.len();
+                }
+            }
+            PalAction::Layout(mode) => {
+                let _ = self.client.call(Command::LayoutAuto { mode }).await?;
+                self.status = "layout updated".into();
+            }
+            PalAction::SaveLayout => {
+                let _ = self
+                    .client
+                    .call(Command::LayoutSave {
+                        name: "default".into(),
+                    })
+                    .await?;
+                self.status = "layout saved as default".into();
+            }
+            PalAction::Checkpoint => self.checkpoint_focused().await?,
+            PalAction::KillFocused => self.kill_focused().await?,
+            PalAction::Help => self.help = true,
+            PalAction::Daemon(op) => self.ask_daemon_op(op),
+            PalAction::Quit => return Ok(true),
+        }
+        Ok(false)
     }
 
     /// Returns true when the TUI should exit (daemon stopped).
@@ -92,6 +202,7 @@ async fn main() -> Result<()> {
         context_menu: None,
         status: "connected — press ? for help".into(),
         prefix: false,
+        palette: None,
         confirm: None,
     };
     app.refresh().await?;
@@ -148,6 +259,33 @@ async fn run_loop(
                         }
                         continue;
                     }
+                    if let Some(pal) = app.palette.as_mut() {
+                        let n = palette_matches(&pal.query).len();
+                        match key.code {
+                            KeyCode::Esc => app.palette = None,
+                            KeyCode::Up => pal.sel = pal.sel.saturating_sub(1),
+                            KeyCode::Down => pal.sel = (pal.sel + 1).min(n.saturating_sub(1)),
+                            KeyCode::Backspace => {
+                                pal.query.pop();
+                                pal.sel = 0;
+                            }
+                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                pal.query.push(c);
+                                pal.sel = 0;
+                            }
+                            KeyCode::Enter => {
+                                let act = palette_matches(&pal.query).get(pal.sel).map(|e| e.2);
+                                app.palette = None;
+                                if let Some(a) = act {
+                                    if app.run_action(a).await? {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if let Some(op) = app.confirm.take() {
                         if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                             if app.run_daemon_op(op).await? {
@@ -161,6 +299,9 @@ async fn run_loop(
                     if app.prefix {
                         app.prefix = false;
                         match key.code {
+                            KeyCode::Char(':') | KeyCode::Char('p') => {
+                                app.palette = Some(Palette::default())
+                            }
                             KeyCode::Char('R') => app.ask_daemon_op(DaemonOp::Restart),
                             KeyCode::Char('X') => app.ask_daemon_op(DaemonOp::Stop),
                             KeyCode::Char('q') | KeyCode::Char('d') => break,
@@ -259,7 +400,10 @@ async fn run_loop(
                         if let Some(ev) = map_crossterm_key(key.code, key.modifiers) {
                             let _ = app
                                 .client
-                                .call(Command::SessionKey { id: s.id, event: ev })
+                                .call(Command::SessionKey {
+                                    id: s.id,
+                                    event: ev,
+                                })
                                 .await?;
                         } else if let KeyCode::Char(c) = key.code {
                             let _ = app
@@ -431,14 +575,12 @@ fn ui(f: &mut Frame, app: &App) {
                 Style::default()
             };
             let body = app.screens.get(i).cloned().unwrap_or_default();
-            let p = Paragraph::new(body)
-                .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(title)
-                        .border_style(border),
-                );
+            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title)
+                    .border_style(border),
+            );
             f.render_widget(p, *area);
         }
     }
@@ -446,7 +588,9 @@ fn ui(f: &mut Frame, app: &App) {
     let status = Paragraph::new(Line::from(vec![
         Span::styled(" aibterm ", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(app.status.clone()),
-        Span::raw("  |  Ctrl-b ? help  Ctrl-b n new  Ctrl-b o focus  Ctrl-b q quit"),
+        Span::raw(
+            "  |  Ctrl-b : palette  Ctrl-b ? help  Ctrl-b n new  Ctrl-b o focus  Ctrl-b q quit",
+        ),
     ]));
     f.render_widget(status, chunks[1]);
 
@@ -456,6 +600,37 @@ fn ui(f: &mut Frame, app: &App) {
     if let Some((x, y)) = app.context_menu {
         draw_context_menu(f, x, y);
     }
+    if let Some(p) = &app.palette {
+        draw_palette(f, p);
+    }
+}
+
+fn draw_palette(f: &mut Frame, p: &Palette) {
+    let area = centered_rect(60, 60, f.area());
+    f.render_widget(Clear, area);
+    let matches = palette_matches(&p.query);
+    let mut items: Vec<ListItem> = matches
+        .iter()
+        .enumerate()
+        .map(|(i, (label, keys, _))| {
+            let style = if i == p.sel {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            ListItem::new(format!("{label:<28} {keys}")).style(style)
+        })
+        .collect();
+    if items.is_empty() {
+        items.push(ListItem::new("no matches"));
+    }
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(format!("> {}_  (Enter run · Esc close)", p.query))
+            .border_style(Style::default().fg(Color::Yellow)),
+    );
+    f.render_widget(list, area);
 }
 
 fn draw_help(f: &mut Frame) {
@@ -634,4 +809,18 @@ fn char_to_term_key(c: char) -> Option<TermKey> {
         '`' | '~' => TermKey::Backquote,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn filters_by_subsequence_and_lists_daemon_actions() {
+        assert_eq!(palette_matches("").len(), PALETTE.len());
+        let m = palette_matches("dmn rest");
+        assert_eq!(m.len(), 1);
+        assert!(m[0].2 == PalAction::Daemon(DaemonOp::Restart));
+        assert!(palette_matches("zzzz").is_empty());
+    }
 }
