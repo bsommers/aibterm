@@ -928,8 +928,10 @@ mod deadlock_tests {
     fn painting_with_mouse_tracking_does_not_deadlock() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut styled = aibterm_core::StyledScreen::default();
-            styled.mouse_tracking = true;
+            let styled = aibterm_core::StyledScreen {
+                mouse_tracking: true,
+                ..Default::default()
+            };
             let screen = crate::rpc::PaneScreen {
                 text: String::new(),
                 cols: 80,
