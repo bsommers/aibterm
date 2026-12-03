@@ -683,4 +683,7 @@ pub struct HarnessListEntry {
     pub kind: HarnessKind,
     pub available: bool,
     pub binary: Option<String>,
+    /// False for detect-only adapters the daemon cannot launch yet.
+    #[serde(default = "default_true")]
+    pub spawnable: bool,
 }

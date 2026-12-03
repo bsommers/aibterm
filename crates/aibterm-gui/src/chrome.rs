@@ -104,13 +104,15 @@ pub fn draw_top_bar(
                             if h.kind == HarnessKind::Shell {
                                 continue;
                             }
-                            let label = if h.available {
+                            let label = if !h.spawnable {
+                                format!("{} (detect only)", h.kind.as_str())
+                            } else if h.available {
                                 h.kind.as_str().to_string()
                             } else {
                                 format!("{} (not found)", h.kind.as_str())
                             };
                             if ui
-                                .add_enabled(h.available, egui::Button::new(label))
+                                .add_enabled(h.available && h.spawnable, egui::Button::new(label))
                                 .clicked()
                             {
                                 actions.push(TopBarAction::SpawnHarness(h.kind.clone()));
@@ -623,7 +625,7 @@ pub fn draw_command_palette(
         ));
     }
     for h in &snap.harnesses {
-        if h.available && h.kind != HarnessKind::Shell {
+        if h.available && h.spawnable && h.kind != HarnessKind::Shell {
             entries.push((
                 format!("Spawn Harness: {}", h.kind.as_str()),
                 "AI".into(),

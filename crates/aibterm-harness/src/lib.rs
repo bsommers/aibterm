@@ -140,6 +140,7 @@ impl Registry {
             .map(|h| HarnessListEntry {
                 kind: h.kind(),
                 available: h.detect(),
+                spawnable: Self::can_spawn(&h.kind()),
                 binary: h.binary_path().map(|p| p.display().to_string()),
             })
             .collect()
