@@ -432,6 +432,10 @@ fn collect_vt_mouse_events(
     let cw = cells.w.round().max(1.0) as u32;
     let ch = cells.h.round().max(1.0) as u32;
 
+    // NOTE: must be computed *outside* `ui.input`: that closure holds egui's context lock and
+    // `rect_contains_pointer` takes it again (parking_lot RwLock is not re-entrant → the main
+    // thread deadlocks, i.e. the macOS beachball as soon as a program enables mouse tracking).
+    let hovered = ui.rect_contains_pointer(rect);
     ui.input(|i| {
         let any_down = i.pointer.any_down();
         let mods = to_key_mods(i.modifiers);
@@ -494,7 +498,7 @@ fn collect_vt_mouse_events(
             }
         }
 
-        if ui.rect_contains_pointer(rect) && i.smooth_scroll_delta.y.abs() > 0.1 {
+        if hovered && i.smooth_scroll_delta.y.abs() > 0.1 {
             if let Some(pos) = i.pointer.hover_pos() {
                 *scroll_accum += i.smooth_scroll_delta.y;
                 let step = (cells.h * 0.75).max(8.0);
@@ -908,5 +912,68 @@ mod tests {
             dragging: false,
         };
         assert_eq!(extract_selected_text(&styled, "", sel), "elloworl");
+    }
+}
+
+#[cfg(test)]
+mod deadlock_tests {
+    use super::*;
+    use crate::prefs::ThemeId;
+
+    /// Regression: with mouse tracking on (e.g. Claude Code), painting called
+    /// `rect_contains_pointer` inside `ctx.input`, re-entering egui's context lock and
+    /// freezing the whole window. Run the paint on a worker thread so a regression fails
+    /// the test instead of hanging the suite.
+    #[test]
+    fn painting_with_mouse_tracking_does_not_deadlock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut styled = aibterm_core::StyledScreen::default();
+            styled.mouse_tracking = true;
+            let screen = crate::rpc::PaneScreen {
+                text: String::new(),
+                cols: 80,
+                rows: 24,
+                cursor_col: 0,
+                cursor_row: 0,
+                cursor_visible: true,
+                styled,
+                generation: 1,
+            };
+            let ctx = egui::Context::default();
+            let theme = ThemePalette::for_id(ThemeId::default());
+            let id = SessionId::new();
+            let mut accum = 0.0f32;
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = paint_terminal_pane(
+                            ui,
+                            TerminalPaintParams {
+                                session_id: id,
+                                focus_id: None,
+                                screen: &screen,
+                                alive: true,
+                                focused: true,
+                                has_selection: false,
+                                selection: None,
+                                cursor_style: crate::prefs::CursorStyle::default(),
+                                blink_hz: 1.0,
+                                font_size: 14.0,
+                                theme: &theme,
+                                scroll_accum: &mut accum,
+                            },
+                        );
+                    });
+                });
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("paint deadlocked (egui context lock re-entered)");
     }
 }
