@@ -9,10 +9,14 @@ use aibterm_vt::VtEmulator;
 use chrono::Utc;
 use std::io::Read;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+const WORKER_QUEUE_CAP: usize = 512;
+const MAX_PTY_IN_FLIGHT: usize = 256;
 
 pub struct SharedScreen {
     pub text: String,
@@ -43,7 +47,7 @@ enum WorkerMsg {
         cell_height_px: u32,
     },
     Scroll(ScrollAction),
-    Snapshot(Sender<Option<Vec<u8>>>),
+    Snapshot(tokio::sync::oneshot::Sender<Option<Vec<u8>>>),
     ChildExited,
     Kill,
 }
@@ -58,7 +62,9 @@ pub struct Session {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     screen: Arc<Mutex<SharedScreen>>,
-    tx: Sender<WorkerMsg>,
+    tx: SyncSender<WorkerMsg>,
+    cancelled: Arc<AtomicBool>,
+    pty_gate: Arc<(Mutex<usize>, Condvar)>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -91,12 +97,17 @@ impl Session {
             cursor_row: 0,
             cursor_visible: true,
         }));
-        let (tx, rx) = mpsc::channel::<WorkerMsg>();
+        let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(WORKER_QUEUE_CAP);
         let screen_w = screen.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pty_gate = Arc::new((Mutex::new(0usize), Condvar::new()));
 
-        // Reader thread: blocking PTY read → worker.
+        // Reader thread: blocking PTY read → worker (capped at MAX_PTY_IN_FLIGHT so
+        // control messages always have headroom in the SyncSender queue).
         let reader = pty.reader_handle();
         let tx_r = tx.clone();
+        let cancelled_r = cancelled.clone();
+        let pty_gate_r = pty_gate.clone();
         thread::Builder::new()
             .name(format!("sess-r-{id}"))
             .spawn(move || {
@@ -114,18 +125,36 @@ impl Session {
                         }
                     };
                     if n == 0 {
-                        let _ = tx_r.send(WorkerMsg::ChildExited);
+                        let _ = tx_r.try_send(WorkerMsg::ChildExited);
                         break;
                     }
+                    {
+                        let mut in_flight = pty_gate_r.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while *in_flight >= MAX_PTY_IN_FLIGHT
+                            && !cancelled_r.load(Ordering::Relaxed)
+                        {
+                            in_flight = pty_gate_r
+                                .1
+                                .wait(in_flight)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        if cancelled_r.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        *in_flight += 1;
+                    }
                     if tx_r.send(WorkerMsg::PtyData(buf[..n].to_vec())).is_err() {
+                        release_pty_slot(&pty_gate_r);
                         break;
                     }
                 }
             })?;
 
+        let cancelled_w = cancelled.clone();
+        let pty_gate_w = pty_gate.clone();
         let join = thread::Builder::new()
             .name(format!("sess-{id}"))
-            .spawn(move || worker_loop(pty, rx, screen_w, cols, rows))?;
+            .spawn(move || worker_loop(pty, rx, screen_w, cols, rows, cancelled_w, pty_gate_w))?;
 
         Ok(Self {
             id,
@@ -138,6 +167,8 @@ impl Session {
             env: env.to_vec(),
             screen,
             tx,
+            cancelled,
+            pty_gate,
             join: Some(join),
         })
     }
@@ -157,34 +188,31 @@ impl Session {
         }
     }
 
+    fn send_ctrl(&self, msg: WorkerMsg) -> anyhow::Result<()> {
+        self.tx.try_send(msg).map_err(|e| match e {
+            TrySendError::Full(_) => anyhow::anyhow!("session queue full"),
+            TrySendError::Disconnected(_) => anyhow::anyhow!("session worker dead"),
+        })
+    }
+
     pub fn write_bytes(&self, data: &[u8]) -> anyhow::Result<()> {
-        self.tx
-            .send(WorkerMsg::Write(data.to_vec()))
-            .map_err(|_| anyhow::anyhow!("session worker dead"))
+        self.send_ctrl(WorkerMsg::Write(data.to_vec()))
     }
 
     pub fn send_key(&self, event: TerminalKeyEvent) -> anyhow::Result<()> {
-        self.tx
-            .send(WorkerMsg::Key(event))
-            .map_err(|_| anyhow::anyhow!("session worker dead"))
+        self.send_ctrl(WorkerMsg::Key(event))
     }
 
     pub fn send_mouse(&self, event: TerminalMouseEvent) -> anyhow::Result<()> {
-        self.tx
-            .send(WorkerMsg::Mouse(event))
-            .map_err(|_| anyhow::anyhow!("session worker dead"))
+        self.send_ctrl(WorkerMsg::Mouse(event))
     }
 
     pub fn send_paste(&self, text: String) -> anyhow::Result<()> {
-        self.tx
-            .send(WorkerMsg::Paste(text))
-            .map_err(|_| anyhow::anyhow!("session worker dead"))
+        self.send_ctrl(WorkerMsg::Paste(text))
     }
 
     pub fn send_focus(&self, focused: bool) -> anyhow::Result<()> {
-        self.tx
-            .send(WorkerMsg::Focus(focused))
-            .map_err(|_| anyhow::anyhow!("session worker dead"))
+        self.send_ctrl(WorkerMsg::Focus(focused))
     }
 
     pub fn resize_px(
@@ -196,20 +224,16 @@ impl Session {
     ) -> anyhow::Result<()> {
         self.cols = cols;
         self.rows = rows;
-        self.tx
-            .send(WorkerMsg::Resize {
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
-            })
-            .map_err(|_| anyhow::anyhow!("session worker dead"))
+        self.send_ctrl(WorkerMsg::Resize {
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+        })
     }
 
     pub fn scroll(&self, action: ScrollAction) -> anyhow::Result<()> {
-        self.tx
-            .send(WorkerMsg::Scroll(action))
-            .map_err(|_| anyhow::anyhow!("session worker dead"))
+        self.send_ctrl(WorkerMsg::Scroll(action))
     }
 
     pub fn screen_text(&self) -> (String, u16, u16) {
@@ -217,17 +241,25 @@ impl Session {
         (g.text.clone(), g.cols, g.rows)
     }
 
-    /// Read the screen, short-circuiting when `since` equals the current generation.
-    pub fn screen_slot(&self, mode: ScreenMode, since: Option<u64>) -> ScreenSlot {
-        let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn screen_handle(&self) -> Arc<Mutex<SharedScreen>> {
+        self.screen.clone()
+    }
+
+    pub fn read_screen_slot(
+        id: SessionId,
+        screen: &Mutex<SharedScreen>,
+        mode: ScreenMode,
+        since: Option<u64>,
+    ) -> ScreenSlot {
+        let g = screen.lock().unwrap_or_else(|e| e.into_inner());
         if since == Some(g.generation) {
             return ScreenSlot::Unchanged {
-                id: self.id,
+                id,
                 generation: g.generation,
             };
         }
         ScreenSlot::Screen {
-            id: self.id,
+            id,
             text: g.text.clone(),
             cols: g.cols,
             rows: g.rows,
@@ -239,20 +271,24 @@ impl Session {
         }
     }
 
-    pub fn snapshot_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        let (resp_tx, resp_rx) = mpsc::channel();
-        self.tx
-            .send(WorkerMsg::Snapshot(resp_tx))
-            .map_err(|_| anyhow::anyhow!("session worker dead"))?;
-        match resp_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Some(b)) => Ok(b),
-            Ok(None) => Err(anyhow::anyhow!("snapshot failed")),
-            Err(_) => Err(anyhow::anyhow!("snapshot timeout")),
-        }
+    /// Read the screen, short-circuiting when `since` equals the current generation.
+    #[allow(dead_code)]
+    pub fn screen_slot(&self, mode: ScreenMode, since: Option<u64>) -> ScreenSlot {
+        Self::read_screen_slot(self.id, &self.screen, mode, since)
+    }
+
+    pub fn request_snapshot(
+        &self,
+    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<Option<Vec<u8>>>> {
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        self.send_ctrl(WorkerMsg::Snapshot(resp_tx))?;
+        Ok(resp_rx)
     }
 
     pub fn kill(&mut self) {
-        let _ = self.tx.send(WorkerMsg::Kill);
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.pty_gate.1.notify_all();
+        let _ = self.tx.try_send(WorkerMsg::Kill);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -268,13 +304,37 @@ impl Drop for Session {
     }
 }
 
+fn release_pty_slot(pty_gate: &(Mutex<usize>, Condvar)) {
+    let mut in_flight = pty_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+    *in_flight = in_flight.saturating_sub(1);
+    pty_gate.1.notify_one();
+}
+
+struct CancelOnExit {
+    cancelled: Arc<AtomicBool>,
+    pty_gate: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for CancelOnExit {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.pty_gate.1.notify_all();
+    }
+}
+
 fn worker_loop(
     mut pty: PtySession,
     rx: Receiver<WorkerMsg>,
     screen: Arc<Mutex<SharedScreen>>,
     cols: u16,
     rows: u16,
+    cancelled: Arc<AtomicBool>,
+    pty_gate: Arc<(Mutex<usize>, Condvar)>,
 ) {
+    let _exit_guard = CancelOnExit {
+        cancelled: cancelled.clone(),
+        pty_gate: pty_gate.clone(),
+    };
     let mut vt = match VtEmulator::new(cols, rows, 10_000_000) {
         Ok(v) => v,
         Err(e) => {
@@ -285,6 +345,13 @@ fn worker_loop(
 
     let mut rf = Refresher::new();
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = pty.kill();
+            if let Ok(mut g) = screen.lock() {
+                g.alive = false;
+            }
+            return;
+        }
         let wait = if rf.text_dirty {
             Duration::from_millis(40)
         } else {
@@ -292,7 +359,9 @@ fn worker_loop(
         };
         match rx.recv_timeout(wait) {
             Ok(msg) => {
-                if !handle_msg(msg, &mut pty, &mut vt, &rx, &screen, &mut rf) {
+                if !handle_msg(
+                    msg, &mut pty, &mut vt, &rx, &screen, &mut rf, &cancelled, &pty_gate,
+                ) {
                     return;
                 }
             }
@@ -315,6 +384,7 @@ fn worker_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_msg(
     msg: WorkerMsg,
     pty: &mut PtySession,
@@ -322,14 +392,27 @@ fn handle_msg(
     rx: &Receiver<WorkerMsg>,
     screen: &Arc<Mutex<SharedScreen>>,
     rf: &mut Refresher,
+    cancelled: &AtomicBool,
+    pty_gate: &(Mutex<usize>, Condvar),
 ) -> bool {
     match msg {
         WorkerMsg::PtyData(data) => {
+            release_pty_slot(pty_gate);
             vt.feed(&data);
             let mut deferred = None;
             for _ in 0..64 {
+                if cancelled.load(Ordering::Relaxed) {
+                    let _ = pty.kill();
+                    if let Ok(mut g) = screen.lock() {
+                        g.alive = false;
+                    }
+                    return false;
+                }
                 match rx.try_recv() {
-                    Ok(WorkerMsg::PtyData(more)) => vt.feed(&more),
+                    Ok(WorkerMsg::PtyData(more)) => {
+                        release_pty_slot(pty_gate);
+                        vt.feed(&more);
+                    }
                     Ok(other) => {
                         deferred = Some(other);
                         break;
@@ -343,7 +426,7 @@ fn handle_msg(
             }
             refresh_screen(vt, screen, rf, false);
             if let Some(next_msg) = deferred {
-                return handle_msg(next_msg, pty, vt, rx, screen, rf);
+                return handle_msg(next_msg, pty, vt, rx, screen, rf, cancelled, pty_gate);
             }
             true
         }

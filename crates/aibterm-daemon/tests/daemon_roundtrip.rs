@@ -752,3 +752,110 @@ async fn connect_retry_waits_for_a_daemon_that_starts_late() {
     let _ = child.wait();
     assert!(res.is_ok(), "{:?}", res.err());
 }
+
+#[tokio::test]
+async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
+    let g = start_daemon_env(&[("AIBTERM_TOKEN", "secret-test-token")]);
+
+    let mut no_auth = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    })
+    .await
+    .unwrap();
+    match no_auth.call(Command::DaemonStatus).await.unwrap() {
+        CommandResult::Error { message } => {
+            assert!(message.to_lowercase().contains("auth"), "{message}");
+        }
+        other => panic!("expected auth error, got {other:?}"),
+    }
+
+    let mut wrong_auth = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("wrong-token".into()),
+    })
+    .await
+    .unwrap();
+    match wrong_auth.call(Command::DaemonStatus).await.unwrap() {
+        CommandResult::Error { message } => {
+            assert!(message.to_lowercase().contains("auth"), "{message}");
+        }
+        other => panic!("expected auth error, got {other:?}"),
+    }
+
+    let mut valid_auth = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("secret-test-token".into()),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        valid_auth.call(Command::DaemonStatus).await.unwrap(),
+        CommandResult::DaemonStatus(_)
+    ));
+}
+
+#[tokio::test]
+async fn screens_read_rejects_over_cap_batch() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let reads = (0..=MAX_SCREENS_READ)
+        .map(|_| ScreenRead {
+            id: SessionId::new(),
+            mode: ScreenMode::Plain,
+            since_generation: None,
+        })
+        .collect();
+    match c.call(Command::ScreensRead { reads }).await.unwrap() {
+        CommandResult::Error { message } => {
+            assert!(message.contains("exceeds"), "{message}");
+        }
+        other => panic!("expected batch cap error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mailbox_recv_wakes_on_send_via_notify() {
+    let g = start_daemon();
+    let mut rx_client = connect(&g).await;
+    let mut tx_client = connect(&g).await;
+    let addr = AgentAddr::named("notify-target");
+
+    let recv_task = tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        let res = rx_client
+            .call(Command::MailboxRecv {
+                agent: AgentAddr::named("notify-target"),
+                wait_ms: Some(500),
+            })
+            .await
+            .unwrap();
+        (start.elapsed(), res)
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx_client
+        .call(Command::MailboxSend {
+            to: addr,
+            msg: MailMessage {
+                from: None,
+                subject: "wake".into(),
+                body: "now".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let (elapsed, res) = recv_task.await.unwrap();
+    match res {
+        CommandResult::Mail(env) => assert_eq!(env.subject, "wake"),
+        other => panic!("expected mail, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "mailbox_recv took {elapsed:?}, expected Notify wakeup well before 500 ms"
+    );
+}

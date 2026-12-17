@@ -1,6 +1,6 @@
 use crate::state::DaemonState;
 use aibterm_core::{
-    decode_line, encode_line, AibError, Command, CommandResult, Request, Response, MAX_LINE_BYTES,
+    decode_line, encode_line, AibError, CommandResult, Request, Response, MAX_LINE_BYTES,
     PROTOCOL_VERSION,
 };
 use anyhow::{bail, Result};
@@ -55,11 +55,10 @@ pub fn acquire_singleton(_sock: &std::path::Path) -> Result<std::fs::File> {
     bail!("unix sockets are not supported on this platform")
 }
 
-pub async fn serve_unix(
-    path: &std::path::Path,
-    state: Arc<Mutex<DaemonState>>,
-    conns: Conns,
-) -> Result<()> {
+/// Bind the Unix socket synchronously under a restrictive `umask(0o177)`.
+/// Must be called before spawning any worker threads (process-global umask).
+#[cfg(unix)]
+pub fn bind_unix_sync(path: &std::path::Path) -> Result<std::os::unix::net::UnixListener> {
     // Caller holds the singleton lock, so any existing socket file is stale.
     if path.exists() {
         let _ = std::fs::remove_file(path);
@@ -67,15 +66,23 @@ pub async fn serve_unix(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Bind under a restrictive umask so the socket is never briefly world-accessible.
-    #[cfg(unix)]
     let old_umask = unsafe { libc::umask(0o177) };
-    let bound = UnixListener::bind(path);
-    #[cfg(unix)]
+    let bound = std::os::unix::net::UnixListener::bind(path);
     unsafe {
         libc::umask(old_umask);
     }
     let listener = bound?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+pub async fn serve_unix(
+    listener: UnixListener,
+    path: &std::path::Path,
+    state: Arc<Mutex<DaemonState>>,
+    conns: Conns,
+) -> Result<()> {
     tracing::info!("listening on unix {}", path.display());
     loop {
         let (mut stream, _) = listener.accept().await?;
@@ -190,32 +197,14 @@ async fn process_line(line: &[u8], state: &Arc<Mutex<DaemonState>>) -> Response 
             )),
         );
     }
-    if let Command::MailboxRecv { agent, wait_ms } = &req.cmd {
-        let max_wait = (*wait_ms).unwrap_or(0).min(500);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait);
-        loop {
-            {
-                let mut st = state.lock().await;
-                if let Err(e) = st.check_auth(&req.auth) {
-                    drop(st);
-                    return auth_failure(req.id, e).await;
-                }
-                if let Some(msg) = st.mailbox.recv(agent) {
-                    return Response::ok(req.id, CommandResult::Mail(msg));
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Response::ok(req.id, CommandResult::MailEmpty);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    {
+        let st = state.lock().await;
+        if let Err(e) = st.check_auth(&req.auth) {
+            drop(st);
+            return auth_failure(req.id, e).await;
         }
     }
-    let mut st = state.lock().await;
-    if let Err(e) = st.check_auth(&req.auth) {
-        drop(st);
-        return auth_failure(req.id, e).await;
-    }
-    let result = st.dispatch(req.cmd);
+    let result = crate::state::dispatch(state, req.cmd).await;
     Response::ok(req.id, result)
 }
 

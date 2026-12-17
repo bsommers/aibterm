@@ -39,16 +39,22 @@ pub fn gui_prefs_path() -> PathBuf {
     data_dir().join("gui-prefs.json")
 }
 
-pub fn ensure_data_dirs() -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir())?;
+/// Ensure `path` exists as a private directory (`0o700` on Unix).
+pub fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(data_dir(), std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
-    std::fs::create_dir_all(layouts_dir())?;
-    std::fs::create_dir_all(checkpoints_dir())?;
-    std::fs::create_dir_all(mail_dir())?;
+    Ok(())
+}
+
+pub fn ensure_data_dirs() -> std::io::Result<()> {
+    ensure_private_dir(&data_dir())?;
+    ensure_private_dir(&layouts_dir())?;
+    ensure_private_dir(&checkpoints_dir())?;
+    ensure_private_dir(&mail_dir())?;
     Ok(())
 }
 
@@ -130,6 +136,20 @@ mod tests {
                 0o600
             );
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_mode_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("aib-pd-{}", std::process::id()));
+        let sub = d.join("nested");
+        ensure_private_dir(&sub).unwrap();
+        assert_eq!(
+            std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

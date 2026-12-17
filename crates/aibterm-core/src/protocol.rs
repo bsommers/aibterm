@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum size of one NDJSON request line the daemon will buffer.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum size of one NDJSON response line the client will buffer.
+pub const MAX_RESPONSE_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of session screen reads permitted in one `ScreensRead` batch.
+pub const MAX_SCREENS_READ: usize = 256;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,13 +4,16 @@ pub mod daemon;
 
 use aibterm_core::{
     decode_line, encode_line, socket_path, Command, CommandResult, Request, Response,
-    PROTOCOL_VERSION,
+    MAX_RESPONSE_LINE_BYTES, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
+
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -60,6 +63,7 @@ pub struct Client {
     reader: BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
     writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
     auth: Option<String>,
+    io_timeout: Duration,
 }
 
 impl Client {
@@ -81,7 +85,13 @@ impl Client {
             reader: BufReader::new(r),
             writer: w,
             auth: opts.auth_token,
+            io_timeout: DEFAULT_IO_TIMEOUT,
         })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
     }
 
     pub async fn call(&mut self, cmd: Command) -> Result<CommandResult> {
@@ -93,16 +103,23 @@ impl Client {
             cmd,
         };
         let bytes = encode_line(&req).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        self.writer.write_all(&bytes).await?;
-        self.writer.flush().await?;
+        tokio::time::timeout(self.io_timeout, async {
+            self.writer.write_all(&bytes).await?;
+            self.writer.flush().await
+        })
+        .await
+        .context("timed out writing request to daemon")??;
 
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line).await?;
-        if n == 0 {
+        let Some(line) = tokio::time::timeout(
+            self.io_timeout,
+            read_capped_line(&mut self.reader, MAX_RESPONSE_LINE_BYTES),
+        )
+        .await
+        .context("timed out reading response from daemon")??
+        else {
             bail!("daemon closed connection");
-        }
-        let resp: Response =
-            decode_line(line.trim_end().as_bytes()).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        };
+        let resp: Response = decode_line(&line).map_err(|e| anyhow::anyhow!(e.to_string()))?;
         if let CommandResult::Busy { retry_ms } = resp.result {
             return Err(Busy { retry_ms }.into());
         }
@@ -111,6 +128,28 @@ impl Client {
         }
         Ok(resp.result)
     }
+}
+
+/// Read one NDJSON line of at most `max_bytes`. `Ok(None)` = clean EOF.
+async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let n = (&mut *reader)
+        .take(max_bytes as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && buf.last() != Some(&b'\n') {
+        bail!("response line exceeds {max_bytes} bytes");
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(buf))
 }
 
 /// The daemon is shedding load; callers should wait `retry_ms` (plus jitter) and retry.
@@ -275,5 +314,31 @@ mod backoff_tests {
     fn busy_hint_is_a_floor() {
         let mut b = Backoff::interactive();
         assert!(b.busy_delay(Busy { retry_ms: 700 }) >= Duration::from_millis(700));
+    }
+
+    #[tokio::test]
+    async fn read_capped_line_rejects_oversized_response() {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        tokio::spawn(async move {
+            let _ = writer.write_all(&[b'x'; 128]).await;
+            let _ = writer.write_all(b"\n").await;
+        });
+        let mut br = BufReader::new(reader);
+        let err = read_capped_line(&mut br, 64).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds 64 bytes"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn client_call_times_out_on_stalled_peer() {
+        let (client_io, _peer_io) = tokio::io::duplex(256);
+        let (r, w) = tokio::io::split(client_io);
+        let mut client = Client {
+            reader: BufReader::new(Box::new(r)),
+            writer: Box::new(w),
+            auth: None,
+            io_timeout: Duration::from_millis(50),
+        };
+        let err = client.call(Command::DaemonStatus).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
     }
 }

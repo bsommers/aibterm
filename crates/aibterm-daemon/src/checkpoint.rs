@@ -1,8 +1,14 @@
-use aibterm_core::{checkpoints_dir, AgentMeta, CheckpointId, CheckpointInfo, SessionId};
+use aibterm_core::{
+    checkpoints_dir, ensure_private_dir, AgentMeta, AibError, CheckpointId, CheckpointInfo,
+    SessionId,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
+
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRecord {
@@ -23,14 +29,18 @@ fn schema_v1() -> u32 {
     1
 }
 
+#[derive(Clone)]
 pub struct CheckpointStore {
     dir: PathBuf,
 }
 
 impl CheckpointStore {
     pub fn new() -> anyhow::Result<Self> {
-        let dir = checkpoints_dir();
-        fs::create_dir_all(&dir)?;
+        Self::new_in(checkpoints_dir())
+    }
+
+    pub fn new_in(dir: PathBuf) -> anyhow::Result<Self> {
+        ensure_private_dir(&dir)?;
         Ok(Self { dir })
     }
 
@@ -93,6 +103,14 @@ impl CheckpointStore {
                     continue;
                 }
             };
+            if rec.schema_version != SUPPORTED_SCHEMA_VERSION {
+                tracing::warn!(
+                    "skipping checkpoint {} with unsupported schema_version {}",
+                    entry.path().display(),
+                    rec.schema_version
+                );
+                continue;
+            }
             if let Some(sid) = session_id {
                 if rec.info.session_id != sid {
                     continue;
@@ -104,32 +122,60 @@ impl CheckpointStore {
         Ok(out)
     }
 
-    pub fn load(&self, id: CheckpointId) -> anyhow::Result<CheckpointRecord> {
+    pub fn load(&self, id: CheckpointId) -> Result<CheckpointRecord, AibError> {
         let path = self.dir.join(format!("{id}.json"));
-        let data = fs::read(&path).map_err(|_| anyhow::anyhow!("checkpoint not found: {id}"))?;
-        Ok(serde_json::from_slice(&data)?)
+        let data = fs::read(&path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => AibError::CheckpointNotFound(id.to_string()),
+            _ => AibError::msg(format!("read checkpoint {id}: {e}")),
+        })?;
+        let rec: CheckpointRecord = serde_json::from_slice(&data)
+            .map_err(|e| AibError::msg(format!("decode checkpoint {id}: {e}")))?;
+        if rec.schema_version != SUPPORTED_SCHEMA_VERSION {
+            return Err(AibError::msg(format!(
+                "unsupported checkpoint schema_version {} (expected {SUPPORTED_SCHEMA_VERSION})",
+                rec.schema_version
+            )));
+        }
+        Ok(rec)
     }
 }
 
 fn scrub_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
-    const DENY: &[&str] = &[
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "GITHUB_TOKEN",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "AIBTERM_TOKEN",
-        "SSH_AUTH_SOCK",
+    const ALLOW: &[&str] = &[
+        "TERM",
+        "COLORTERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        "HOME",
+        "PATH",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "PWD",
+        "OLDPWD",
+        "TMPDIR",
+        "COLUMNS",
+        "LINES",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
     ];
     env.into_iter()
-        .filter(|(k, _)| {
-            let upper = k.to_ascii_uppercase();
-            !DENY.iter().any(|d| upper.contains(d))
-                && !upper.contains("SECRET")
-                && !upper.contains("PASSWORD")
-                && !upper.ends_with("_TOKEN")
-                && !upper.ends_with("_KEY")
-        })
+        .filter(|(k, _)| k.starts_with("LC_") || ALLOW.contains(&k.as_str()))
         .collect()
 }
 
@@ -141,4 +187,94 @@ fn base64_encode(data: &[u8]) -> String {
 pub fn base64_decode(s: &str) -> anyhow::Result<Vec<u8>> {
     use base64::Engine;
     Ok(base64::engine::general_purpose::STANDARD.decode(s)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_env_allowlist_strips_secrets_and_unknown_vars() {
+        let kept_and_stripped = scrub_env(vec![
+            ("TERM".into(), "xterm-256color".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("LC_ALL".into(), "C.UTF-8".into()),
+            ("PATH".into(), "/usr/bin".into()),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-123".into()),
+            ("DATABASE_URL".into(), "postgres://secret".into()),
+            ("GH_PAT".into(), "ghp_123".into()),
+            ("CUSTOM_SECRET".into(), "shh".into()),
+            ("FOO".into(), "bar".into()),
+        ]);
+        let keys: Vec<_> = kept_and_stripped.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["TERM", "LANG", "LC_ALL", "PATH"]);
+    }
+
+    #[test]
+    fn load_rejects_unsupported_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new_in(dir.path().to_path_buf()).unwrap();
+        let sid = SessionId::new();
+        let info = store
+            .create(
+                sid,
+                "v1".into(),
+                AgentMeta::default(),
+                "/tmp".into(),
+                vec!["/bin/sh".into()],
+                vec![],
+                80,
+                24,
+                String::new(),
+                vec![],
+            )
+            .unwrap();
+
+        let make_bad = |ver: u32| -> CheckpointId {
+            let id = CheckpointId::new();
+            let rec = CheckpointRecord {
+                schema_version: ver,
+                info: CheckpointInfo {
+                    id,
+                    session_id: sid,
+                    label: format!("v{ver}"),
+                    created_at: Utc::now().to_rfc3339(),
+                    agent_meta: AgentMeta::default(),
+                },
+                cwd: "/tmp".into(),
+                argv: vec!["/bin/sh".into()],
+                env: vec![],
+                cols: 80,
+                rows: 24,
+                screen_text: String::new(),
+                vt_snapshot_b64: String::new(),
+            };
+            fs::write(
+                dir.path().join(format!("{id}.json")),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+            id
+        };
+
+        let v0 = make_bad(0);
+        let v2 = make_bad(2);
+        fs::write(dir.path().join("corrupt.json"), b"{not valid json").unwrap();
+
+        assert!(store.load(info.id).is_ok());
+        assert!(store
+            .load(v0)
+            .unwrap_err()
+            .to_string()
+            .contains("schema_version"));
+        assert!(store
+            .load(v2)
+            .unwrap_err()
+            .to_string()
+            .contains("schema_version"));
+
+        let listed = store.list(None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, info.id);
+    }
 }
