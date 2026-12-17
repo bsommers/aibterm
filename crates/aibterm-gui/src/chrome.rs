@@ -315,6 +315,34 @@ pub struct CommandSplitOutput {
     pub ctrl_c: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandBarKey {
+    Ignore,
+    CtrlC,
+    Submit,
+    HistoryPrev,
+    HistoryNext,
+}
+
+/// Keys handled by the command bar before the text field sees them.
+///
+/// On Linux and Windows egui sets `modifiers.command` for Control, so a
+/// `command` check before Ctrl-C drops the interrupt. `mac_cmd` is the Mac ⌘ key.
+fn command_bar_key(key: Key, modifiers: egui::Modifiers) -> CommandBarKey {
+    if modifiers.ctrl && key == Key::C && !modifiers.mac_cmd {
+        return CommandBarKey::CtrlC;
+    }
+    if modifiers.command || modifiers.mac_cmd {
+        return CommandBarKey::Ignore;
+    }
+    match key {
+        Key::Enter => CommandBarKey::Submit,
+        Key::ArrowUp => CommandBarKey::HistoryPrev,
+        Key::ArrowDown => CommandBarKey::HistoryNext,
+        _ => CommandBarKey::Ignore,
+    }
+}
+
 pub struct CommandSplitParams<'a> {
     pub command_line: &'a mut String,
     pub command_id: egui::Id,
@@ -353,29 +381,31 @@ pub fn draw_command_split_bar(
                     ..
                 } = ev
                 {
-                    if modifiers.command || modifiers.mac_cmd {
-                        continue;
-                    }
-                    if modifiers.ctrl && *key == Key::C {
-                        out.ctrl_c = true;
-                    } else if *key == Key::Enter {
-                        out.submit_line = Some(std::mem::take(command_line));
-                        *history_idx = None;
-                    } else if *key == Key::ArrowUp && !history.is_empty() {
-                        let next = match *history_idx {
-                            None => history.len() - 1,
-                            Some(idx) => idx.saturating_sub(1),
-                        };
-                        *history_idx = Some(next);
-                        *command_line = history[next].clone();
-                    } else if *key == Key::ArrowDown {
-                        if let Some(idx) = *history_idx {
-                            if idx + 1 < history.len() {
-                                *history_idx = Some(idx + 1);
-                                *command_line = history[idx + 1].clone();
-                            } else {
-                                *history_idx = None;
-                                command_line.clear();
+                    match command_bar_key(*key, *modifiers) {
+                        CommandBarKey::Ignore => {}
+                        CommandBarKey::CtrlC => out.ctrl_c = true,
+                        CommandBarKey::Submit => {
+                            out.submit_line = Some(std::mem::take(command_line));
+                            *history_idx = None;
+                        }
+                        CommandBarKey::HistoryPrev if !history.is_empty() => {
+                            let next = match *history_idx {
+                                None => history.len() - 1,
+                                Some(idx) => idx.saturating_sub(1),
+                            };
+                            *history_idx = Some(next);
+                            *command_line = history[next].clone();
+                        }
+                        CommandBarKey::HistoryPrev => {}
+                        CommandBarKey::HistoryNext => {
+                            if let Some(idx) = *history_idx {
+                                if idx + 1 < history.len() {
+                                    *history_idx = Some(idx + 1);
+                                    *command_line = history[idx + 1].clone();
+                                } else {
+                                    *history_idx = None;
+                                    command_line.clear();
+                                }
                             }
                         }
                     }
@@ -840,4 +870,40 @@ pub fn draw_daemon_confirm(
         *pending = None;
     }
     confirmed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_c_works_when_command_means_ctrl() {
+        let linux = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        assert_eq!(command_bar_key(Key::C, linux), CommandBarKey::CtrlC);
+        assert_eq!(command_bar_key(Key::Enter, linux), CommandBarKey::Ignore);
+    }
+
+    #[test]
+    fn mac_cmd_c_is_not_an_interrupt() {
+        let cmd = egui::Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        assert_eq!(command_bar_key(Key::C, cmd), CommandBarKey::Ignore);
+
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+        assert_eq!(command_bar_key(Key::C, ctrl), CommandBarKey::CtrlC);
+        assert_eq!(
+            command_bar_key(Key::Enter, egui::Modifiers::NONE),
+            CommandBarKey::Submit
+        );
+    }
 }

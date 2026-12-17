@@ -10,6 +10,19 @@ pub enum AutoLayoutMode {
     Grid,
 }
 
+impl AutoLayoutMode {
+    pub fn parse(s: &str) -> crate::error::AibResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "tile" => Ok(Self::Tile),
+            "stack" => Ok(Self::Stack),
+            "grid" => Ok(Self::Grid),
+            _ => Err(crate::error::AibError::msg(format!(
+                "unknown layout mode `{s}` (expected tile, stack, or grid)"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitDir {
@@ -356,6 +369,16 @@ fn grid_tree(sessions: &[SessionId]) -> LayoutNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_mode_parse_rejects_unknown() {
+        assert_eq!(
+            AutoLayoutMode::parse("stack").unwrap(),
+            AutoLayoutMode::Stack
+        );
+        assert_eq!(AutoLayoutMode::parse("GRID").unwrap(), AutoLayoutMode::Grid);
+        assert!(AutoLayoutMode::parse("tabs").is_err());
+    }
 
     #[test]
     fn stack_active_follows_pane_after_earlier_removal() {

@@ -368,6 +368,19 @@ pub enum HarnessSignal {
     Restart,
 }
 
+impl HarnessSignal {
+    pub fn parse(s: &str) -> crate::error::AibResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "pause" => Ok(Self::Pause),
+            "resume" => Ok(Self::Resume),
+            "restart" => Ok(Self::Restart),
+            _ => Err(crate::error::AibError::msg(format!(
+                "unknown harness signal `{s}` (expected pause, resume, or restart)"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HarnessOpts {
     pub cwd: Option<String>,
@@ -686,4 +699,19 @@ pub struct HarnessListEntry {
     /// False for detect-only adapters the daemon cannot launch yet.
     #[serde(default = "default_true")]
     pub spawnable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_signal_parse_rejects_unknown() {
+        assert_eq!(HarnessSignal::parse("pause").unwrap(), HarnessSignal::Pause);
+        assert_eq!(
+            HarnessSignal::parse("RESTART").unwrap(),
+            HarnessSignal::Restart
+        );
+        assert!(HarnessSignal::parse("kill").is_err());
+    }
 }

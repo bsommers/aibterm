@@ -209,11 +209,9 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<S
             id: parse_id(args.get("id"))?,
         },
         "layout_auto" => Command::LayoutAuto {
-            mode: match args.get("mode").and_then(|v| v.as_str()).unwrap_or("tile") {
-                "stack" => AutoLayoutMode::Stack,
-                "grid" => AutoLayoutMode::Grid,
-                _ => AutoLayoutMode::Tile,
-            },
+            mode: AutoLayoutMode::parse(
+                args.get("mode").and_then(|v| v.as_str()).unwrap_or("tile"),
+            )?,
         },
         "layout_save" => Command::LayoutSave {
             name: args
@@ -296,15 +294,11 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<S
         },
         "harness_signal" => Command::HarnessSignal {
             id: parse_id(args.get("id"))?,
-            signal: match args
-                .get("signal")
-                .and_then(|v| v.as_str())
-                .unwrap_or("restart")
-            {
-                "pause" => HarnessSignal::Pause,
-                "resume" => HarnessSignal::Resume,
-                _ => HarnessSignal::Restart,
-            },
+            signal: HarnessSignal::parse(
+                args.get("signal")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("restart"),
+            )?,
         },
         "harness_list" => Command::HarnessList,
         other => anyhow::bail!("unknown tool: {other}"),

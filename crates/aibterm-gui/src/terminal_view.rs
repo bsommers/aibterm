@@ -5,9 +5,9 @@ use crate::prefs::CursorStyle;
 use crate::rpc::PaneScreen;
 use crate::theme::ThemePalette;
 use aibterm_core::{
-    MouseAction, MouseButton, ScrollAction, SessionId, StyledScreen, TerminalMouseEvent,
-    STYLE_BOLD, STYLE_FAINT, STYLE_INVERSE, STYLE_INVISIBLE, STYLE_OVERLINE, STYLE_STRIKETHROUGH,
-    STYLE_UNDERLINE,
+    KeyMods, MouseAction, MouseButton, ScrollAction, SessionId, StyledRow, StyledScreen,
+    TerminalMouseEvent, STYLE_BOLD, STYLE_FAINT, STYLE_INVERSE, STYLE_INVISIBLE, STYLE_OVERLINE,
+    STYLE_STRIKETHROUGH, STYLE_UNDERLINE,
 };
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
@@ -164,6 +164,7 @@ pub fn paint_terminal_pane(ui: &mut Ui, params: TerminalPaintParams<'_>) -> Term
             origin,
             &cells,
             params.scroll_accum,
+            widget_id,
         ));
     } else {
         let pointer_cell = sense
@@ -419,22 +420,91 @@ pub fn paint_terminal_pane(ui: &mut Ui, params: TerminalPaintParams<'_>) -> Term
     }
 }
 
+/// Buttons pressed inside this pane. A release (or drag) that leaves the rect
+/// still belongs to the pane; dropping it leaves the PTY in a stuck button-down state.
+#[derive(Clone, Copy, Default)]
+struct VtButtonCapture(u8);
+
+fn pointer_bit(button: egui::PointerButton) -> u8 {
+    match button {
+        egui::PointerButton::Primary => 1,
+        egui::PointerButton::Secondary => 2,
+        egui::PointerButton::Middle => 4,
+        egui::PointerButton::Extra1 => 8,
+        egui::PointerButton::Extra2 => 16,
+    }
+}
+
+fn term_button(button: egui::PointerButton) -> MouseButton {
+    match button {
+        egui::PointerButton::Primary => MouseButton::Left,
+        egui::PointerButton::Secondary => MouseButton::Right,
+        egui::PointerButton::Middle => MouseButton::Middle,
+        egui::PointerButton::Extra1 => MouseButton::Button4,
+        egui::PointerButton::Extra2 => MouseButton::Button5,
+    }
+}
+
+fn clamp_to_rect(pos: Pos2, rect: Rect) -> Pos2 {
+    let max_x = (rect.max.x - 0.01).max(rect.min.x);
+    let max_y = (rect.max.y - 0.01).max(rect.min.y);
+    Pos2::new(
+        pos.x.clamp(rect.min.x, max_x),
+        pos.y.clamp(rect.min.y, max_y),
+    )
+}
+
+struct MouseGeom {
+    origin: Pos2,
+    sw: u32,
+    sh: u32,
+    cw: u32,
+    ch: u32,
+}
+
+fn push_mouse(
+    out: &mut Vec<TerminalMouseEvent>,
+    geom: &MouseGeom,
+    action: MouseAction,
+    button: Option<MouseButton>,
+    mods: KeyMods,
+    pos: Pos2,
+    any_button_pressed: bool,
+) {
+    out.push(TerminalMouseEvent {
+        action,
+        button,
+        mods,
+        x_px: (pos.x - geom.origin.x).max(0.0),
+        y_px: (pos.y - geom.origin.y).max(0.0),
+        screen_width_px: geom.sw,
+        screen_height_px: geom.sh,
+        cell_width_px: geom.cw,
+        cell_height_px: geom.ch,
+        any_button_pressed,
+    });
+}
+
 fn collect_vt_mouse_events(
     ui: &Ui,
     rect: Rect,
     origin: Pos2,
     cells: &CellMetrics,
     scroll_accum: &mut f32,
+    widget_id: egui::Id,
 ) -> Vec<TerminalMouseEvent> {
     let mut out = Vec::new();
-    let sw = rect.width().max(1.0) as u32;
-    let sh = rect.height().max(1.0) as u32;
-    let cw = cells.w.round().max(1.0) as u32;
-    let ch = cells.h.round().max(1.0) as u32;
+    let geom = MouseGeom {
+        origin,
+        sw: rect.width().max(1.0) as u32,
+        sh: rect.height().max(1.0) as u32,
+        cw: cells.w.round().max(1.0) as u32,
+        ch: cells.h.round().max(1.0) as u32,
+    };
 
     // NOTE: must be computed *outside* `ui.input`: that closure holds egui's context lock and
-    // `rect_contains_pointer` takes it again (parking_lot RwLock is not re-entrant → the main
-    // thread deadlocks, i.e. the macOS beachball as soon as a program enables mouse tracking).
+    // `rect_contains_pointer` / `data` take it again (parking_lot RwLock is not re-entrant).
+    let mut capture: VtButtonCapture = ui.ctx().data(|d| d.get_temp(widget_id).unwrap_or_default());
     let hovered = ui.rect_contains_pointer(rect);
     ui.input(|i| {
         let any_down = i.pointer.any_down();
@@ -446,53 +516,59 @@ fn collect_vt_mouse_events(
                     button,
                     pressed,
                     modifiers,
-                } if rect.contains(*pos) => {
-                    let btn = match button {
-                        egui::PointerButton::Primary => MouseButton::Left,
-                        egui::PointerButton::Secondary => MouseButton::Right,
-                        egui::PointerButton::Middle => MouseButton::Middle,
-                        egui::PointerButton::Extra1 => MouseButton::Button4,
-                        egui::PointerButton::Extra2 => MouseButton::Button5,
-                    };
-                    out.push(TerminalMouseEvent {
-                        action: if *pressed {
+                } => {
+                    let bit = pointer_bit(*button);
+                    let inside = rect.contains(*pos);
+                    if *pressed {
+                        if !inside {
+                            continue;
+                        }
+                        capture.0 |= bit;
+                    } else if !inside && capture.0 & bit == 0 {
+                        continue;
+                    }
+                    if !*pressed {
+                        capture.0 &= !bit;
+                    }
+                    let pos = clamp_to_rect(*pos, rect);
+                    push_mouse(
+                        &mut out,
+                        &geom,
+                        if *pressed {
                             MouseAction::Press
                         } else {
                             MouseAction::Release
                         },
-                        button: Some(btn),
-                        mods: to_key_mods(*modifiers),
-                        x_px: (pos.x - origin.x).max(0.0),
-                        y_px: (pos.y - origin.y).max(0.0),
-                        screen_width_px: sw,
-                        screen_height_px: sh,
-                        cell_width_px: cw,
-                        cell_height_px: ch,
-                        any_button_pressed: any_down,
-                    });
+                        Some(term_button(*button)),
+                        to_key_mods(*modifiers),
+                        pos,
+                        any_down,
+                    );
                 }
-                egui::Event::PointerMoved(pos) if rect.contains(*pos) => {
-                    let held_btn = if i.pointer.primary_down() {
+                egui::Event::PointerMoved(pos) => {
+                    let inside = rect.contains(*pos);
+                    if !inside && capture.0 == 0 {
+                        continue;
+                    }
+                    let held_btn = if i.pointer.primary_down() || capture.0 & 1 != 0 {
                         Some(MouseButton::Left)
-                    } else if i.pointer.secondary_down() {
+                    } else if i.pointer.secondary_down() || capture.0 & 2 != 0 {
                         Some(MouseButton::Right)
-                    } else if i.pointer.middle_down() {
+                    } else if i.pointer.middle_down() || capture.0 & 4 != 0 {
                         Some(MouseButton::Middle)
                     } else {
                         None
                     };
-                    out.push(TerminalMouseEvent {
-                        action: MouseAction::Motion,
-                        button: held_btn,
+                    let pos = clamp_to_rect(*pos, rect);
+                    push_mouse(
+                        &mut out,
+                        &geom,
+                        MouseAction::Motion,
+                        held_btn,
                         mods,
-                        x_px: (pos.x - origin.x).max(0.0),
-                        y_px: (pos.y - origin.y).max(0.0),
-                        screen_width_px: sw,
-                        screen_height_px: sh,
-                        cell_width_px: cw,
-                        cell_height_px: ch,
-                        any_button_pressed: any_down,
-                    });
+                        pos,
+                        any_down,
+                    );
                 }
                 _ => {}
             }
@@ -511,21 +587,26 @@ fn collect_vt_mouse_events(
                         MouseButton::WheelDown
                     };
                     for _ in 0..ticks.unsigned_abs().min(6) {
-                        out.push(TerminalMouseEvent {
-                            action: MouseAction::Press,
-                            button: Some(btn),
+                        push_mouse(
+                            &mut out,
+                            &geom,
+                            MouseAction::Press,
+                            Some(btn),
                             mods,
-                            x_px: (pos.x - origin.x).max(0.0),
-                            y_px: (pos.y - origin.y).max(0.0),
-                            screen_width_px: sw,
-                            screen_height_px: sh,
-                            cell_width_px: cw,
-                            cell_height_px: ch,
-                            any_button_pressed: any_down,
-                        });
+                            pos,
+                            any_down,
+                        );
                     }
                 }
             }
+        }
+    });
+
+    ui.ctx().data_mut(|d| {
+        if capture.0 == 0 {
+            d.remove::<VtButtonCapture>(widget_id);
+        } else {
+            d.insert_temp(widget_id, capture);
         }
     });
 
@@ -791,57 +872,90 @@ fn brighten(c: Color32) -> Color32 {
     )
 }
 
+/// One selectable glyph. ASCII runs are split per column; a wide grapheme
+/// (CJK, emoji) stays one unit covering `span.width` columns.
+struct RowUnit {
+    start: u16,
+    end: u16,
+    text: String,
+}
+
+fn row_units(row: &StyledRow) -> Vec<RowUnit> {
+    let mut units = Vec::new();
+    let mut cur = 0u16;
+    for span in &row.spans {
+        while cur < span.col {
+            units.push(RowUnit {
+                start: cur,
+                end: cur,
+                text: " ".into(),
+            });
+            cur = cur.saturating_add(1);
+        }
+        let width = span.width.max(1);
+        let end = span.col.saturating_add(width).saturating_sub(1);
+        let char_count = span.text.chars().count();
+        if char_count > 0 && span.width as usize == char_count && span.text.is_ascii() {
+            for (i, ch) in span.text.chars().enumerate() {
+                let col = span.col.saturating_add(i as u16);
+                units.push(RowUnit {
+                    start: col,
+                    end: col,
+                    text: ch.to_string(),
+                });
+            }
+        } else if !span.text.is_empty() {
+            units.push(RowUnit {
+                start: span.col,
+                end,
+                text: span.text.clone(),
+            });
+        }
+        cur = span.col.saturating_add(width);
+    }
+    units
+}
+
 fn glyph_at(styled: &StyledScreen, row_idx: u16, col: u16) -> Option<String> {
     let row = styled.rows.get(row_idx as usize)?;
-    for span in &row.spans {
-        if col >= span.col && col < span.col + span.width {
-            let offset = (col - span.col) as usize;
-            return span.text.chars().nth(offset).map(|c| c.to_string());
+    for unit in row_units(row) {
+        if col == unit.start {
+            return Some(unit.text);
+        }
+        if col > unit.start && col <= unit.end {
+            // Spacer column of a wide glyph. The grapheme is anchored at `start`.
+            return None;
         }
     }
     None
 }
 
-fn row_string(styled: &StyledScreen, row_idx: u16) -> String {
-    let Some(row) = styled.rows.get(row_idx as usize) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    let mut cur_col = 0u16;
-    for span in &row.spans {
-        while cur_col < span.col {
-            out.push(' ');
-            cur_col += 1;
-        }
-        out.push_str(&span.text);
-        cur_col = span.col + span.width;
-    }
-    out
-}
-
 fn word_bounds_at(styled: &StyledScreen, row_idx: u16, col: u16) -> (u16, u16) {
-    let line = row_string(styled, row_idx);
-    let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() {
+    let Some(row) = styled.rows.get(row_idx as usize) else {
         return (col, col);
-    }
-    let idx = (col as usize).min(chars.len().saturating_sub(1));
-    let is_word = |c: char| !c.is_whitespace();
-    if !is_word(chars[idx]) {
+    };
+    let units = row_units(row);
+    let Some(idx) = units.iter().position(|u| col >= u.start && col <= u.end) else {
+        return (col, col);
+    };
+    let is_word = |u: &RowUnit| u.text.chars().next().is_some_and(|c| !c.is_whitespace());
+    if !is_word(&units[idx]) {
         return (col, col);
     }
     let mut start = idx;
-    while start > 0 && is_word(chars[start - 1]) {
+    while start > 0 && is_word(&units[start - 1]) {
         start -= 1;
     }
     let mut end = idx;
-    while end + 1 < chars.len() && is_word(chars[end + 1]) {
+    while end + 1 < units.len() && is_word(&units[end + 1]) {
         end += 1;
     }
-    (start as u16, end as u16)
+    (units[start].start, units[end].end)
 }
 
 /// Extract selected text cleanly from `StyledScreen` (joining soft-wrapped rows without newlines).
+/// Column indexes are display columns. A wide grapheme is copied whole when any of its columns
+/// is inside the selection.
 pub fn extract_selected_text(styled: &StyledScreen, plain: &str, sel: SelectionRange) -> String {
     if styled.rows.is_empty() {
         return plain.to_string();
@@ -852,18 +966,16 @@ pub fn extract_selected_text(styled: &StyledScreen, plain: &str, sel: SelectionR
         let Some(row) = styled.rows.get(r as usize) else {
             continue;
         };
-        let line = row_string(styled, r);
-        let chars: Vec<char> = line.chars().collect();
-        let start = if r == r0 { c0 as usize } else { 0 };
-        let end = if r == r1 {
-            (c1 as usize + 1).min(chars.len())
-        } else {
-            chars.len()
-        };
-        if start < chars.len() && start < end {
-            let slice: String = chars[start..end].iter().collect();
-            out.push_str(slice.trim_end());
+        let sel_start = if r == r0 { c0 } else { 0 };
+        let sel_end = if r == r1 { c1 } else { u16::MAX };
+        let mut line = String::new();
+        for unit in row_units(row) {
+            if unit.end < sel_start || unit.start > sel_end {
+                continue;
+            }
+            line.push_str(&unit.text);
         }
+        out.push_str(line.trim_end());
         if r < r1 && !row.wrapped {
             out.push('\n');
         }
@@ -874,6 +986,7 @@ pub fn extract_selected_text(styled: &StyledScreen, plain: &str, sel: SelectionR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefs::ThemeId;
     use aibterm_core::{StyledRow, StyledSpan};
 
     #[test]
@@ -912,6 +1025,201 @@ mod tests {
             dragging: false,
         };
         assert_eq!(extract_selected_text(&styled, "", sel), "elloworl");
+    }
+
+    fn wide_row() -> StyledScreen {
+        StyledScreen {
+            rows: vec![StyledRow {
+                spans: vec![
+                    StyledSpan {
+                        col: 0,
+                        width: 2,
+                        text: "字".into(),
+                        fg: None,
+                        bg: None,
+                        flags: 0,
+                    },
+                    StyledSpan {
+                        col: 2,
+                        width: 5,
+                        text: "hello".into(),
+                        fg: None,
+                        bg: None,
+                        flags: 0,
+                    },
+                ],
+                wrapped: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wide_char_selection_uses_display_columns() {
+        let styled = wide_row();
+        let whole = SelectionRange {
+            session_id: SessionId::new(),
+            anchor: (0, 0),
+            head: (1, 0),
+            dragging: false,
+        };
+        assert_eq!(extract_selected_text(&styled, "", whole), "字");
+
+        let letters = SelectionRange {
+            session_id: SessionId::new(),
+            anchor: (2, 0),
+            head: (4, 0),
+            dragging: false,
+        };
+        assert_eq!(extract_selected_text(&styled, "", letters), "hel");
+
+        // The spacer column of 字 still copies the grapheme once, plus the next letter.
+        let overlap = SelectionRange {
+            session_id: SessionId::new(),
+            anchor: (1, 0),
+            head: (2, 0),
+            dragging: false,
+        };
+        assert_eq!(extract_selected_text(&styled, "", overlap), "字h");
+    }
+
+    #[test]
+    fn wide_char_glyph_and_word_bounds_follow_columns() {
+        let styled = wide_row();
+        assert_eq!(glyph_at(&styled, 0, 0).as_deref(), Some("字"));
+        assert_eq!(glyph_at(&styled, 0, 1), None);
+        assert_eq!(glyph_at(&styled, 0, 3).as_deref(), Some("e"));
+        assert_eq!(word_bounds_at(&styled, 0, 4), (0, 6));
+        assert_eq!(word_bounds_at(&styled, 0, 1), (0, 6));
+    }
+
+    #[test]
+    fn mouse_release_outside_pane_is_forwarded() {
+        let screen = mouse_screen();
+        let ctx = egui::Context::default();
+        let theme = ThemePalette::for_id(ThemeId::default());
+        let mut accum = 0.0f32;
+        let press = run_pane(
+            &ctx,
+            &screen,
+            &theme,
+            &mut accum,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(40.0, 40.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(40.0, 40.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            press.iter().any(|e| e.action == MouseAction::Press),
+            "press inside the pane was dropped: {press:?}"
+        );
+
+        let release = run_pane(
+            &ctx,
+            &screen,
+            &theme,
+            &mut accum,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(4000.0, 4000.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(4000.0, 4000.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let up = release
+            .iter()
+            .find(|e| e.action == MouseAction::Release)
+            .unwrap_or_else(|| panic!("release outside the pane was dropped: {release:?}"));
+        assert!(
+            up.x_px < 2000.0,
+            "release was not clamped to the pane: {up:?}"
+        );
+    }
+
+    #[test]
+    fn mouse_release_outside_without_press_is_ignored() {
+        let screen = mouse_screen();
+        let ctx = egui::Context::default();
+        let theme = ThemePalette::for_id(ThemeId::default());
+        let mut accum = 0.0f32;
+        let events = run_pane(
+            &ctx,
+            &screen,
+            &theme,
+            &mut accum,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(4000.0, 4000.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            events.iter().all(|e| e.action != MouseAction::Release),
+            "spurious release: {events:?}"
+        );
+    }
+
+    fn mouse_screen() -> crate::rpc::PaneScreen {
+        crate::rpc::PaneScreen {
+            text: String::new(),
+            cols: 80,
+            rows: 24,
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_visible: true,
+            styled: aibterm_core::StyledScreen {
+                mouse_tracking: true,
+                ..Default::default()
+            },
+            generation: 1,
+        }
+    }
+
+    fn run_pane(
+        ctx: &egui::Context,
+        screen: &crate::rpc::PaneScreen,
+        theme: &ThemePalette,
+        accum: &mut f32,
+        events: Vec<egui::Event>,
+    ) -> Vec<TerminalMouseEvent> {
+        let mut found = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = paint_terminal_pane(
+                    ui,
+                    TerminalPaintParams {
+                        session_id: SessionId::new(),
+                        focus_id: Some(ui.id().with("mouse-release")),
+                        screen,
+                        alive: true,
+                        focused: true,
+                        has_selection: false,
+                        selection: None,
+                        cursor_style: crate::prefs::CursorStyle::default(),
+                        blink_hz: 1.0,
+                        font_size: 14.0,
+                        theme,
+                        scroll_accum: accum,
+                    },
+                );
+                found = out.mouse_events;
+            });
+        });
+        found
     }
 }
 

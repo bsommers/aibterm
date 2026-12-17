@@ -36,7 +36,7 @@ Decisions (user, 2026-12-01): plan lives here; **Windows crash survival is a lat
 7. Merge Unix/TCP handlers; remove poisoning `unwrap()` on the screen lock; check `v`.
 8. Tests: path traversal, oversized line, two-daemon race, corrupt checkpoint, auth failure.
 
-### Phase 0b — Code-review fixes (small, GUI/daemon)
+### Phase 0b — Code-review fixes (small, GUI/daemon) — DONE (2026-12-14)
 Splitter drag never resizes; paste sent 2–3×; stale OSC 52 overwrites clipboard on attach; selection/copy wrong after wide chars; Ctrl chords wrong on non-QWERTY; GUI Restart loses harness and layout slot; stack `active` index after pane removal; mouse release outside pane; TUI `unshifted_codepoint`; command-bar Ctrl-C on Linux/Windows; AltGr on Windows; `exec_sibling` exit codes.
 
 ### Phase 1 — Kill the storm (~4 days) — DONE except as noted (2026-12-02)

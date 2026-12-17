@@ -842,7 +842,7 @@ fn map_crossterm_key(code: KeyCode, mods: KeyModifiers) -> Option<TerminalKeyEve
             (
                 tk,
                 send_utf8.then(|| c.to_string()),
-                Some(c.to_ascii_lowercase()),
+                Some(unshifted_ascii(c)),
             )
         }
         _ => return None,
@@ -856,6 +856,35 @@ fn map_crossterm_key(code: KeyCode, mods: KeyModifiers) -> Option<TerminalKeyEve
         unshifted_codepoint: unshifted,
         option_as_alt: true,
     })
+}
+
+/// US-layout base character for a shifted crossterm `KeyCode::Char`.
+/// Crossterm reports the produced glyph (`:`), not the physical key (`;`).
+fn unshifted_ascii(c: char) -> char {
+    match c {
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        '~' => '`',
+        other => other.to_ascii_lowercase(),
+    }
 }
 
 fn char_to_term_key(c: char) -> Option<TermKey> {
@@ -922,5 +951,17 @@ mod palette_tests {
         assert_eq!(m.len(), 1);
         assert!(m[0].2 == PalAction::Daemon(DaemonOp::Restart));
         assert!(palette_matches("zzzz").is_empty());
+    }
+
+    #[test]
+    fn shifted_punctuation_reports_the_unshifted_key() {
+        let ev = map_crossterm_key(KeyCode::Char(':'), KeyModifiers::SHIFT).unwrap();
+        assert_eq!(ev.key, TermKey::Semicolon);
+        assert_eq!(ev.utf8.as_deref(), Some(":"));
+        assert_eq!(ev.unshifted_codepoint, Some(';'));
+
+        let letter = map_crossterm_key(KeyCode::Char('C'), KeyModifiers::SHIFT).unwrap();
+        assert_eq!(letter.unshifted_codepoint, Some('c'));
+        assert_eq!(letter.utf8.as_deref(), Some("C"));
     }
 }

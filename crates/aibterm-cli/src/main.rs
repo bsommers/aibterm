@@ -296,11 +296,7 @@ async fn main() -> Result<()> {
                 Commands::Layout { action } => match action {
                     LayoutCmd::Get => Command::LayoutGet,
                     LayoutCmd::Auto { mode } => Command::LayoutAuto {
-                        mode: match mode.as_str() {
-                            "stack" => AutoLayoutMode::Stack,
-                            "grid" => AutoLayoutMode::Grid,
-                            _ => AutoLayoutMode::Tile,
-                        },
+                        mode: AutoLayoutMode::parse(&mode)?,
                     },
                     LayoutCmd::Save { name } => Command::LayoutSave { name },
                     LayoutCmd::Load { name } => Command::LayoutLoad { name },
@@ -346,11 +342,7 @@ async fn main() -> Result<()> {
                     },
                     HarnessCmd::Signal { id, signal } => Command::HarnessSignal {
                         id: id.parse().map_err(|e| anyhow::anyhow!("{e}"))?,
-                        signal: match signal.as_str() {
-                            "pause" => HarnessSignal::Pause,
-                            "resume" => HarnessSignal::Resume,
-                            _ => HarnessSignal::Restart,
-                        },
+                        signal: HarnessSignal::parse(&signal)?,
                     },
                 },
                 _ => unreachable!(),
@@ -400,10 +392,22 @@ fn resolve_sibling_bin(name: &str) -> Result<PathBuf> {
 fn exec_sibling(name: &str) -> Result<()> {
     let bin = resolve_sibling_bin(name)?;
     let status = std::process::Command::new(&bin).status()?;
+    match failure_exit_code(status) {
+        Ok(None) => Ok(()),
+        Ok(Some(code)) => std::process::exit(code),
+        Err(e) => bail!("{name} ({}) {e}", bin.display()),
+    }
+}
+
+/// `Ok(None)` — child succeeded. `Ok(Some(code))` — caller should exit with
+/// that status so `aibterm gui` / `aibterm tui` do not collapse every failure to 1.
+fn failure_exit_code(status: std::process::ExitStatus) -> Result<Option<i32>> {
     if status.success() {
-        Ok(())
+        Ok(None)
+    } else if let Some(code) = status.code() {
+        Ok(Some(code))
     } else {
-        bail!("{name} ({}) exited with {status}", bin.display());
+        bail!("exited with {status}")
     }
 }
 
@@ -646,4 +650,23 @@ async fn confirm_if_sessions(opts: &ConnectOpts, yes: bool, verb: &str) -> Resul
         bail!("cancelled");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_failure_keeps_the_child_exit_code() {
+        let failed = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .unwrap();
+        assert_eq!(failure_exit_code(failed).unwrap(), Some(7));
+        let ok = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .status()
+            .unwrap();
+        assert_eq!(failure_exit_code(ok).unwrap(), None);
+    }
 }

@@ -90,10 +90,13 @@ pub fn collect_from_events(
                 };
 
                 let mut utf8 = None;
+                // Windows AltGr arrives as Ctrl+Alt plus a Text event. Treat that as
+                // text, not a chord. A Ctrl+Alt key with no Text stays a chord.
+                let altgr = is_altgr(*modifiers);
                 let allow_text = *pressed
-                    && !modifiers.ctrl
-                    && !(option_as_alt && modifiers.alt)
-                    && is_printable_key(term_key);
+                    && (!modifiers.ctrl || altgr)
+                    && !(option_as_alt && modifiers.alt && !altgr)
+                    && (is_printable_key(term_key) || altgr);
                 if allow_text {
                     for (t_idx, cand) in events.iter().enumerate().skip(idx) {
                         if text_consumed[t_idx] {
@@ -112,6 +115,13 @@ pub fn collect_from_events(
                     }
                 }
 
+                if altgr {
+                    if let Some(text) = utf8 {
+                        out.push(TerminalInputItem::Text(text));
+                        continue;
+                    }
+                }
+
                 out.push(TerminalInputItem::Key(TerminalKeyEvent {
                     key: term_key,
                     action,
@@ -125,9 +135,10 @@ pub fn collect_from_events(
         }
     }
 
-    let suppress_loose_text = frame_modifiers.ctrl
+    let frame_altgr = is_altgr(frame_modifiers);
+    let suppress_loose_text = (frame_modifiers.ctrl && !frame_altgr)
         || gui_shortcut_mod(frame_modifiers)
-        || (option_as_alt && frame_modifiers.alt);
+        || (option_as_alt && frame_modifiers.alt && !frame_altgr);
     if !suppress_loose_text {
         for (idx, ev) in events.iter().enumerate() {
             if !text_consumed[idx] {
@@ -141,6 +152,10 @@ pub fn collect_from_events(
     }
 
     out
+}
+
+fn is_altgr(m: Modifiers) -> bool {
+    m.ctrl && m.alt
 }
 
 fn is_valid_utf8_text(t: &str) -> bool {
@@ -400,6 +415,93 @@ mod tests {
                 assert!(ev.mods.shift);
                 assert_eq!(ev.utf8.as_deref(), Some(":"));
                 assert_eq!(ev.unshifted_codepoint, Some(';'));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn altgr_text_is_inserted_not_a_ctrl_chord() {
+        let mods = Modifiers {
+            ctrl: true,
+            alt: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let items = collect_from_events(
+            &[
+                egui::Event::Key {
+                    key: Key::Q,
+                    physical_key: Some(Key::Q),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                },
+                egui::Event::Text("@".into()),
+            ],
+            mods,
+            false,
+            false,
+        );
+        assert_eq!(items, vec![TerminalInputItem::Text("@".into())]);
+    }
+
+    #[test]
+    fn ctrl_alt_without_text_stays_a_chord() {
+        let mods = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let items = collect_from_events(
+            &[egui::Event::Key {
+                key: Key::A,
+                physical_key: Some(Key::A),
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+            mods,
+            false,
+            false,
+        );
+        match &items[0] {
+            TerminalInputItem::Key(ev) => {
+                assert!(ev.mods.ctrl && ev.mods.alt);
+                assert!(ev.utf8.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ctrl_c_does_not_emit_text() {
+        let mods = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let items = collect_from_events(
+            &[
+                egui::Event::Key {
+                    key: Key::C,
+                    physical_key: Some(Key::C),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                },
+                egui::Event::Text("c".into()),
+            ],
+            mods,
+            false,
+            true,
+        );
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            TerminalInputItem::Key(ev) => {
+                assert_eq!(ev.key, TermKey::C);
+                assert!(ev.mods.ctrl);
+                assert!(ev.utf8.is_none());
             }
             other => panic!("unexpected {other:?}"),
         }
