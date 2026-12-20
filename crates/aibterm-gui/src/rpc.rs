@@ -9,7 +9,7 @@ use aibterm_core::{
 };
 use eframe::egui;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -30,7 +30,7 @@ pub struct RpcSnapshot {
     pub connected: bool,
     pub connect_error: Option<String>,
     pub sessions: Vec<SessionInfo>,
-    pub screens: HashMap<SessionId, PaneScreen>,
+    pub screens: HashMap<SessionId, Arc<PaneScreen>>,
     pub layout: LayoutSpec,
     pub harnesses: Vec<HarnessListEntry>,
     pub checkpoints: Vec<CheckpointInfo>,
@@ -132,6 +132,10 @@ pub struct RpcHandle {
     pub state: Arc<Mutex<RpcSnapshot>>,
 }
 
+fn lock_snap(state: &Mutex<RpcSnapshot>) -> MutexGuard<'_, RpcSnapshot> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl RpcHandle {
     pub fn start(ctx: egui::Context) -> Self {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -149,12 +153,20 @@ impl RpcHandle {
     }
 
     pub fn snapshot(&self) -> RpcSnapshot {
-        self.state.lock().unwrap().clone()
+        lock_snap(&self.state).clone()
     }
 
     pub fn take_last_created(&self) -> Option<SessionId> {
-        self.state.lock().unwrap().last_created_session.take()
+        lock_snap(&self.state).last_created_session.take()
     }
+}
+
+fn next_retry_delay(
+    backoff: &mut aibterm_client::Backoff,
+    busy: Option<aibterm_client::Busy>,
+) -> Duration {
+    busy.map(|b| backoff.busy_delay(b))
+        .unwrap_or_else(|| backoff.next_delay())
 }
 
 async fn worker(
@@ -162,27 +174,32 @@ async fn worker(
     mut rx: UnboundedReceiver<RpcReq>,
     state: Arc<Mutex<RpcSnapshot>>,
 ) {
-    let mut client = try_connect_inner(&state).await;
+    let mut backoff = aibterm_client::Backoff::interactive();
+    let mut next_connect = Instant::now();
+    let mut client = match try_connect_inner(&state).await {
+        Ok(c) => Some(c),
+        Err(busy) => {
+            next_connect = Instant::now() + next_retry_delay(&mut backoff, busy);
+            None
+        }
+    };
     if client.is_some() {
         sync_metadata(&mut client, &state).await;
         sync_screens(&mut client, &state).await;
     }
-    {
-        let mut g = state.lock().unwrap();
-        g.initial_check_done = true;
-    }
+    lock_snap(&state).initial_check_done = true;
     ctx.request_repaint();
 
     let mut last_meta = Instant::now();
-    let mut backoff = aibterm_client::Backoff::interactive();
-    let mut next_connect = Instant::now();
     let mut was_connected = client.is_some();
     // Consecutive polls with no change: poll fast while things move, slow when idle.
     let mut idle: u32 = 0;
 
     loop {
         let delay = if client.is_none() {
-            Duration::from_millis(250)
+            next_connect
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(50))
         } else {
             match idle {
                 0..=40 => Duration::from_millis(35),
@@ -218,15 +235,19 @@ async fn worker(
                         next_connect = Instant::now() + backoff.next_delay();
                     }
                     if Instant::now() >= next_connect {
-                        client = try_connect_inner(&state).await;
-                        if client.is_some() {
-                            backoff.reset();
-                            was_connected = true;
-                            idle = 0;
-                            sync_metadata(&mut client, &state).await;
-                            sync_screens(&mut client, &state).await;
-                        } else {
-                            next_connect = Instant::now() + backoff.next_delay();
+                        match try_connect_inner(&state).await {
+                            Ok(c) => {
+                                client = Some(c);
+                                backoff.reset();
+                                was_connected = true;
+                                idle = 0;
+                                sync_metadata(&mut client, &state).await;
+                                sync_screens(&mut client, &state).await;
+                            }
+                            Err(busy) => {
+                                next_connect =
+                                    Instant::now() + next_retry_delay(&mut backoff, busy);
+                            }
                         }
                         ctx.request_repaint();
                     }
@@ -252,7 +273,9 @@ async fn worker(
     }
 }
 
-async fn try_connect_inner(state: &Arc<Mutex<RpcSnapshot>>) -> Option<Client> {
+async fn try_connect_inner(
+    state: &Arc<Mutex<RpcSnapshot>>,
+) -> std::result::Result<Client, Option<aibterm_client::Busy>> {
     let attempt = async {
         let mut c = Client::connect(ConnectOpts::default()).await?;
         c.hello("gui").await?;
@@ -260,18 +283,23 @@ async fn try_connect_inner(state: &Arc<Mutex<RpcSnapshot>>) -> Option<Client> {
     };
     match attempt.await {
         Ok(c) => {
-            let mut g = state.lock().unwrap();
+            let mut g = lock_snap(state);
             g.connected = true;
             g.connect_error = None;
             g.status = "connected".into();
-            Some(c)
+            Ok(c)
         }
         Err(e) => {
-            let mut g = state.lock().unwrap();
+            let busy = e.downcast_ref::<aibterm_client::Busy>().copied();
+            let mut g = lock_snap(state);
             g.connected = false;
             g.connect_error = Some(e.to_string());
-            g.status = "offline".into();
-            None
+            g.status = if busy.is_some() {
+                "daemon busy — backing off".into()
+            } else {
+                "offline".into()
+            };
+            Err(busy)
         }
     }
 }
@@ -281,11 +309,19 @@ async fn call_client(
     state: &Arc<Mutex<RpcSnapshot>>,
     cmd: Command,
 ) -> Option<CommandResult> {
-    let c = client.as_mut()?;
+    let Some(c) = client.as_mut() else {
+        lock_snap(state).status = "offline — request skipped (reconnecting…)".into();
+        return None;
+    };
     match c.call(cmd).await {
-        Ok(res) => Some(res),
+        Ok(res) => {
+            if let CommandResult::Error { ref message } = res {
+                lock_snap(state).status = format!("error: {message}");
+            }
+            Some(res)
+        }
         Err(e) => {
-            let mut g = state.lock().unwrap();
+            let mut g = lock_snap(state);
             g.connected = false;
             g.connect_error = Some(e.to_string());
             g.status = format!("disconnected: {e}");
@@ -300,7 +336,7 @@ async fn sync_metadata(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapsho
     if let Some(CommandResult::SessionList { sessions }) =
         call_client(client, state, Command::SessionList).await
     {
-        let mut g = state.lock().unwrap();
+        let mut g = lock_snap(state);
         if g.sessions != sessions {
             changed = true;
             g.sessions = sessions;
@@ -311,18 +347,18 @@ async fn sync_metadata(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapsho
     if let Some(CommandResult::Layout(layout)) =
         call_client(client, state, Command::LayoutGet).await
     {
-        let mut g = state.lock().unwrap();
+        let mut g = lock_snap(state);
         if g.layout != layout {
             g.layout = layout;
             changed = true;
         }
     }
-    let need_harnesses = state.lock().unwrap().harnesses.is_empty();
+    let need_harnesses = lock_snap(state).harnesses.is_empty();
     if need_harnesses {
         if let Some(CommandResult::HarnessList { harnesses }) =
             call_client(client, state, Command::HarnessList).await
         {
-            state.lock().unwrap().harnesses = harnesses;
+            lock_snap(state).harnesses = harnesses;
             changed = true;
         }
     }
@@ -332,7 +368,7 @@ async fn sync_metadata(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapsho
 async fn sync_screens(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapshot>>) -> bool {
     // One batched round trip; unchanged sessions come back as tiny `Unchanged` slots.
     let reads: Vec<ScreenRead> = {
-        let g = state.lock().unwrap();
+        let g = lock_snap(state);
         g.sessions
             .iter()
             .map(|s| ScreenRead {
@@ -351,7 +387,7 @@ async fn sync_screens(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapshot
         return false;
     };
     let mut changed = false;
-    let mut g = state.lock().unwrap();
+    let mut g = lock_snap(state);
     for it in items {
         match it {
             ScreenSlot::Screen {
@@ -368,7 +404,7 @@ async fn sync_screens(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapshot
                 changed = true;
                 g.screens.insert(
                     id,
-                    PaneScreen {
+                    Arc::new(PaneScreen {
                         text,
                         cols,
                         rows,
@@ -377,7 +413,7 @@ async fn sync_screens(client: &mut Option<Client>, state: &Arc<Mutex<RpcSnapshot
                         cursor_visible,
                         styled: styled.unwrap_or_default(),
                         generation,
-                    },
+                    }),
                 );
             }
             ScreenSlot::Gone { id } => {
@@ -397,7 +433,7 @@ async fn handle_req(
 ) {
     match req {
         RpcReq::Connect => {
-            *client = try_connect_inner(state).await;
+            *client = try_connect_inner(state).await.ok();
             if client.is_some() {
                 sync_metadata(client, state).await;
                 sync_screens(client, state).await;
@@ -405,18 +441,18 @@ async fn handle_req(
         }
         RpcReq::StartDaemon => {
             let opts = ConnectOpts::default();
-            state.lock().unwrap().status = "starting daemon…".into();
+            lock_snap(state).status = "starting daemon…".into();
             match aibterm_client::daemon::start(&opts, None, Duration::from_secs(8)).await {
                 Ok(pid) => {
-                    *client = try_connect_inner(state).await;
-                    state.lock().unwrap().status = format!("daemon started (pid {pid})");
+                    *client = try_connect_inner(state).await.ok();
+                    lock_snap(state).status = format!("daemon started (pid {pid})");
                     if client.is_some() {
                         sync_metadata(client, state).await;
                         sync_screens(client, state).await;
                     }
                 }
                 Err(e) => {
-                    let mut g = state.lock().unwrap();
+                    let mut g = lock_snap(state);
                     g.connect_error = Some(e.to_string());
                     g.status = "daemon start failed".into();
                 }
@@ -425,10 +461,10 @@ async fn handle_req(
         RpcReq::StopDaemon => {
             let opts = ConnectOpts::default();
             *client = None; // release our own connection first
-            state.lock().unwrap().status = "stopping daemon…".into();
+            lock_snap(state).status = "stopping daemon…".into();
             let res = aibterm_client::daemon::stop(&opts, Duration::from_secs(8)).await;
-            *client = try_connect_inner(state).await;
-            let mut g = state.lock().unwrap();
+            *client = try_connect_inner(state).await.ok();
+            let mut g = lock_snap(state);
             g.status = match res {
                 Ok(Some(_)) => "daemon stopped".into(),
                 Ok(None) => "daemon was not running".into(),
@@ -438,10 +474,10 @@ async fn handle_req(
         RpcReq::RestartDaemon => {
             let opts = ConnectOpts::default();
             *client = None;
-            state.lock().unwrap().status = "restarting daemon…".into();
+            lock_snap(state).status = "restarting daemon…".into();
             let res = aibterm_client::daemon::restart(&opts, None, Duration::from_secs(8)).await;
-            *client = try_connect_inner(state).await;
-            state.lock().unwrap().status = match &res {
+            *client = try_connect_inner(state).await.ok();
+            lock_snap(state).status = match &res {
                 Ok((_, pid)) => format!("daemon restarted (pid {pid})"),
                 Err(e) => format!("daemon restart failed: {e}"),
             };
@@ -468,7 +504,7 @@ async fn handle_req(
             )
             .await
             {
-                state.lock().unwrap().last_created_session = Some(info.id);
+                lock_snap(state).last_created_session = Some(info.id);
                 sync_metadata(client, state).await;
                 *fast_poll = true;
             }
@@ -482,7 +518,7 @@ async fn handle_req(
         } => {
             let mut base_layout = match call_client(client, state, Command::LayoutGet).await {
                 Some(CommandResult::Layout(l)) => l,
-                _ => state.lock().unwrap().layout.clone(),
+                _ => lock_snap(state).layout.clone(),
             };
             if let Some(CommandResult::Session(info)) = call_client(
                 client,
@@ -497,9 +533,7 @@ async fn handle_req(
             .await
             {
                 if !base_layout.split_session(target, dir, info.id) {
-                    let ids: Vec<SessionId> = state
-                        .lock()
-                        .unwrap()
+                    let ids: Vec<SessionId> = lock_snap(state)
                         .sessions
                         .iter()
                         .map(|s| s.id)
@@ -516,7 +550,7 @@ async fn handle_req(
                     },
                 )
                 .await;
-                state.lock().unwrap().last_created_session = Some(info.id);
+                lock_snap(state).last_created_session = Some(info.id);
                 sync_metadata(client, state).await;
                 *fast_poll = true;
             }
@@ -539,7 +573,7 @@ async fn handle_req(
             )
             .await
             {
-                state.lock().unwrap().last_created_session = Some(info.id);
+                lock_snap(state).last_created_session = Some(info.id);
                 sync_metadata(client, state).await;
                 *fast_poll = true;
             }
@@ -601,8 +635,12 @@ async fn handle_req(
             sync_metadata(client, state).await;
         }
         RpcReq::LayoutSave { name } => {
-            let _ = call_client(client, state, Command::LayoutSave { name }).await;
-            state.lock().unwrap().status = "layout saved".into();
+            if matches!(
+                call_client(client, state, Command::LayoutSave { name }).await,
+                Some(CommandResult::Layout(_))
+            ) {
+                lock_snap(state).status = "layout saved".into();
+            }
         }
         RpcReq::LayoutLoad { name } => {
             let _ = call_client(client, state, Command::LayoutLoad { name }).await;
@@ -620,12 +658,11 @@ async fn handle_req(
             )
             .await
             {
-                state.lock().unwrap().status =
-                    format!("checkpoint {} saved", &cp.id.to_string()[..8]);
+                lock_snap(state).status = format!("checkpoint {} saved", &cp.id.to_string()[..8]);
                 if let Some(CommandResult::CheckpointList { checkpoints }) =
                     call_client(client, state, Command::CheckpointList { session_id: None }).await
                 {
-                    state.lock().unwrap().checkpoints = checkpoints;
+                    lock_snap(state).checkpoints = checkpoints;
                 }
             }
         }
@@ -633,14 +670,14 @@ async fn handle_req(
             if let Some(CommandResult::CheckpointList { checkpoints }) =
                 call_client(client, state, Command::CheckpointList { session_id: None }).await
             {
-                state.lock().unwrap().checkpoints = checkpoints;
+                lock_snap(state).checkpoints = checkpoints;
             }
         }
         RpcReq::CheckpointRestore { checkpoint_id } => {
             if let Some(CommandResult::Session(info)) =
                 call_client(client, state, Command::CheckpointRestore { checkpoint_id }).await
             {
-                state.lock().unwrap().last_created_session = Some(info.id);
+                lock_snap(state).last_created_session = Some(info.id);
                 sync_metadata(client, state).await;
                 *fast_poll = true;
             }
@@ -651,7 +688,7 @@ async fn handle_req(
             cols,
             rows,
         } => {
-            match call_client(
+            if let Some(CommandResult::Session(info)) = call_client(
                 client,
                 state,
                 Command::HarnessSpawn {
@@ -666,28 +703,26 @@ async fn handle_req(
             )
             .await
             {
-                Some(CommandResult::Session(info)) => {
-                    state.lock().unwrap().last_created_session = Some(info.id);
-                    sync_metadata(client, state).await;
-                    *fast_poll = true;
-                }
-                Some(CommandResult::Error { message }) => {
-                    state.lock().unwrap().status = message;
-                }
-                _ => {}
+                lock_snap(state).last_created_session = Some(info.id);
+                sync_metadata(client, state).await;
+                *fast_poll = true;
             }
         }
         RpcReq::DropPaths { session_id, paths } => {
             let n = paths.len();
-            let _ = call_client(
-                client,
-                state,
-                Command::Ui {
-                    action: aibterm_core::UiAction::DropPaths { session_id, paths },
-                },
-            )
-            .await;
-            state.lock().unwrap().status = format!("dropped {n} path(s)");
+            if matches!(
+                call_client(
+                    client,
+                    state,
+                    Command::Ui {
+                        action: aibterm_core::UiAction::DropPaths { session_id, paths },
+                    },
+                )
+                .await,
+                Some(CommandResult::UiAck { .. })
+            ) {
+                lock_snap(state).status = format!("dropped {n} path(s)");
+            }
             *fast_poll = true;
         }
     }

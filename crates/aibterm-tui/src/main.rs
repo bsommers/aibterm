@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{self, Stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct App {
     client: Client,
@@ -32,6 +32,12 @@ struct App {
     palette: Option<Palette>,
     /// Last screen text per session with its generation (for `since_generation`).
     cache: std::collections::HashMap<SessionId, (u64, String)>,
+    /// Current terminal dimensions (cols, rows).
+    term_size: (u16, u16),
+    /// Last sent size per session so `SessionResize` only fires on change.
+    last_sizes: std::collections::HashMap<SessionId, (u16, u16)>,
+    /// Timestamp of the last `SessionList` poll.
+    last_session_list: Instant,
 }
 
 #[derive(Default)]
@@ -176,9 +182,17 @@ impl App {
             },
             DaemonOp::Restart => match daemon::restart(&opts, None, t).await {
                 Ok((_, pid)) => {
-                    self.client = Client::connect(ConnectOpts::default()).await?;
+                    self.client = Client::connect_retry_as(
+                        ConnectOpts::default(),
+                        Duration::from_secs(5),
+                        "tui",
+                    )
+                    .await?;
                     self.focus = 0;
+                    self.cache.clear();
+                    self.last_sizes.clear();
                     self.refresh().await?;
+                    self.sync_sizes().await?;
                     self.status = format!("daemon restarted (pid {pid})");
                     Ok(false)
                 }
@@ -194,7 +208,8 @@ impl App {
 #[tokio::main]
 async fn main() -> Result<()> {
     let opts = ConnectOpts::default();
-    let client = Client::connect(opts).await?;
+    let client = Client::connect_retry_as(opts, Duration::from_secs(5), "tui").await?;
+    let term_size = crossterm::terminal::size().unwrap_or((80, 24));
     let mut app = App {
         client,
         sessions: vec![],
@@ -207,8 +222,12 @@ async fn main() -> Result<()> {
         palette: None,
         cache: Default::default(),
         confirm: None,
+        term_size,
+        last_sizes: Default::default(),
+        last_session_list: Instant::now(),
     };
     app.refresh().await?;
+    app.sync_sizes().await?;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -231,6 +250,7 @@ async fn main() -> Result<()> {
 fn is_connection_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<std::io::Error>().is_some()
+            || c.downcast_ref::<aibterm_client::Busy>().is_some()
             || c.to_string().contains("daemon closed connection")
     })
 }
@@ -476,8 +496,15 @@ async fn run_loop_inner(
                     }
                     _ => {}
                 },
+                Event::Resize(w, h) => {
+                    app.term_size = (w, h);
+                    app.sync_sizes().await?;
+                }
                 _ => {}
             }
+        }
+        if app.last_session_list.elapsed() >= Duration::from_secs(2) {
+            app.refresh_session_list().await?;
         }
         app.refresh_screens().await?;
     }
@@ -485,7 +512,9 @@ async fn run_loop_inner(
 }
 
 impl App {
-    async fn refresh(&mut self) -> Result<()> {
+    async fn refresh_session_list(&mut self) -> Result<bool> {
+        self.last_session_list = Instant::now();
+        let prev_ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
         match self.client.call(Command::SessionList).await? {
             CommandResult::SessionList { sessions } => {
                 self.sessions = sessions;
@@ -493,11 +522,52 @@ impl App {
                     self.focus = self.sessions.len().saturating_sub(1);
                 }
                 self.screens.resize(self.sessions.len(), String::new());
+                self.cache
+                    .retain(|id, _| self.sessions.iter().any(|s| s.id == *id));
+                self.last_sizes
+                    .retain(|id, _| self.sessions.iter().any(|s| s.id == *id));
             }
             CommandResult::Error { message } => self.status = message,
             _ => {}
         }
+        let next_ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
+        let changed = prev_ids != next_ids;
+        if changed {
+            self.sync_sizes().await?;
+        }
+        Ok(changed)
+    }
+
+    async fn refresh(&mut self) -> Result<()> {
+        let _ = self.refresh_session_list().await?;
         self.refresh_screens().await
+    }
+
+    async fn sync_sizes(&mut self) -> Result<()> {
+        let ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
+        self.last_sizes.retain(|id, _| ids.contains(id));
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let area = Rect::new(0, 0, self.term_size.0, self.term_size.1);
+        let rects = pane_rects(area, ids.len());
+        for (id, rect) in ids.into_iter().zip(rects) {
+            let (cols, rows) = inner_grid_size(rect);
+            if self.last_sizes.get(&id) != Some(&(cols, rows)) {
+                let _ = self
+                    .client
+                    .call(Command::SessionResize {
+                        id,
+                        cols,
+                        rows,
+                        cell_width_px: 0,
+                        cell_height_px: 0,
+                    })
+                    .await?;
+                self.last_sizes.insert(id, (cols, rows));
+            }
+        }
+        Ok(())
     }
 
     /// One batched round trip; sessions whose generation is unchanged cost almost nothing.
@@ -566,16 +636,27 @@ impl App {
             if opts.tcp.is_none() {
                 let _ = aibterm_client::daemon::ensure(&opts, Duration::from_secs(3)).await;
             }
-            if let Ok(mut c) = Client::connect(opts).await {
-                if c.hello("tui").await.is_ok() {
+            let connect_res = async {
+                let mut c = Client::connect(opts).await?;
+                c.hello("tui").await?;
+                anyhow::Ok(c)
+            }
+            .await;
+            let wait = match connect_res {
+                Ok(c) => {
                     self.client = c;
                     self.cache.clear();
+                    self.last_sizes.clear();
                     self.refresh().await?;
+                    self.sync_sizes().await?;
                     self.status = "reconnected".into();
                     return Ok(false);
                 }
-            }
-            let wait = backoff.next_delay();
+                Err(e) => match e.downcast_ref::<aibterm_client::Busy>() {
+                    Some(b) => backoff.busy_delay(*b),
+                    None => backoff.next_delay(),
+                },
+            };
             if event::poll(wait)? {
                 if let Event::Key(k) = event::read()? {
                     if k.kind == KeyEventKind::Press
@@ -592,12 +673,19 @@ impl App {
 
     async fn create_session(&mut self) -> Result<()> {
         let cwd = std::env::current_dir()?.display().to_string();
+        let next_count = self.sessions.len() + 1;
+        let area = Rect::new(0, 0, self.term_size.0, self.term_size.1);
+        let (cols, rows) = pane_rects(area, next_count)
+            .last()
+            .copied()
+            .map(inner_grid_size)
+            .unwrap_or((80, 24));
         match self
             .client
             .call(Command::SessionCreate {
                 cwd,
-                cols: 80,
-                rows: 24,
+                cols,
+                rows,
                 shell: None,
             })
             .await?
@@ -605,6 +693,7 @@ impl App {
             CommandResult::Session(info) => {
                 self.status = format!("created {}", info.id);
                 self.refresh().await?;
+                self.sync_sizes().await?;
             }
             CommandResult::Error { message } => self.status = message,
             _ => {}
@@ -635,9 +724,33 @@ impl App {
         if let Some(s) = self.sessions.get(self.focus).cloned() {
             let _ = self.client.call(Command::SessionKill { id: s.id }).await?;
             self.refresh().await?;
+            self.sync_sizes().await?;
         }
         Ok(())
     }
+}
+
+fn pane_rects(area: Rect, n: usize) -> Vec<Rect> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(area);
+    let constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Ratio(1, n as u32)).collect();
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(chunks[0])
+        .to_vec()
+}
+
+fn inner_grid_size(rect: Rect) -> (u16, u16) {
+    (
+        rect.width.saturating_sub(2).max(1),
+        rect.height.saturating_sub(2).max(1),
+    )
 }
 
 fn ui(f: &mut Frame, app: &App) {
@@ -651,12 +764,7 @@ fn ui(f: &mut Frame, app: &App) {
             .block(Block::default().borders(Borders::ALL).title("aibterm"));
         f.render_widget(p, chunks[0]);
     } else {
-        let n = app.sessions.len();
-        let constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Ratio(1, n as u32)).collect();
-        let panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(constraints)
-            .split(chunks[0]);
+        let panes = pane_rects(f.area(), app.sessions.len());
         for (i, area) in panes.iter().enumerate() {
             let title = app
                 .sessions
@@ -963,5 +1071,24 @@ mod palette_tests {
         let letter = map_crossterm_key(KeyCode::Char('C'), KeyModifiers::SHIFT).unwrap();
         assert_eq!(letter.unshifted_codepoint, Some('c'));
         assert_eq!(letter.utf8.as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn is_connection_error_matches_busy() {
+        let busy_err: anyhow::Error = aibterm_client::Busy { retry_ms: 500 }.into();
+        assert!(is_connection_error(&busy_err));
+        let other_err = anyhow::anyhow!("unrelated error");
+        assert!(!is_connection_error(&other_err));
+    }
+
+    #[test]
+    fn pane_rects_splits_horizontally_and_inner_size_strips_borders() {
+        let area = Rect::new(0, 0, 100, 30);
+        assert!(pane_rects(area, 0).is_empty());
+        let two = pane_rects(area, 2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].width + two[1].width, 100);
+        assert_eq!(two[0].height, 29);
+        assert_eq!(inner_grid_size(two[0]), (48, 27));
     }
 }

@@ -81,12 +81,20 @@ impl Client {
             Stream::Unix(s)
         };
         let (r, w) = stream.split().await;
-        Ok(Self {
-            reader: BufReader::new(r),
-            writer: w,
-            auth: opts.auth_token,
+        Ok(Self::from_io(r, w, opts.auth_token))
+    }
+
+    pub fn from_io(
+        reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        auth: Option<String>,
+    ) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            auth,
             io_timeout: DEFAULT_IO_TIMEOUT,
-        })
+        }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -237,12 +245,21 @@ impl Backoff {
 
 impl Client {
     /// Connect, retrying with jittered exponential backoff until `deadline` elapses.
-    pub async fn connect_retry(opts: ConnectOpts, deadline: std::time::Duration) -> Result<Self> {
+    pub async fn connect_retry(opts: ConnectOpts, deadline: Duration) -> Result<Self> {
+        Self::connect_retry_as(opts, deadline, "client").await
+    }
+
+    /// Connect and identify as `client`, retrying with jittered backoff until `deadline` elapses.
+    pub async fn connect_retry_as(
+        opts: ConnectOpts,
+        deadline: Duration,
+        client: &str,
+    ) -> Result<Self> {
         let start = std::time::Instant::now();
         let mut backoff = Backoff::interactive();
         loop {
             let err = match Self::connect(opts.clone()).await {
-                Ok(mut c) => match c.hello("client").await {
+                Ok(mut c) => match c.hello(client).await {
                     Ok(_) => return Ok(c),
                     Err(e) => e,
                 },

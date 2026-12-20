@@ -15,6 +15,7 @@ use eframe::egui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 pub enum PaneAction {
     Focus(SessionId),
@@ -30,7 +31,7 @@ pub enum PaneAction {
 pub struct LayoutRenderParams<'a> {
     pub layout: &'a LayoutSpec,
     pub sessions: &'a [SessionInfo],
-    pub screens: &'a HashMap<SessionId, PaneScreen>,
+    pub screens: &'a HashMap<SessionId, Arc<PaneScreen>>,
     pub focused: Option<SessionId>,
     pub term_focus_id: egui::Id,
     pub selection: Option<SelectionRange>,
@@ -235,7 +236,12 @@ fn render_single_pane(
     let alive = info.map(|s| s.alive).unwrap_or(true);
     let focused = params.focused == Some(id);
     let bell_flash = params.bell_flashes.contains(&id);
-    let screen = params.screens.get(&id).cloned().unwrap_or_default();
+    let empty_screen = PaneScreen::default();
+    let screen: &PaneScreen = params
+        .screens
+        .get(&id)
+        .map(Arc::as_ref)
+        .unwrap_or(&empty_screen);
 
     let border_stroke = if bell_flash {
         Stroke::new(2.0, params.theme.warn)
@@ -354,7 +360,7 @@ fn render_single_pane(
                             TerminalPaintParams {
                                 session_id: id,
                                 focus_id: focused.then_some(params.term_focus_id),
-                                screen: &screen,
+                                screen,
                                 alive,
                                 focused,
                                 has_selection,

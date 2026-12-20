@@ -343,7 +343,6 @@ fn worker_loop(
         }
     };
 
-    let mut rf = Refresher::new();
     loop {
         if cancelled.load(Ordering::Relaxed) {
             let _ = pty.kill();
@@ -352,24 +351,13 @@ fn worker_loop(
             }
             return;
         }
-        let wait = if rf.text_dirty {
-            Duration::from_millis(40)
-        } else {
-            Duration::from_millis(200)
-        };
-        match rx.recv_timeout(wait) {
+        match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(msg) => {
-                if !handle_msg(
-                    msg, &mut pty, &mut vt, &rx, &screen, &mut rf, &cancelled, &pty_gate,
-                ) {
+                if !handle_msg(msg, &mut pty, &mut vt, &rx, &screen, &cancelled, &pty_gate) {
                     return;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                if rf.text_dirty {
-                    // Output paused: flush the throttled text so readers see the final state.
-                    refresh_screen(&mut vt, &screen, &mut rf, true);
-                }
                 if !pty.alive() {
                     if let Ok(mut g) = screen.lock() {
                         g.alive = false;
@@ -384,14 +372,12 @@ fn worker_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_msg(
     msg: WorkerMsg,
     pty: &mut PtySession,
     vt: &mut VtEmulator,
     rx: &Receiver<WorkerMsg>,
     screen: &Arc<Mutex<SharedScreen>>,
-    rf: &mut Refresher,
     cancelled: &AtomicBool,
     pty_gate: &(Mutex<usize>, Condvar),
 ) -> bool {
@@ -424,16 +410,16 @@ fn handle_msg(
             if !reply.is_empty() {
                 let _ = pty.write_all(&reply);
             }
-            refresh_screen(vt, screen, rf, false);
+            refresh_screen(vt, screen);
             if let Some(next_msg) = deferred {
-                return handle_msg(next_msg, pty, vt, rx, screen, rf, cancelled, pty_gate);
+                return handle_msg(next_msg, pty, vt, rx, screen, cancelled, pty_gate);
             }
             true
         }
         WorkerMsg::Write(data) => {
             if !vt.is_viewport_active() {
                 vt.scroll_viewport(ScrollAction::Bottom);
-                refresh_screen(vt, screen, rf, false);
+                refresh_screen(vt, screen);
             }
             let _ = pty.write_all(&data);
             true
@@ -441,7 +427,7 @@ fn handle_msg(
         WorkerMsg::Key(ev) => {
             if ev.action != KeyAction::Release && !vt.is_viewport_active() {
                 vt.scroll_viewport(ScrollAction::Bottom);
-                refresh_screen(vt, screen, rf, false);
+                refresh_screen(vt, screen);
             }
             if let Ok(bytes) = vt.encode_key(&ev) {
                 if !bytes.is_empty() {
@@ -461,7 +447,7 @@ fn handle_msg(
         WorkerMsg::Paste(text) => {
             if !vt.is_viewport_active() {
                 vt.scroll_viewport(ScrollAction::Bottom);
-                refresh_screen(vt, screen, rf, false);
+                refresh_screen(vt, screen);
             }
             let bytes = vt.encode_paste(&text);
             if !bytes.is_empty() {
@@ -490,12 +476,12 @@ fn handle_msg(
             if !reply.is_empty() {
                 let _ = pty.write_all(&reply);
             }
-            refresh_screen(vt, screen, rf, false);
+            refresh_screen(vt, screen);
             true
         }
         WorkerMsg::Scroll(action) => {
             vt.scroll_viewport(action);
-            refresh_screen(vt, screen, rf, false);
+            refresh_screen(vt, screen);
             true
         }
         WorkerMsg::Snapshot(resp) => {
@@ -522,45 +508,17 @@ fn handle_msg(
     }
 }
 
-/// Full-scrollback text is expensive to format (ms at 10 MB), so it is rebuilt at most
-/// this often while output is streaming; a trailing flush runs once output pauses.
-const TEXT_MIN_INTERVAL: Duration = Duration::from_millis(100);
-
-struct Refresher {
-    last_text: std::time::Instant,
-    text_dirty: bool,
-}
-
-impl Refresher {
-    fn new() -> Self {
-        Self {
-            last_text: std::time::Instant::now() - TEXT_MIN_INTERVAL,
-            text_dirty: false,
-        }
-    }
-}
-
-fn refresh_screen(
-    vt: &mut VtEmulator,
-    screen: &Arc<Mutex<SharedScreen>>,
-    rf: &mut Refresher,
-    force_text: bool,
-) {
-    let want_text = force_text || rf.last_text.elapsed() >= TEXT_MIN_INTERVAL;
-    let text = if want_text {
-        rf.last_text = std::time::Instant::now();
-        rf.text_dirty = false;
-        Some(vt.screen_text_full().or_else(|_| vt.screen_text()))
-    } else {
-        rf.text_dirty = true;
-        None
-    };
+fn refresh_screen(vt: &mut VtEmulator, screen: &Arc<Mutex<SharedScreen>>) {
     let styled = vt.styled_screen().ok();
+    let text = styled
+        .as_ref()
+        .map(StyledScreen::plain_text)
+        .or_else(|| vt.screen_text().ok());
     let title = vt.current_title();
     let pwd = vt.pwd();
     let cursor = vt.cursor().ok();
     if let Ok(mut g) = screen.lock() {
-        if let Some(Ok(text)) = text {
+        if let Some(text) = text {
             g.text = text;
         }
         if let Some(s) = styled {

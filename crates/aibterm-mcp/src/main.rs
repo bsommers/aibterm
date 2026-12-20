@@ -12,78 +12,104 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Connect lazily-tolerant: a daemon that is still starting must not kill the bridge.
-    let mut client: Option<Client> = connect(Duration::from_secs(10)).await.ok();
-    let stdin = BufReader::new(tokio::io::stdin());
-    let mut lines = stdin.lines();
-    let mut stdout = tokio::io::stdout();
+    serve_io(tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+async fn serve_io<R, W>(r: R, mut w: W) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut client: Option<Client> = None;
+    let mut lines = BufReader::new(r).lines();
 
     while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
+        if let Some(resp) = handle_request_line(&line, &mut client).await {
+            write_json(&mut w, &resp).await?;
         }
-        let req: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                write_json(
-                    &mut stdout,
-                    &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}}),
-                )
-                .await?;
-                continue;
-            }
-        };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or(json!({}));
-
-        let resp = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "aibterm", "version": VERSION }
-                }
-            }),
-            "notifications/initialized" | "initialized" => continue,
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": tool_defs() }
-            }),
-            "tools/call" => {
-                let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match call_tool(&mut client, name, args).await {
-                    Ok(text) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }]
-                        }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32000, "message": e.to_string() }
-                    }),
-                }
-            }
-            "ping" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {other}") }
-            }),
-        };
-        write_json(&mut stdout, &resp).await?;
     }
     Ok(())
 }
 
-async fn write_json(out: &mut tokio::io::Stdout, v: &Value) -> Result<()> {
+async fn handle_request_line(line: &str, client: &mut Option<Client>) -> Option<Value> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": e.to_string() }
+            }));
+        }
+    };
+    let Some(id) = req.get("id").cloned() else {
+        // JSON-RPC 2.0 notifications carry no `id` and must receive no response.
+        return None;
+    };
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    if matches!(method, "notifications/initialized" | "initialized") {
+        return None;
+    }
+    let params = req.get("params").cloned().unwrap_or(json!({}));
+
+    let resp = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "aibterm", "version": VERSION }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "tools": tool_defs() }
+        }),
+        "tools/call" => {
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match call_tool(client, name, args).await {
+                Ok(out) if out.is_error => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": out.text }],
+                        "isError": true
+                    }
+                }),
+                Ok(out) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": out.text }]
+                    }
+                }),
+                Err(e) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": e.to_string() }],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") }
+        }),
+    };
+    Some(resp)
+}
+
+async fn write_json<W: tokio::io::AsyncWrite + Unpin>(out: &mut W, v: &Value) -> Result<()> {
     let mut s = serde_json::to_string(v)?;
     s.push('\n');
     out.write_all(s.as_bytes()).await?;
@@ -91,36 +117,151 @@ async fn write_json(out: &mut tokio::io::Stdout, v: &Value) -> Result<()> {
     Ok(())
 }
 
-fn tool_defs() -> Vec<Value> {
-    [
-        ("daemon_status", "Daemon status"),
-        ("help", "aibterm help text"),
-        ("session_create", "Create a shell session"),
-        ("session_list", "List sessions"),
-        ("session_screen", "Read session screen text"),
-        ("session_write", "Write text to a session PTY"),
-        ("session_kill", "Kill a session"),
-        ("layout_auto", "Auto layout: tile|stack|grid"),
-        ("layout_save", "Save named layout"),
-        ("layout_load", "Load named layout"),
-        ("checkpoint_create", "Checkpoint a session"),
-        ("checkpoint_list", "List checkpoints"),
-        ("checkpoint_restore", "Restore a checkpoint"),
-        ("mailbox_send", "Send mailbox message"),
-        ("mailbox_recv", "Receive mailbox message"),
-        ("harness_spawn", "Spawn an AI harness"),
-        ("harness_signal", "pause|resume|restart harness"),
-        ("harness_list", "List harness adapters"),
-    ]
-    .into_iter()
-    .map(|(name, desc)| {
-        json!({
-            "name": name,
-            "description": desc,
-            "inputSchema": { "type": "object", "properties": {} }
-        })
+fn tool_def(name: &str, desc: &str, properties: Value, required: &[&str]) -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties
+    });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    json!({
+        "name": name,
+        "description": desc,
+        "inputSchema": schema
     })
-    .collect()
+}
+
+fn tool_defs() -> Vec<Value> {
+    vec![
+        tool_def("daemon_status", "Daemon status", json!({}), &[]),
+        tool_def("help", "aibterm help text", json!({}), &[]),
+        tool_def(
+            "session_create",
+            "Create a shell session",
+            json!({
+                "cwd": { "type": "string", "description": "Working directory for the shell" },
+                "cols": { "type": "integer", "minimum": 1, "description": "Initial columns (default 80)" },
+                "rows": { "type": "integer", "minimum": 1, "description": "Initial rows (default 24)" },
+                "shell": { "type": "string", "description": "Shell binary path override" }
+            }),
+            &[],
+        ),
+        tool_def("session_list", "List sessions", json!({}), &[]),
+        tool_def(
+            "session_screen",
+            "Read session screen text",
+            json!({
+                "id": { "type": "string", "description": "Session UUID" }
+            }),
+            &["id"],
+        ),
+        tool_def(
+            "session_write",
+            "Write text to a session PTY",
+            json!({
+                "id": { "type": "string", "description": "Session UUID" },
+                "data": { "type": "string", "description": "UTF-8 text to write to PTY stdin" }
+            }),
+            &["id", "data"],
+        ),
+        tool_def(
+            "session_kill",
+            "Kill a session",
+            json!({
+                "id": { "type": "string", "description": "Session UUID" }
+            }),
+            &["id"],
+        ),
+        tool_def("layout_get", "Get current pane layout", json!({}), &[]),
+        tool_def(
+            "layout_auto",
+            "Auto layout: tile|stack|grid",
+            json!({
+                "mode": { "type": "string", "enum": ["tile", "stack", "grid"], "description": "Layout mode (default tile)" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "layout_save",
+            "Save named layout",
+            json!({
+                "name": { "type": "string", "description": "Layout name (default \"default\")" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "layout_load",
+            "Load named layout",
+            json!({
+                "name": { "type": "string", "description": "Layout name (default \"default\")" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "checkpoint_create",
+            "Checkpoint a session",
+            json!({
+                "session_id": { "type": "string", "description": "Session UUID" },
+                "label": { "type": "string", "description": "Human-readable label (default \"mcp\")" }
+            }),
+            &["session_id"],
+        ),
+        tool_def(
+            "checkpoint_list",
+            "List checkpoints",
+            json!({
+                "session_id": { "type": "string", "description": "Optional session UUID filter" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "checkpoint_restore",
+            "Restore a checkpoint",
+            json!({
+                "id": { "type": "string", "description": "Checkpoint UUID" }
+            }),
+            &["id"],
+        ),
+        tool_def(
+            "mailbox_send",
+            "Send mailbox message",
+            json!({
+                "to": { "type": "string", "description": "Recipient agent address (default \"broadcast\")" },
+                "subject": { "type": "string", "description": "Message subject" },
+                "body": { "type": "string", "description": "Message body" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "mailbox_recv",
+            "Receive mailbox message",
+            json!({
+                "agent": { "type": "string", "description": "Recipient agent address (default \"broadcast\")" },
+                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Long-poll duration in ms (0..500, default 200)" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "harness_spawn",
+            "Spawn an AI harness",
+            json!({
+                "kind": { "type": "string", "enum": ["shell", "cursor-agent", "claude", "opencode"], "description": "Harness kind (default \"shell\")" },
+                "cwd": { "type": "string", "description": "Working directory for the harness" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "harness_signal",
+            "pause|resume|restart harness",
+            json!({
+                "id": { "type": "string", "description": "Session UUID" },
+                "signal": { "type": "string", "enum": ["pause", "resume", "restart"], "description": "Signal to send (default \"restart\")" }
+            }),
+            &["id"],
+        ),
+        tool_def("harness_list", "List harness adapters", json!({}), &[]),
+    ]
 }
 
 async fn connect(deadline: Duration) -> Result<Client> {
@@ -129,7 +270,7 @@ async fn connect(deadline: Duration) -> Result<Client> {
         // Single-flight daemon start; harmless if one is already up.
         let _ = aibterm_client::daemon::ensure(&opts, deadline.min(Duration::from_secs(5))).await;
     }
-    Client::connect_retry(opts, deadline).await
+    Client::connect_retry_as(opts, deadline, "mcp").await
 }
 
 fn is_connection_error(e: &anyhow::Error) -> bool {
@@ -148,14 +289,20 @@ fn is_idempotent(name: &str) -> bool {
             | "help"
             | "session_list"
             | "session_screen"
+            | "layout_get"
             | "checkpoint_list"
             | "harness_list"
     )
 }
 
+struct ToolOutput {
+    text: String,
+    is_error: bool,
+}
+
 /// Run a tool, transparently reconnecting if the daemon restarted. Mutating tools are
 /// never replayed (the first attempt may have been applied); the next call just works.
-async fn call_tool(client: &mut Option<Client>, name: &str, args: Value) -> Result<String> {
+async fn call_tool(client: &mut Option<Client>, name: &str, args: Value) -> Result<ToolOutput> {
     if client.is_none() {
         *client = Some(connect(Duration::from_secs(10)).await?);
     }
@@ -165,16 +312,28 @@ async fn call_tool(client: &mut Option<Client>, name: &str, args: Value) -> Resu
             *client = connect(Duration::from_secs(10)).await.ok();
             if is_idempotent(name) {
                 if let Some(c) = client.as_mut() {
-                    return dispatch_tool(c, name, args).await;
+                    match dispatch_tool(c, name, args).await {
+                        Ok(out) => return Ok(out),
+                        Err(retry_err) => {
+                            if is_connection_error(&retry_err) {
+                                *client = None;
+                            }
+                            return Err(retry_err);
+                        }
+                    }
                 }
             }
-            Err(e.context("daemon connection lost; reconnected for the next call"))
+            if client.is_none() {
+                Err(e.context("daemon connection lost; reconnect failed"))
+            } else {
+                Err(e.context("daemon connection lost; reconnected for the next call"))
+            }
         }
         other => other,
     }
 }
 
-async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<String> {
+async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<ToolOutput> {
     let cmd = match name {
         "daemon_status" => Command::DaemonStatus,
         "help" => Command::Help,
@@ -208,6 +367,7 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<S
         "session_kill" => Command::SessionKill {
             id: parse_id(args.get("id"))?,
         },
+        "layout_get" => Command::LayoutGet,
         "layout_auto" => Command::LayoutAuto {
             mode: AutoLayoutMode::parse(
                 args.get("mode").and_then(|v| v.as_str()).unwrap_or("tile"),
@@ -280,7 +440,12 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<S
                     .unwrap_or("broadcast")
                     .to_string(),
             ),
-            wait_ms: Some(200),
+            wait_ms: Some(
+                args.get("wait_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(200)
+                    .min(500),
+            ),
         },
         "harness_spawn" => Command::HarnessSpawn {
             kind: HarnessKind::parse(args.get("kind").and_then(|v| v.as_str()).unwrap_or("shell")),
@@ -304,7 +469,11 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<S
         other => anyhow::bail!("unknown tool: {other}"),
     };
     let result = client.call(cmd).await?;
-    Ok(serde_json::to_string_pretty(&result)?)
+    let is_error = matches!(result, CommandResult::Error { .. });
+    Ok(ToolOutput {
+        text: serde_json::to_string_pretty(&result)?,
+        is_error,
+    })
 }
 
 fn parse_id(v: Option<&Value>) -> Result<SessionId> {
@@ -312,4 +481,112 @@ fn parse_id(v: Option<&Value>) -> Result<SessionId> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("id required"))?;
     Ok(s.parse()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn initialize_and_tools_list_work_without_daemon() {
+        let mut client = None;
+        let init = handle_request_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            &mut client,
+        )
+        .await
+        .expect("initialize response");
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["serverInfo"]["name"], "aibterm");
+
+        let list = handle_request_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            &mut client,
+        )
+        .await
+        .expect("tools/list response");
+        let tools = list["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 19);
+        assert!(tools.iter().any(|t| t["name"] == "layout_get"));
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert!(tool["inputSchema"]["properties"].is_object());
+        }
+        let screen = tools
+            .iter()
+            .find(|t| t["name"] == "session_screen")
+            .unwrap();
+        assert_eq!(screen["inputSchema"]["required"], json!(["id"]));
+        let write = tools.iter().find(|t| t["name"] == "session_write").unwrap();
+        assert_eq!(write["inputSchema"]["required"], json!(["id", "data"]));
+    }
+
+    #[tokio::test]
+    async fn notifications_without_id_emit_nothing() {
+        let mut client = None;
+        assert!(handle_request_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#,
+            &mut client,
+        )
+        .await
+        .is_none());
+        assert!(handle_request_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            &mut client,
+        )
+        .await
+        .is_none());
+        assert!(handle_request_line("   ", &mut client).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tool_validation_errors_return_is_error_true() {
+        let (io, _peer) = tokio::io::duplex(256);
+        let (r, w) = tokio::io::split(io);
+        // Unknown tool & invalid enum fail inside dispatch_tool before touching the stream.
+        let mut client = Some(Client::from_io(Box::new(r), Box::new(w), None));
+
+        let unknown = handle_request_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bogus","arguments":{}}}"#,
+            &mut client,
+        )
+        .await
+        .unwrap();
+        assert!(unknown.get("error").is_none());
+        assert_eq!(unknown["result"]["isError"], true);
+        assert!(unknown["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool"));
+
+        let bad_mode = handle_request_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"layout_auto","arguments":{"mode":"tabs"}}}"#,
+            &mut client,
+        )
+        .await
+        .unwrap();
+        assert!(bad_mode.get("error").is_none());
+        assert_eq!(bad_mode["result"]["isError"], true);
+        assert!(bad_mode["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown layout mode"));
+    }
+
+    #[tokio::test]
+    async fn ping_and_unknown_method() {
+        let mut client = None;
+        let ping = handle_request_line(r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#, &mut client)
+            .await
+            .unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        let missing = handle_request_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"resources/list"}"#,
+            &mut client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing["error"]["code"], -32601);
+    }
 }

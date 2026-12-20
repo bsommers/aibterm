@@ -126,6 +126,32 @@ impl Default for StyledScreen {
     }
 }
 
+impl StyledScreen {
+    /// Render the visible viewport rows into plain text, preserving column gaps
+    /// and trimming trailing spaces per line.
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let mut line = String::new();
+            let mut cur_col: u16 = 0;
+            for span in &row.spans {
+                if span.col > cur_col {
+                    for _ in 0..(span.col - cur_col) {
+                        line.push(' ');
+                    }
+                }
+                line.push_str(&span.text);
+                cur_col = span.col.saturating_add(span.width);
+            }
+            out.push_str(line.trim_end_matches(' '));
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TermKey {
@@ -713,5 +739,56 @@ mod tests {
             HarnessSignal::Restart
         );
         assert!(HarnessSignal::parse("kill").is_err());
+    }
+
+    #[test]
+    fn styled_screen_plain_text_preserves_columns_and_rows() {
+        let screen = StyledScreen {
+            rows: vec![
+                StyledRow {
+                    spans: vec![
+                        StyledSpan {
+                            col: 0,
+                            width: 2,
+                            text: "hi".into(),
+                            fg: None,
+                            bg: None,
+                            flags: 0,
+                        },
+                        StyledSpan {
+                            col: 5,
+                            width: 2,
+                            text: "字".into(),
+                            fg: None,
+                            bg: None,
+                            flags: 0,
+                        },
+                        StyledSpan {
+                            col: 7,
+                            width: 1,
+                            text: "!".into(),
+                            fg: None,
+                            bg: None,
+                            flags: 0,
+                        },
+                    ],
+                    wrapped: false,
+                },
+                StyledRow::default(),
+                StyledRow {
+                    spans: vec![StyledSpan {
+                        col: 2,
+                        width: 4,
+                        text: "next".into(),
+                        fg: None,
+                        bg: None,
+                        flags: 0,
+                    }],
+                    wrapped: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(screen.plain_text(), "hi   字!\n\n  next");
     }
 }
