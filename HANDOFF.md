@@ -1,8 +1,12 @@
+---
+status: IN PROGRESS — needs resume
+next: `./scripts/verify.sh --quick`
+---
 # HANDOFF — aibterm (2026-12-23)
 
 **Audience:** continuing or reviewing agent  
 **Repo:** `/Users/bill/src/terminals/aibterm`  
-**Branch:** `main` (tracking `origin/main`)  
+**Branch:** `main` (HEAD `b8f4bc6`, tracking `origin/main`)  
 **Push rule:** Run `./scripts/ci-local.sh` locally before pushing; do not push unless asked.
 
 ---
