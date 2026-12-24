@@ -53,6 +53,9 @@ cargo run -p aibterm-daemon
 | `AIBTERM_SOCK` | Unix socket path |
 | `AIBTERM_TCP` | Client TCP address (`127.0.0.1:7422`) |
 | `AIBTERM_TOKEN` | TCP auth token |
+| `AIBTERM_LOG_FILE` | Daemon rotating log file path (default `~/.aibterm/aibtermd.log`) |
+| `AIBTERM_LOG_FORMAT` | Daemon log file format: `json` (default) or `text` |
+| `AIBTERM_NO_RESTORE` | Set to `true`/`1` to skip restoring `sessions.json` on startup |
 | `RUST_LOG` | Tracing filter for daemon |
 
 ## CLI reference
@@ -60,10 +63,12 @@ cargo run -p aibterm-daemon
 ```text
 aibterm help | guide | init [--force] | doctor
 aibterm status
+aibterm health [--json]
 aibterm daemon start [--listen ADDR]
 aibterm daemon status                  # exit 1 when not running
 aibterm daemon stop [-y]               # graceful; running sessions end (prompts unless -y / non-tty needs -y)
 aibterm daemon restart [--listen ADDR] [-y]   # stop + start; keeps previous --listen unless overridden
+aibterm daemon service print|install|uninstall|status [--platform launchd|systemd]
 aibterm session create [--cwd PATH] [--cols N] [--rows N] [--shell BIN]
 aibterm session list
 aibterm session screen <id>

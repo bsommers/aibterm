@@ -47,10 +47,12 @@ flowchart LR
 
 Tree of Split | Pane | Stack persisted as JSON under `~/.aibterm/layouts/`. Auto modes: **Tile**, **Stack**, **Grid**.
 
-## Checkpoint & mailbox
+## Checkpoint, journal, logging & mailbox
 
+- **Session journal (`sessions.json`):** structural mutations (create, kill, layout changes, harness spawn/restart, checkpoint restore, drag) and graceful shutdown atomically persist active sessions (stable `SessionId`, `cwd`/`pwd`, `argv`, allowlisted env, `cols`×`rows`, `AgentMeta`) and `LayoutSpec` as `0o600` JSON under `~/.aibterm/sessions.json`. On startup (unless `--no-restore` / `AIBTERM_NO_RESTORE`), `aibtermd` restores all sessions with their original IDs and reconciles the layout. Corrupt or unsupported-schema journals warn and are skipped cleanly.
+- **Structured logging:** `aibtermd` writes rotating `0o600` structured logs (JSON lines by default, configurable via `--log-format text`) to `~/.aibterm/aibtermd.log` alongside stderr output. `aibterm health [--json]` (and MCP `daemon_health`) reports protocol, session liveness, restored count, connection usage, journal status, and log path.
 - Checkpoints store `schema_version`, VT snapshot (base64), screen text, cwd/argv, allowlisted env (secrets excluded), cols/rows, and `AgentMeta` as atomic `0o600` JSON files under `~/.aibterm/checkpoints/` (`list` skips corrupt files and unsupported schema versions).
-- Restore respawns the recorded process in `cwd` with the saved `cols`×`rows`, allowlisted env, and `AgentMeta` harness metadata, and adds the new session to the active layout. (VT snapshot replay and per-harness resume recipes are planned in [PLAN-resilience.md](PLAN-resilience.md) Phase 3.)
+- Restore respawns the recorded process in `cwd` with the saved `cols`×`rows`, allowlisted env, and `AgentMeta` metadata, and adds the new session to the active layout. (VT snapshot replay and per-harness resume recipes are planned in [PLAN-resilience.md](PLAN-resilience.md) Phase 3.)
 - Mailbox is a durable per-agent FIFO under `~/.aibterm/mail/` that reloads persisted messages on daemon startup and wakes `wait_ms` callers via `Notify`.
 
 ## Harnesses

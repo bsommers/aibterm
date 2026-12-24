@@ -13,7 +13,22 @@ aibterm daemon stop [-y]                      # graceful; prompts if sessions ac
 aibterm daemon restart [--listen ADDR] [-y]   # stop + start; keeps previous --listen unless overridden
 ```
 
-You can also run `aibtermd` directly in the foreground (`Ctrl-C` / `SIGTERM` removes the socket cleanly; a single-instance `flock` prevents a second daemon from hijacking a live socket). Sessions currently end when the daemon stops.
+You can also run `aibtermd` directly in the foreground (`Ctrl-C` / `SIGTERM` removes the socket cleanly; a single-instance `flock` prevents a second daemon from hijacking a live socket).
+
+## Persistence & user service
+
+- **Session journal:** `aibtermd` atomically writes `~/.aibterm/sessions.json` (`0o600`) after session and layout changes and on graceful shutdown, preserving `SessionId`, `cwd`/`pwd`, `argv`, allowlisted env, `cols`×`rows`, `AgentMeta`, and `LayoutSpec`. On restart (including after `SIGKILL`), sessions and layout are automatically restored with the same IDs (pass `--no-restore` or set `AIBTERM_NO_RESTORE=1` to start empty).
+- **Log file:** Structured rotating logs (JSON lines by default, 10 MiB rotation to `.1`, mode `0o600`) are written to `~/.aibterm/aibtermd.log`. Override with `--log-file` / `AIBTERM_LOG_FILE`, `--log-format json|text` / `AIBTERM_LOG_FORMAT`, or `--no-log-file`.
+- **Service units:**
+
+```bash
+aibterm daemon service print [--platform launchd|systemd]
+aibterm daemon service install [--load]
+aibterm daemon service status
+aibterm daemon service uninstall [--unload]
+```
+
+Generates a `launchd` LaunchAgent (`KeepAlive` on non-zero exit) on macOS or a `systemd --user` unit (`Restart=on-failure`) on Linux.
 
 Data directory: `~/.aibterm` (`0o700`, override with `AIBTERM_HOME`). Connections above `AIBTERM_MAX_CONNECTIONS` receive `Busy { retry_ms }` so clients back off and retry instead of hanging.
 
@@ -29,10 +44,11 @@ aibterm session kill <id>
 
 Screen output comes from `ghostty-vt` (plain viewport text by default; styled screens and `since_generation` / `ScreensRead` batching are used by TUI and GUI).
 
-## Status
+## Status & health
 
 ```bash
 aibterm status
+aibterm health [--json]
 ```
 
-Returns version, pid, socket path, optional TCP listen, session count, uptime.
+`status` returns version, pid, socket path, optional TCP listen, session count, and uptime. `health` adds protocol version, round-trip latency, alive/exited/restored session counts, active/max connections, journal health, and log file path (exits `1` when unreachable or degraded).

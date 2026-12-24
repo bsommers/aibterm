@@ -1,8 +1,8 @@
 //! Per-session PTY + VT worker thread.
 
 use aibterm_core::{
-    HarnessKind, KeyAction, ScreenMode, ScreenSlot, ScrollAction, SessionId, SessionInfo,
-    StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
+    AgentMeta, HarnessKind, KeyAction, ScreenMode, ScreenSlot, ScrollAction, SessionId,
+    SessionInfo, StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
 };
 use aibterm_pty::PtySession;
 use aibterm_vt::VtEmulator;
@@ -57,7 +57,7 @@ pub struct Session {
     pub cwd: String,
     pub cols: u16,
     pub rows: u16,
-    pub harness: Option<HarnessKind>,
+    pub agent_meta: AgentMeta,
     pub created_at: String,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -78,7 +78,34 @@ impl Session {
         env: &[(String, String)],
         harness: Option<HarnessKind>,
     ) -> anyhow::Result<Self> {
-        let id = SessionId::new();
+        Self::spawn_with_id(
+            SessionId::new(),
+            cwd,
+            program,
+            args,
+            cols,
+            rows,
+            env,
+            AgentMeta {
+                harness,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_id(
+        id: SessionId,
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        env: &[(String, String)],
+        agent_meta: AgentMeta,
+        created_at: Option<String>,
+    ) -> anyhow::Result<Self> {
         let pty = PtySession::spawn(cwd, program, args, cols, rows, env)?;
         let argv = pty.argv.clone();
         let cwd_s = pty.cwd.clone();
@@ -161,8 +188,8 @@ impl Session {
             cwd: cwd_s,
             cols,
             rows,
-            harness,
-            created_at: Utc::now().to_rfc3339(),
+            agent_meta,
+            created_at: created_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
             argv,
             env: env.to_vec(),
             screen,
@@ -171,6 +198,25 @@ impl Session {
             pty_gate,
             join: Some(join),
         })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.screen.lock().unwrap_or_else(|e| e.into_inner()).alive
+    }
+
+    pub fn to_journal_record(&self) -> crate::journal::SessionRecord {
+        let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
+        crate::journal::SessionRecord {
+            id: self.id,
+            cwd: self.cwd.clone(),
+            pwd: g.pwd.clone(),
+            argv: self.argv.clone(),
+            env: crate::checkpoint::scrub_env(self.env.clone()),
+            cols: g.cols,
+            rows: g.rows,
+            agent_meta: self.agent_meta.clone(),
+            created_at: self.created_at.clone(),
+        }
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -183,7 +229,7 @@ impl Session {
             cols: g.cols,
             rows: g.rows,
             alive: g.alive,
-            harness: self.harness.clone(),
+            harness: self.agent_meta.harness.clone(),
             created_at: self.created_at.clone(),
         }
     }

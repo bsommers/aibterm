@@ -5,6 +5,11 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Phase 2 persistence & ops (Milestone 4):**
+  - `sessions.json` crash-safe session & layout journal (`0o600`, `schema_version`, allowlisted env, monotonic serialized writes) with automatic restore-all on daemon startup preserving `SessionId`, `LayoutSpec`, and `AgentMeta` (`--no-restore` / `AIBTERM_NO_RESTORE` opt-out)
+  - `aibterm daemon service print|install|uninstall|status` for `launchd` (`KeepAlive` on non-zero exit) and `systemd --user` (`Restart=on-failure`) units
+  - `aibterm health [--json]`, `Command::DaemonHealth` / `DaemonHealth` (`healthy` field), and MCP `daemon_health` tool (20 total MCP tools)
+  - Rotating `0o600` structured daemon log file (`~/.aibterm/aibtermd.log`, JSON lines by default or `text`, 10 MiB rotation to `.1`)
 - **Phase 0 hardening:** layout/checkpoint name validation, request/payload/connection caps, single-instance `flock`, atomic `0o600`/`0o700` writes, constant-time token comparison, checkpoint `schema_version`, SIGTERM/SIGINT socket cleanup, protocol version check
 - **Phase 1 storm control:** `Hello` handshake, `since_generation` / `ScreenUnchanged`, batched `ScreensRead`, `Busy { retry_ms }` load shedding, `Backoff` + auto-reconnect across GUI/TUI/MCP, throttled scrollback text
 - **Daemon lifecycle & palettes:** `aibterm daemon start|stop|restart|status`, GUI `Daemon` menu & command palette, TUI `Ctrl-b : / p` command palette and `Ctrl-b R/X`

@@ -135,6 +135,12 @@ fn tool_def(name: &str, desc: &str, properties: Value, required: &[&str]) -> Val
 fn tool_defs() -> Vec<Value> {
     vec![
         tool_def("daemon_status", "Daemon status", json!({}), &[]),
+        tool_def(
+            "daemon_health",
+            "Daemon health, session liveness, journal & log status",
+            json!({}),
+            &[],
+        ),
         tool_def("help", "aibterm help text", json!({}), &[]),
         tool_def(
             "session_create",
@@ -286,6 +292,7 @@ fn is_idempotent(name: &str) -> bool {
     matches!(
         name,
         "daemon_status"
+            | "daemon_health"
             | "help"
             | "session_list"
             | "session_screen"
@@ -336,6 +343,7 @@ async fn call_tool(client: &mut Option<Client>, name: &str, args: Value) -> Resu
 async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<ToolOutput> {
     let cmd = match name {
         "daemon_status" => Command::DaemonStatus,
+        "daemon_health" => Command::DaemonHealth,
         "help" => Command::Help,
         "session_create" => Command::SessionCreate {
             cwd: args
@@ -506,8 +514,9 @@ mod tests {
         .await
         .expect("tools/list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
         assert!(tools.iter().any(|t| t["name"] == "layout_get"));
+        assert!(tools.iter().any(|t| t["name"] == "daemon_health"));
         for tool in tools {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(tool["inputSchema"]["properties"].is_object());
@@ -615,7 +624,7 @@ mod tests {
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "aibterm");
         assert_eq!(lines[1]["id"], 2);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 19);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 20);
         assert_eq!(lines[2]["error"]["code"], -32700);
         assert_eq!(lines[3]["id"], 3);
         assert_eq!(lines[3]["result"], json!({}));
@@ -640,7 +649,26 @@ mod tests {
                         session_count: 0,
                         uptime_secs: 5,
                     }),
-                    (2, Command::LayoutGet) => CommandResult::Layout(LayoutSpec::default()),
+                    (2, Command::DaemonHealth) => CommandResult::DaemonHealth(DaemonHealth {
+                        healthy: true,
+                        version: VERSION.into(),
+                        protocol: PROTOCOL_VERSION,
+                        pid: 42,
+                        uptime_secs: 5,
+                        socket: "/tmp/mock.sock".into(),
+                        tcp_listen: None,
+                        sessions_total: 1,
+                        sessions_alive: 1,
+                        sessions_exited: 0,
+                        restored_sessions: 0,
+                        connections_active: 1,
+                        connections_limit: 256,
+                        journal_path: "/tmp/sessions.json".into(),
+                        journal_ok: true,
+                        journal_error: None,
+                        log_file: Some("/tmp/aibtermd.log".into()),
+                    }),
+                    (3, Command::LayoutGet) => CommandResult::Layout(LayoutSpec::default()),
                     _ => CommandResult::Error {
                         message: "denied".into(),
                     },
@@ -648,7 +676,7 @@ mod tests {
                 let resp = Response::ok(req.id, result);
                 sw.write_all(&encode_line(&resp).unwrap()).await.unwrap();
                 sw.flush().await.unwrap();
-                if count == 3 {
+                if count == 4 {
                     break;
                 }
             }
@@ -662,6 +690,12 @@ mod tests {
             .unwrap();
         assert!(!status.is_error);
         assert!(status.text.contains("42"));
+
+        let health = dispatch_tool(&mut client, "daemon_health", json!({}))
+            .await
+            .unwrap();
+        assert!(!health.is_error);
+        assert!(health.text.contains("journal_ok"));
 
         let layout = dispatch_tool(&mut client, "layout_get", json!({}))
             .await

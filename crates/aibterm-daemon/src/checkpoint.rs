@@ -140,7 +140,7 @@ impl CheckpointStore {
     }
 }
 
-fn scrub_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
+pub(crate) fn scrub_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
     const ALLOW: &[&str] = &[
         "TERM",
         "COLORTERM",

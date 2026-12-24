@@ -1,3 +1,5 @@
+mod service;
+
 use aibterm_client::{ssh_tunnel_command, Client, ConnectOpts};
 use aibterm_core::*;
 use anyhow::{bail, Result};
@@ -71,6 +73,12 @@ enum Commands {
     },
     /// Daemon status
     Status,
+    /// Structured daemon health, session liveness, journal & log check
+    Health {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Open TUI (exec aibterm-tui if on PATH, else hint)
     Tui,
     /// Open GUI
@@ -106,6 +114,53 @@ enum DaemonCmd {
     },
     /// Show whether the daemon is running
     Status,
+    /// Generate or manage launchd / systemd user service unit
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceCmd {
+    /// Print the generated launchd plist or systemd unit to stdout
+    Print {
+        #[arg(long, value_enum)]
+        platform: Option<service::ServicePlatform>,
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long)]
+        bin: Option<PathBuf>,
+    },
+    /// Install the user service unit file (optionally load it immediately)
+    Install {
+        #[arg(long, value_enum)]
+        platform: Option<service::ServicePlatform>,
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long)]
+        bin: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        load: bool,
+    },
+    /// Remove the installed user service unit file
+    Uninstall {
+        #[arg(long, value_enum)]
+        platform: Option<service::ServicePlatform>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        unload: bool,
+    },
+    /// Show whether the service unit is installed and active
+    Status {
+        #[arg(long, value_enum)]
+        platform: Option<service::ServicePlatform>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -221,6 +276,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Daemon { action } => cmd_daemon(action, opts).await,
+        Commands::Health { json } => cmd_health(opts, json).await,
         Commands::Tui => exec_sibling("aibterm-tui"),
         Commands::Gui => exec_sibling("aibterm-gui"),
         Commands::Remote { action } => match action {
@@ -630,8 +686,146 @@ async fn cmd_daemon(action: DaemonCmd, opts: ConnectOpts) -> Result<()> {
                 None => println!("daemon was not running; started aibtermd pid {pid}"),
             }
         }
+        DaemonCmd::Service { action } => cmd_service(action)?,
     }
     Ok(())
+}
+
+fn cmd_service(action: ServiceCmd) -> Result<()> {
+    match action {
+        ServiceCmd::Print {
+            platform,
+            listen,
+            bin,
+        } => {
+            let p = platform.unwrap_or_else(service::ServicePlatform::default_for_host);
+            let cfg = service::ServiceConfig::resolve(bin, listen)?;
+            print!("{}", service::render_unit(p, &cfg));
+        }
+        ServiceCmd::Install {
+            platform,
+            listen,
+            bin,
+            output,
+            load,
+        } => {
+            let p = platform.unwrap_or_else(service::ServicePlatform::default_for_host);
+            let cfg = service::ServiceConfig::resolve(bin, listen)?;
+            let path = service::install_unit(p, &cfg, output)?;
+            println!("installed {} unit: {}", p.as_str(), path.display());
+            if load {
+                service::load_unit(p, &path)?;
+                println!("loaded {} unit", p.as_str());
+            } else {
+                match p {
+                    service::ServicePlatform::Launchd => {
+                        eprintln!("To load now: launchctl load -w {}", path.display());
+                    }
+                    service::ServicePlatform::Systemd => {
+                        eprintln!(
+                            "To enable now: systemctl --user daemon-reload && systemctl --user enable --now {}",
+                            service::SYSTEMD_UNIT_NAME
+                        );
+                    }
+                }
+            }
+        }
+        ServiceCmd::Uninstall {
+            platform,
+            output,
+            unload,
+        } => {
+            let p = platform.unwrap_or_else(service::ServicePlatform::default_for_host);
+            let path = match output.clone() {
+                Some(p) => p,
+                None => service::default_unit_path(p)?,
+            };
+            if unload {
+                service::unload_unit(p, &path)?;
+            }
+            if service::uninstall_unit(p, Some(path.clone()))? {
+                println!("removed {} unit: {}", p.as_str(), path.display());
+            } else {
+                println!("unit was not installed: {}", path.display());
+            }
+        }
+        ServiceCmd::Status { platform, output } => {
+            let p = platform.unwrap_or_else(service::ServicePlatform::default_for_host);
+            service::service_status(p, output)?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_health(opts: ConnectOpts, json: bool) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let mut client = match Client::connect(opts).await {
+        Ok(c) => c,
+        Err(e) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "healthy": false,
+                        "error": format!("{e:#}"),
+                    }))?
+                );
+            } else {
+                eprintln!("FAIL daemon unreachable: {e:#}");
+            }
+            std::process::exit(1);
+        }
+    };
+    let resp = client.call(Command::DaemonHealth).await?;
+    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match resp {
+        CommandResult::DaemonHealth(h) => {
+            if json {
+                let mut val = serde_json::to_value(&h)?;
+                val["latency_ms"] = serde_json::json!((latency_ms * 100.0).round() / 100.0);
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let status = if h.healthy { "OK" } else { "DEGRADED" };
+                println!(
+                    "{status}  aibtermd v{} (protocol v{}) pid {} uptime {}s ({latency_ms:.1}ms)",
+                    h.version, h.protocol, h.pid, h.uptime_secs
+                );
+                println!(
+                    "  socket:      {}{}",
+                    h.socket,
+                    h.tcp_listen
+                        .as_deref()
+                        .map(|t| format!("  tcp: {t}"))
+                        .unwrap_or_default()
+                );
+                println!(
+                    "  sessions:    {} total ({} alive, {} exited, {} restored)",
+                    h.sessions_total, h.sessions_alive, h.sessions_exited, h.restored_sessions
+                );
+                println!(
+                    "  connections: {}/{}",
+                    h.connections_active, h.connections_limit
+                );
+                println!(
+                    "  journal:     {} ({})",
+                    if h.journal_ok { "ok" } else { "error" },
+                    h.journal_path
+                );
+                if let Some(ref err) = h.journal_error {
+                    println!("  journal_err: {err}");
+                }
+                if let Some(ref log) = h.log_file {
+                    println!("  log_file:    {log}");
+                }
+            }
+            if !h.healthy {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        CommandResult::Error { message } => bail!("{message}"),
+        other => bail!("unexpected response: {other:?}"),
+    }
 }
 
 /// Sessions die with the daemon, so require consent when any are running.
@@ -685,6 +879,8 @@ mod tests {
         let sid = SessionId::new().to_string();
         let cases: Vec<Vec<&str>> = vec![
             vec!["aibterm", "status"],
+            vec!["aibterm", "health"],
+            vec!["aibterm", "health", "--json"],
             vec!["aibterm", "help"],
             vec!["aibterm", "guide"],
             vec!["aibterm", "init", "--force", "-y"],
@@ -692,6 +888,34 @@ mod tests {
             vec!["aibterm", "daemon", "start", "--listen", "127.0.0.1:7422"],
             vec!["aibterm", "daemon", "stop", "-y"],
             vec!["aibterm", "daemon", "restart", "-y"],
+            vec![
+                "aibterm",
+                "daemon",
+                "service",
+                "print",
+                "--platform",
+                "launchd",
+            ],
+            vec![
+                "aibterm",
+                "daemon",
+                "service",
+                "install",
+                "--platform",
+                "systemd",
+                "--output",
+                "/tmp/aibtermd.service",
+            ],
+            vec![
+                "aibterm",
+                "daemon",
+                "service",
+                "uninstall",
+                "--platform",
+                "systemd",
+                "--unload",
+            ],
+            vec!["aibterm", "daemon", "service", "status"],
             vec![
                 "aibterm", "session", "create", "--cols", "100", "--rows", "30",
             ],

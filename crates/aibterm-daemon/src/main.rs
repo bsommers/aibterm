@@ -1,10 +1,12 @@
 mod checkpoint;
+mod journal;
+mod logging;
 mod mailbox;
 mod server;
 mod session;
 mod state;
 
-use aibterm_core::{auth_token_path, ensure_data_dirs, socket_path};
+use aibterm_core::{auth_token_path, daemon_log_path, ensure_data_dirs, socket_path};
 use anyhow::Result;
 use clap::Parser;
 use state::DaemonState;
@@ -29,16 +31,34 @@ struct Args {
     /// Log level filter
     #[arg(long, default_value = "info", env = "RUST_LOG")]
     log: String,
+
+    /// Structured rotating log file path (default: ~/.aibterm/aibtermd.log)
+    #[arg(long, env = "AIBTERM_LOG_FILE")]
+    log_file: Option<std::path::PathBuf>,
+
+    /// Disable writing daemon logs to a file
+    #[arg(long, default_value_t = false)]
+    no_log_file: bool,
+
+    /// Log file format (json or text)
+    #[arg(long, value_enum, default_value_t = logging::LogFormat::Json, env = "AIBTERM_LOG_FORMAT")]
+    log_format: logging::LogFormat,
+
+    /// Do not restore sessions from sessions.json on startup
+    #[arg(long, default_value_t = false, env = "AIBTERM_NO_RESTORE")]
+    no_restore: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(&args.log)
-        .with_target(false)
-        .init();
-
     ensure_data_dirs()?;
+    let log_target = if args.no_log_file {
+        None
+    } else {
+        Some(args.log_file.unwrap_or_else(daemon_log_path))
+    };
+    let active_log = logging::init_logging(&args.log, log_target.as_deref(), args.log_format);
+
     let sock = args.socket.unwrap_or_else(socket_path);
     // Refuse to start if another daemon owns this socket (never steal it).
     let _singleton = server::acquire_singleton(&sock)?;
@@ -64,13 +84,23 @@ fn main() -> Result<()> {
             args.auth_token
         };
 
+        let (conns, max_conns) = server::new_conns();
         let state = Arc::new(Mutex::new(DaemonState::new(
             sock.display().to_string(),
             args.listen.clone(),
             auth,
+            conns.clone(),
+            max_conns,
+            active_log.map(|p| p.display().to_string()),
         )?));
 
-        let conns = server::new_conns();
+        if !args.no_restore {
+            let restored = state::restore_from_journal(&state).await;
+            if restored > 0 {
+                tracing::info!(restored, "restored sessions from journal");
+            }
+        }
+
         if let Some(addr) = args.listen.clone() {
             let st = state.clone();
             let c = conns.clone();
@@ -123,7 +153,9 @@ fn main() -> Result<()> {
             anyhow::bail!("unix sockets are not supported on this platform")
         };
 
-        // Graceful exit: drain sessions under lock, kill outside lock, and remove socket.
+        // Graceful exit: flush final session metadata to journal, drain sessions under lock,
+        // kill outside lock, and remove socket.
+        state::persist_journal(&state).await;
         let drained: Vec<_> = {
             let mut st = state.lock().await;
             st.sessions.drain().map(|(_, s)| s).collect()

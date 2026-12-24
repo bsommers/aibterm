@@ -19,11 +19,11 @@ aibtermd --listen 127.0.0.1:7422
 
 ## Prefer MCP tools
 
-Run `aibterm-mcp` as an MCP stdio server (lazy-connects to `aibtermd` on first `tools/call`; 19 typed JSON-Schema tools). Tools:
+Run `aibterm-mcp` as an MCP stdio server (lazy-connects to `aibtermd` on first `tools/call`; 20 typed JSON-Schema tools). Tools:
 
 | Tool | Purpose |
 |------|---------|
-| `daemon_status` | Health |
+| `daemon_status` / `daemon_health` | Status & health (liveness, journal, log file) |
 | `help` | Full help text |
 | `session_create` / `session_list` / `session_screen` / `session_write` / `session_kill` | PTY control |
 | `layout_get` / `layout_auto` / `layout_save` / `layout_load` | Pane layouts |
@@ -36,6 +36,8 @@ Run `aibterm-mcp` as an MCP stdio server (lazy-connects to `aibtermd` on first `
 ```bash
 aibterm help
 aibterm status
+aibterm health [--json]
+aibterm daemon service print | install | uninstall | status
 aibterm session create
 aibterm session screen <id>
 aibterm session write <id> "echo hi\n"

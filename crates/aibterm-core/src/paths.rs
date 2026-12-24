@@ -39,6 +39,14 @@ pub fn gui_prefs_path() -> PathBuf {
     data_dir().join("gui-prefs.json")
 }
 
+pub fn sessions_journal_path() -> PathBuf {
+    data_dir().join("sessions.json")
+}
+
+pub fn daemon_log_path() -> PathBuf {
+    data_dir().join("aibtermd.log")
+}
+
 /// Ensure `path` exists as a private directory (`0o700` on Unix).
 pub fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
@@ -74,9 +82,12 @@ pub fn is_valid_name(name: &str) -> bool {
 /// 0600 on unix), fsync, then rename over the destination.
 pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{seq}.tmp",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
         std::process::id()
     ));

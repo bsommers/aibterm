@@ -474,6 +474,30 @@ pub struct DaemonStatus {
     pub uptime_secs: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonHealth {
+    /// Cannot be named `ok` because `CommandResult` uses `#[serde(tag = "ok")]`.
+    pub healthy: bool,
+    pub version: String,
+    pub protocol: u32,
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub socket: String,
+    pub tcp_listen: Option<String>,
+    pub sessions_total: usize,
+    pub sessions_alive: usize,
+    pub sessions_exited: usize,
+    pub restored_sessions: usize,
+    pub connections_active: usize,
+    pub connections_limit: usize,
+    pub journal_path: String,
+    pub journal_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
+}
+
 /// One entry of a batched `ScreensRead`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScreenRead {
@@ -530,6 +554,8 @@ pub enum UiAction {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     DaemonStatus,
+    /// Structured daemon health, session liveness, journal, and log report.
+    DaemonHealth,
     /// Gracefully stop the daemon (sessions end; socket is removed).
     DaemonShutdown,
     Help,
@@ -656,6 +682,7 @@ pub enum CommandResult {
         text: String,
     },
     DaemonStatus(DaemonStatus),
+    DaemonHealth(DaemonHealth),
     Session(SessionInfo),
     SessionList {
         sessions: Vec<SessionInfo>,
@@ -790,5 +817,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(screen.plain_text(), "hi   字!\n\n  next");
+    }
+
+    #[test]
+    fn daemon_health_roundtrips_inside_tagged_command_result() {
+        let r = CommandResult::DaemonHealth(DaemonHealth {
+            healthy: true,
+            version: "0.1.0".into(),
+            protocol: crate::PROTOCOL_VERSION,
+            pid: 1,
+            uptime_secs: 2,
+            socket: "/tmp/aibtermd.sock".into(),
+            tcp_listen: None,
+            sessions_total: 0,
+            sessions_alive: 0,
+            sessions_exited: 0,
+            restored_sessions: 0,
+            connections_active: 1,
+            connections_limit: 256,
+            journal_path: "/tmp/sessions.json".into(),
+            journal_ok: true,
+            journal_error: None,
+            log_file: Some("/tmp/aibtermd.log".into()),
+        });
+        let json = serde_json::to_string(&r).unwrap();
+        let back: CommandResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, r);
     }
 }

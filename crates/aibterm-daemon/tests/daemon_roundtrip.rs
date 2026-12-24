@@ -799,6 +799,275 @@ async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
 }
 
 #[tokio::test]
+async fn journal_restores_sessions_and_layout_after_sigkill() {
+    let home = tempfile::tempdir().expect("tmpdir");
+    let sock = home.path().join("aibtermd.sock");
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let spawn_daemon = |extra: &[&str]| {
+        let child = ProcessCommand::new(bin)
+            .env("AIBTERM_HOME", home.path())
+            .env("AIBTERM_SOCK", &sock)
+            .env("RUST_LOG", "error")
+            .args(extra)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn aibtermd");
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(sock.exists(), "daemon socket not created");
+        child
+    };
+
+    let mut child1 = spawn_daemon(&[]);
+    let opts = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let mut c1 = Client::connect_retry(opts.clone(), Duration::from_secs(5))
+        .await
+        .expect("connect first daemon");
+
+    let id1 = new_shell(&mut c1).await;
+    let id2 = new_shell(&mut c1).await;
+    c1.call(Command::LayoutAuto {
+        mode: AutoLayoutMode::Tile,
+    })
+    .await
+    .unwrap();
+    drop(c1);
+
+    let journal_path = home.path().join("sessions.json");
+    assert!(journal_path.is_file(), "sessions.json should be persisted");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&journal_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // Hard crash (SIGKILL) — daemon cannot run shutdown handlers.
+    unsafe { libc::kill(child1.id() as i32, libc::SIGKILL) };
+    let _ = child1.wait();
+
+    // Restart daemon in the same AIBTERM_HOME; it must restore both sessions with stable IDs.
+    let mut child2 = spawn_daemon(&[]);
+    let mut c2 = Client::connect_retry(opts, Duration::from_secs(5))
+        .await
+        .expect("connect restarted daemon");
+
+    let sessions = match c2.call(Command::SessionList).await.unwrap() {
+        CommandResult::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert_eq!(sessions.len(), 2, "expected 2 restored sessions");
+    assert!(sessions.iter().any(|s| s.id == id1), "missing id1 {id1}");
+    assert!(sessions.iter().any(|s| s.id == id2), "missing id2 {id2}");
+
+    let layout = match c2.call(Command::LayoutGet).await.unwrap() {
+        CommandResult::Layout(l) => l,
+        other => panic!("expected Layout, got {other:?}"),
+    };
+    assert!(
+        matches!(layout.root, LayoutNode::Split { .. }),
+        "expected restored Split layout, got {:?}",
+        layout.root
+    );
+    let layout_ids = layout.session_ids();
+    assert!(layout_ids.contains(&id1) && layout_ids.contains(&id2));
+
+    let health = match c2.call(Command::DaemonHealth).await.unwrap() {
+        CommandResult::DaemonHealth(h) => h,
+        other => panic!("expected DaemonHealth, got {other:?}"),
+    };
+    assert!(health.healthy, "health not ok: {health:?}");
+    assert_eq!(health.restored_sessions, 2);
+    assert_eq!(health.sessions_total, 2);
+    assert!(health.journal_ok);
+
+    // Restored session PTY must be interactive.
+    c2.call(Command::SessionWrite {
+        id: id1,
+        data: "echo RESTORED_OK\n".into(),
+    })
+    .await
+    .unwrap();
+    let mut saw_marker = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let CommandResult::Screen { text, .. } = c2
+            .call(Command::SessionReadScreen {
+                id: id1,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if text.contains("RESTORED_OK") {
+                saw_marker = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_marker, "restored session did not echo RESTORED_OK");
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn no_restore_flag_skips_journal_restore() {
+    let home = tempfile::tempdir().expect("tmpdir");
+    let sock = home.path().join("aibtermd.sock");
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let opts = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+
+    let mut child1 = ProcessCommand::new(bin)
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon 1");
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut c1 = Client::connect_retry(opts.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let _ = new_shell(&mut c1).await;
+    drop(c1);
+    aibterm_client::daemon::stop(&opts, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let _ = child1.wait();
+
+    assert!(home.path().join("sessions.json").is_file());
+
+    let mut child2 = ProcessCommand::new(bin)
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "error")
+        .arg("--no-restore")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon 2");
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut c2 = Client::connect_retry(opts, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let sessions = match c2.call(Command::SessionList).await.unwrap() {
+        CommandResult::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert!(sessions.is_empty(), "expected no restored sessions");
+    let health = match c2.call(Command::DaemonHealth).await.unwrap() {
+        CommandResult::DaemonHealth(h) => h,
+        other => panic!("expected DaemonHealth, got {other:?}"),
+    };
+    assert_eq!(health.restored_sessions, 0);
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn daemon_health_and_structured_json_log_file() {
+    let home = tempfile::tempdir().expect("tmpdir");
+    let sock = home.path().join("aibtermd.sock");
+    let log_path = home.path().join("aibtermd.log");
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let mut child = ProcessCommand::new(bin)
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "info")
+        .arg("--log-file")
+        .arg(&log_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn aibtermd");
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let opts = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let mut client = Client::connect_retry(opts, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let health = match client.call(Command::DaemonHealth).await.unwrap() {
+        CommandResult::DaemonHealth(h) => h,
+        other => panic!("expected DaemonHealth, got {other:?}"),
+    };
+    assert!(health.healthy);
+    assert_eq!(health.protocol, PROTOCOL_VERSION);
+    assert!(health.connections_active >= 1);
+    assert!(health.connections_limit >= 1);
+    assert_eq!(
+        health.log_file.as_deref(),
+        Some(log_path.to_string_lossy().as_ref())
+    );
+
+    assert!(log_path.is_file(), "expected log file to exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!content.trim().is_empty(), "log file should be non-empty");
+    for line in content.lines() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("bad json log {line:?}: {e}"));
+        assert!(parsed.get("ts").is_some(), "{line}");
+        assert!(parsed.get("level").is_some(), "{line}");
+        assert!(parsed.get("target").is_some(), "{line}");
+        assert!(parsed.get("message").is_some(), "{line}");
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
 async fn screens_read_rejects_over_cap_batch() {
     let g = start_daemon();
     let mut c = connect(&g).await;

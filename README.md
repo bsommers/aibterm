@@ -23,6 +23,7 @@ export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
 aibterm init
 aibterm doctor
 aibterm daemon start
+aibterm health
 aibterm session create
 aibterm tui          # or: aibterm gui  (Phase 1.5 egui+wgpu)
 ```
@@ -72,7 +73,7 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 python3 scripts/render-graphics.py
 ```
 
-**Status:** Phase 1.5 (egui+wgpu GUI) on macOS/Linux; `./scripts/ci-local.sh` is the push gate.
+**Status:** Phase 2 (persistence, `sessions.json` journal, `launchd`/`systemd` service units, `aibterm health`, rotating JSON log file) + Phase 1.5 (egui+wgpu GUI) on macOS/Linux; `./scripts/ci-local.sh` is the push gate.
 
 ## Contributing & security
 

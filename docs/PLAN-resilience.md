@@ -46,8 +46,8 @@ Not done (deferred): clone screens outside the global lock, mailbox `Notify` (st
 Original scope:
 `Hello` (version, readiness); `since_generation` → `ScreenUnchanged`; batch read; clone screens outside the global lock and keep plain text to the viewport; mailbox `Notify`; shared client reconnect helper with jittered exponential backoff (GUI/TUI/MCP); lock-guarded `ensure_daemon()`; `Busy { retry_ms }`, PTY-spawn semaphore, staggered resync; later a subscribe/push stream.
 
-### Phase 2 — Persistence (~3 days)
-`sessions.json` journal (sessions, layout, agent meta); "restore all" after a crash with stable ids; launchd/systemd units with KeepAlive.
+### Phase 2 — Persistence (~3 days) — DONE (2026-12-23)
+Shipped: `sessions.json` journal (`0o600`, `schema_version`, allowlisted env, serialized monotonic writes) + automatic restore-all on startup with stable `SessionId`s, `LayoutSpec` reconciliation, and `AgentMeta` preservation (`--no-restore` / `AIBTERM_NO_RESTORE` opt-out); `launchd` / `systemd --user` unit generation and management (`aibterm daemon service print|install|uninstall|status`); `aibterm health [--json]` / `Command::DaemonHealth` / MCP `daemon_health`; rotating `0o600` structured JSON/text daemon log file (`~/.aibterm/aibtermd.log`, 10 MiB `.1` rotation). Tests: journal roundtrip/corrupt/schema unit tests, logging format/rotation unit tests, service XML/systemd/install unit tests, `daemon_health` MCP roundtrip, SIGKILL journal restore & `--no-restore` & JSON log integration tests.
 
 ### Phase 3 — Real checkpoint/restart (~1 week)
 Per-harness resume recipes (claude `--continue/--resume`, opencode `--continue`, cursor-agent `--resume`, shell = cwd only; verify flags per CLI version, fall back to relaunch with a warning); replay VT snapshot on restore; autocheckpoint (timer-if-changed, before restart, on SIGTERM) with retention; optional git ref for workspace rollback; env allowlist.

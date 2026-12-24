@@ -14,14 +14,14 @@ pub const MAX_CONNECTIONS: usize = 256;
 
 pub type Conns = Arc<Semaphore>;
 
-pub fn new_conns() -> Conns {
+pub fn new_conns() -> (Conns, usize) {
     // Overridable for tests / constrained hosts.
     let max = std::env::var("AIBTERM_MAX_CONNECTIONS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| *n > 0)
         .unwrap_or(MAX_CONNECTIONS);
-    Arc::new(Semaphore::new(max))
+    (Arc::new(Semaphore::new(max)), max)
 }
 
 /// Take an exclusive advisory lock next to the socket so only one daemon runs

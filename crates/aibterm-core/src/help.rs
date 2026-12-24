@@ -54,7 +54,9 @@ REMOTE / SSH
 
 CLI EXAMPLES
   aibterm init && aibterm doctor
+  aibterm health [--json]
   aibterm daemon start | stop | restart | status   (stop/restart end running sessions; -y skips the prompt)
+  aibterm daemon service print | install | uninstall | status
   GUI: Daemon menu → Restart / Stop
   aibterm session create
   aibterm session list
