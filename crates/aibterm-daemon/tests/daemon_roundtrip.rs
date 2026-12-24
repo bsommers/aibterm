@@ -20,6 +20,23 @@ impl Drop for DaemonGuard {
     }
 }
 
+// A freshly linked binary can take several seconds to start when the
+// entire suite launches daemons concurrently. Fail fast on process exit.
+fn wait_for_socket(child: &mut Child, sock: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        if let Some(status) = child.try_wait().expect("check daemon startup") {
+            panic!("daemon exited before creating {}: {status}", sock.display());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("daemon startup timed out waiting for {}", sock.display());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn start_daemon() -> DaemonGuard {
     start_daemon_env(&[])
 }
@@ -28,7 +45,7 @@ fn start_daemon_env(extra: &[(&str, &str)]) -> DaemonGuard {
     let home = tempfile::tempdir().expect("tmpdir");
     let sock = home.path().join("aibtermd.sock");
     let bin = env!("CARGO_BIN_EXE_aibtermd");
-    let child = ProcessCommand::new(bin)
+    let mut child = ProcessCommand::new(bin)
         .env("AIBTERM_HOME", home.path())
         .env("AIBTERM_SOCK", &sock)
         .env("RUST_LOG", "error")
@@ -39,13 +56,7 @@ fn start_daemon_env(extra: &[(&str, &str)]) -> DaemonGuard {
         .expect("spawn aibtermd");
 
     // Wait for socket
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(sock.exists(), "daemon socket not created");
+    wait_for_socket(&mut child, &sock);
 
     DaemonGuard {
         child,
@@ -807,7 +818,7 @@ async fn journal_restores_sessions_and_layout_after_sigkill() {
     let sock = home.path().join("aibtermd.sock");
     let bin = env!("CARGO_BIN_EXE_aibtermd");
     let spawn_daemon = |extra: &[&str]| {
-        let child = ProcessCommand::new(bin)
+        let mut child = ProcessCommand::new(bin)
             .env("AIBTERM_HOME", home.path())
             .env("AIBTERM_SOCK", &sock)
             .env("RUST_LOG", "error")
@@ -816,13 +827,7 @@ async fn journal_restores_sessions_and_layout_after_sigkill() {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn aibtermd");
-        for _ in 0..50 {
-            if sock.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(sock.exists(), "daemon socket not created");
+        wait_for_socket(&mut child, &sock);
         child
     };
 
@@ -950,12 +955,7 @@ async fn no_restore_flag_skips_journal_restore() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn daemon 1");
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_socket(&mut child1, &sock);
     let mut c1 = Client::connect_retry(opts.clone(), Duration::from_secs(5))
         .await
         .unwrap();
@@ -977,12 +977,7 @@ async fn no_restore_flag_skips_journal_restore() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn daemon 2");
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_socket(&mut child2, &sock);
     let mut c2 = Client::connect_retry(opts, Duration::from_secs(5))
         .await
         .unwrap();
@@ -1018,12 +1013,7 @@ async fn daemon_health_and_structured_json_log_file() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn aibtermd");
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_socket(&mut child, &sock);
     let opts = ConnectOpts {
         unix: Some(sock.clone()),
         tcp: None,
