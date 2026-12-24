@@ -418,10 +418,25 @@ fn next_steps(lines: &[&str]) {
     }
 }
 
-fn cmd_init(force: bool) -> Result<()> {
-    let dir = data_dir();
+fn init_in_dir(dir: &std::path::Path, force: bool) -> Result<bool> {
     let marker = dir.join(".aibterm-initialized");
     if marker.exists() && !force {
+        return Ok(false);
+    }
+    ensure_private_dir(dir)?;
+    ensure_private_dir(&dir.join("layouts"))?;
+    ensure_private_dir(&dir.join("checkpoints"))?;
+    ensure_private_dir(&dir.join("mail"))?;
+    std::fs::write(
+        &marker,
+        format!("initialized_at={}\n", chrono::Utc::now().to_rfc3339()),
+    )?;
+    Ok(true)
+}
+
+fn cmd_init(force: bool) -> Result<()> {
+    let dir = data_dir();
+    if !init_in_dir(&dir, force)? {
         println!("Already initialized: {}", dir.display());
         next_steps(&[
             "aibterm doctor               # verify environment",
@@ -430,15 +445,10 @@ fn cmd_init(force: bool) -> Result<()> {
         ]);
         return Ok(());
     }
-    ensure_data_dirs()?;
-    std::fs::write(
-        &marker,
-        format!("initialized_at={}\n", chrono::Utc::now().to_rfc3339()),
-    )?;
     println!("Initialized aibterm data dir: {}", dir.display());
-    println!("  layouts:     {}", layouts_dir().display());
-    println!("  checkpoints: {}", checkpoints_dir().display());
-    println!("  mail:        {}", mail_dir().display());
+    println!("  layouts:     {}", dir.join("layouts").display());
+    println!("  checkpoints: {}", dir.join("checkpoints").display());
+    println!("  mail:        {}", dir.join("mail").display());
     println!("  socket:      {}", socket_path().display());
     next_steps(&[
         "aibterm doctor               # verify environment",
@@ -668,5 +678,103 @@ mod tests {
             .status()
             .unwrap();
         assert_eq!(failure_exit_code(ok).unwrap(), None);
+    }
+
+    #[test]
+    fn cli_parses_all_major_subcommands() {
+        let sid = SessionId::new().to_string();
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["aibterm", "status"],
+            vec!["aibterm", "help"],
+            vec!["aibterm", "guide"],
+            vec!["aibterm", "init", "--force", "-y"],
+            vec!["aibterm", "doctor"],
+            vec!["aibterm", "daemon", "start", "--listen", "127.0.0.1:7422"],
+            vec!["aibterm", "daemon", "stop", "-y"],
+            vec!["aibterm", "daemon", "restart", "-y"],
+            vec![
+                "aibterm", "session", "create", "--cols", "100", "--rows", "30",
+            ],
+            vec!["aibterm", "session", "write", &sid, "hi\n"],
+            vec!["aibterm", "layout", "get"],
+            vec!["aibterm", "layout", "auto", "grid"],
+            vec!["aibterm", "checkpoint", "create", &sid, "--label", "test"],
+            vec![
+                "aibterm",
+                "mail",
+                "send",
+                "worker",
+                "--subject",
+                "s",
+                "--body",
+                "b",
+            ],
+            vec!["aibterm", "harness", "signal", &sid, "pause"],
+            vec![
+                "aibterm",
+                "remote",
+                "ssh",
+                "user@host",
+                "--local-port",
+                "7423",
+            ],
+        ];
+        for argv in cases {
+            assert!(
+                Cli::try_parse_from(&argv).is_ok(),
+                "failed to parse {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_rejects_unknown_subcommand_and_missing_args() {
+        assert!(Cli::try_parse_from(["aibterm", "nonexistent"]).is_err());
+        assert!(Cli::try_parse_from(["aibterm", "session", "write", "only-id"]).is_err());
+        assert!(Cli::try_parse_from(["aibterm", "checkpoint", "create", "only-id"]).is_err());
+        assert!(
+            Cli::try_parse_from(["aibterm", "mail", "send", "worker", "--subject", "s"]).is_err()
+        );
+    }
+
+    #[test]
+    fn print_result_maps_daemon_error_to_err() {
+        let err = print_result(CommandResult::Error {
+            message: "boom".into(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert!(print_result(CommandResult::Help { text: "ok".into() }).is_ok());
+    }
+
+    #[test]
+    fn init_in_dir_creates_private_subdirs_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("aibterm-cli-init-{}", SessionId::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(init_in_dir(&dir, false).unwrap());
+        assert!(dir.join("layouts").is_dir());
+        assert!(dir.join("checkpoints").is_dir());
+        assert!(dir.join("mail").is_dir());
+        assert!(dir.join(".aibterm-initialized").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for sub in ["", "layouts", "checkpoints", "mail"] {
+                let target = if sub.is_empty() {
+                    dir.clone()
+                } else {
+                    dir.join(sub)
+                };
+                let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{target:?} mode={mode:o}");
+            }
+        }
+
+        assert!(!init_in_dir(&dir, false).unwrap());
+        assert!(init_in_dir(&dir, true).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

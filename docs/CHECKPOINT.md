@@ -1,7 +1,9 @@
 # Checkpoint — aibterm Phase 1 — 2026-11-28 00:41
 **Status:** COMPLETE
 
-> Historical session handoff — living docs are [README.md](../README.md), [docs/README.md](README.md), and [docs/index.html](index.html).
+> [!NOTE]
+> **Historical Archive (Phase 1 — 2026-11-28).** Do not rely on this file for current repository state.
+> For up-to-date status and roadmap, see [HANDOFF.md](../HANDOFF.md), [PLAN-resilience.md](PLAN-resilience.md), and [reviews/2026-12-14/REVIEW.md](reviews/2026-12-14/REVIEW.md). Living docs: [README.md](../README.md), [docs/README.md](README.md), and [docs/index.html](index.html).
 
 ## Goal (user's words)
 > build a modern terminal to run on macos, linux, windows… libghostty… manage ai coding agents, checkpoint, restart, coordinate… MCP server… AGENTS.md… prioritize mac and linux… GUI and TUI… auto layouts… save layouts… support cursor-agent, grok, opencode, claude, agy, pi, devin… Rust

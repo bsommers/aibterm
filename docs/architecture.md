@@ -38,9 +38,10 @@ flowchart LR
 
 ## IPC
 
-- **Framing:** newline-delimited JSON request/response (`aibterm-core` protocol).
-- **Unix:** `~/.aibterm/aibtermd.sock` (override `AIBTERM_SOCK` / `AIBTERM_HOME`).
-- **TCP:** `aibtermd --listen 127.0.0.1:7422`; token in `~/.aibterm/auth.token`.
+- **Framing:** newline-delimited JSON request/response (`aibterm-core` protocol), capped line lengths, protocol version check, and `Hello` handshake.
+- **Polling & load shedding:** `since_generation` → `ScreenUnchanged`, batched `ScreensRead`, and `Busy { retry_ms }` past the connection cap (`AIBTERM_MAX_CONNECTIONS`).
+- **Unix:** `~/.aibterm/aibtermd.sock` (override `AIBTERM_SOCK` / `AIBTERM_HOME`) inside a `0o700` data directory; single-instance `flock` with graceful SIGTERM/SIGINT cleanup.
+- **TCP:** `aibtermd --listen 127.0.0.1:7422`; `0o600` token in `~/.aibterm/auth.token` (constant-time compare).
 
 ## Layout IR
 
@@ -48,9 +49,9 @@ Tree of Split | Pane | Stack persisted as JSON under `~/.aibterm/layouts/`. Auto
 
 ## Checkpoint & mailbox
 
-- Checkpoints store VT snapshot (base64), screen text, cwd/argv/env (scrubbed), cols/rows, agent meta.
-- Restore relaunches a process and injects a banner + prior screen context.
-- Mailbox is a durable per-agent FIFO under `~/.aibterm/mail/`.
+- Checkpoints store `schema_version`, VT snapshot (base64), screen text, cwd/argv, allowlisted env (secrets excluded), cols/rows, and `AgentMeta` as atomic `0o600` JSON files under `~/.aibterm/checkpoints/` (`list` skips corrupt files and unsupported schema versions).
+- Restore respawns the recorded process in `cwd` with the saved `cols`×`rows`, allowlisted env, and `AgentMeta` harness metadata, and adds the new session to the active layout. (VT snapshot replay and per-harness resume recipes are planned in [PLAN-resilience.md](PLAN-resilience.md) Phase 3.)
+- Mailbox is a durable per-agent FIFO under `~/.aibterm/mail/` that reloads persisted messages on daemon startup and wakes `wait_ms` callers via `Notify`.
 
 ## Harnesses
 

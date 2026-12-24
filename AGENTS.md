@@ -19,14 +19,14 @@ aibtermd --listen 127.0.0.1:7422
 
 ## Prefer MCP tools
 
-Run `aibterm-mcp` as an MCP stdio server (requires daemon). Tools:
+Run `aibterm-mcp` as an MCP stdio server (lazy-connects to `aibtermd` on first `tools/call`; 19 typed JSON-Schema tools). Tools:
 
 | Tool | Purpose |
 |------|---------|
 | `daemon_status` | Health |
 | `help` | Full help text |
 | `session_create` / `session_list` / `session_screen` / `session_write` / `session_kill` | PTY control |
-| `layout_auto` / `layout_save` / `layout_load` | Pane layouts |
+| `layout_get` / `layout_auto` / `layout_save` / `layout_load` | Pane layouts |
 | `checkpoint_create` / `checkpoint_list` / `checkpoint_restore` | Agent-aware checkpoints |
 | `mailbox_send` / `mailbox_recv` | Cross-session messages |
 | `harness_spawn` / `harness_signal` / `harness_list` | cursor-agent, claude, opencode, … |

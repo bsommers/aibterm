@@ -119,4 +119,55 @@ mod tests {
         assert!(reloaded.recv(&agent).is_none());
         assert!(!dir.path().join(format!("{}.json", env.id)).exists());
     }
+
+    #[test]
+    fn fifo_ordering_agent_isolation_and_take_next_preserves_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_a = AgentAddr::named("agent-a");
+        let agent_b = AgentAddr::named("agent-b");
+        let mut mb = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+
+        mb.send(
+            agent_a.clone(),
+            MailMessage {
+                from: None,
+                subject: "first".into(),
+                body: "1".into(),
+            },
+        )
+        .unwrap();
+        mb.send(
+            agent_a.clone(),
+            MailMessage {
+                from: None,
+                subject: "second".into(),
+                body: "2".into(),
+            },
+        )
+        .unwrap();
+        mb.send(
+            agent_b.clone(),
+            MailMessage {
+                from: None,
+                subject: "other".into(),
+                body: "b".into(),
+            },
+        )
+        .unwrap();
+
+        let first = mb.recv(&agent_a).expect("first message");
+        assert_eq!(first.subject, "first");
+
+        let (second, second_path) = mb.take_next(&agent_a).expect("second message");
+        assert_eq!(second.subject, "second");
+        assert!(
+            second_path.exists(),
+            "take_next must leave file on disk until caller removes it"
+        );
+
+        let other = mb.recv(&agent_b).expect("agent-b message");
+        assert_eq!(other.subject, "other");
+        assert!(mb.recv(&agent_a).is_none());
+        assert!(mb.recv(&agent_b).is_none());
+    }
 }

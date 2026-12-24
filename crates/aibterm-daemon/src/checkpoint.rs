@@ -277,4 +277,83 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, info.id);
     }
+
+    #[test]
+    fn create_load_roundtrip_preserves_metadata_snapshot_and_filters_by_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new_in(dir.path().to_path_buf()).unwrap();
+        let sid1 = SessionId::new();
+        let sid2 = SessionId::new();
+        let meta1 = AgentMeta {
+            harness: Some(aibterm_core::HarnessKind::Claude),
+            label: Some("worker-alpha".into()),
+            notes: Some("before refactor".into()),
+        };
+        let raw_snap = vec![0x1b, 0x5b, 0x33, 0x32, 0x6d, 0x6f, 0x6b, 0x00, 0xff];
+
+        let info1 = store
+            .create(
+                sid1,
+                "snap-one".into(),
+                meta1.clone(),
+                "/work/repo".into(),
+                vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+                vec![("TERM".into(), "xterm-256color".into())],
+                120,
+                40,
+                "hello screen".into(),
+                raw_snap.clone(),
+            )
+            .unwrap();
+
+        let info2 = store
+            .create(
+                sid2,
+                "snap-two".into(),
+                AgentMeta::default(),
+                "/tmp".into(),
+                vec!["/bin/sh".into()],
+                vec![],
+                80,
+                24,
+                String::new(),
+                vec![],
+            )
+            .unwrap();
+
+        let rec = store.load(info1.id).unwrap();
+        assert_eq!(rec.cwd, "/work/repo");
+        assert_eq!(rec.argv, vec!["/bin/sh", "-c", "echo hi"]);
+        assert_eq!(rec.cols, 120);
+        assert_eq!(rec.rows, 40);
+        assert_eq!(rec.screen_text, "hello screen");
+        assert_eq!(rec.info.agent_meta.harness, meta1.harness);
+        assert_eq!(rec.info.agent_meta.label, meta1.label);
+        assert_eq!(rec.info.agent_meta.notes, meta1.notes);
+        assert_eq!(base64_decode(&rec.vt_snapshot_b64).unwrap(), raw_snap);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join(format!("{}.json", info1.id)))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let only_s1 = store.list(Some(sid1)).unwrap();
+        assert_eq!(only_s1.len(), 1);
+        assert_eq!(only_s1[0].id, info1.id);
+
+        let all = store.list(None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|c| c.id == info1.id));
+        assert!(all.iter().any(|c| c.id == info2.id));
+
+        assert!(matches!(
+            store.load(CheckpointId::new()),
+            Err(AibError::CheckpointNotFound(_))
+        ));
+    }
 }

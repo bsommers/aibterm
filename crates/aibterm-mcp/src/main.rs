@@ -589,4 +589,99 @@ mod tests {
         .unwrap();
         assert_eq!(missing["error"]["code"], -32601);
     }
+
+    #[tokio::test]
+    async fn serve_io_handles_session_stream_and_parse_error() {
+        let input = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            "{bad",
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let mut out = Vec::new();
+        serve_io(std::io::Cursor::new(input.into_bytes()), &mut out)
+            .await
+            .unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json response"))
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "aibterm");
+        assert_eq!(lines[1]["id"], 2);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 19);
+        assert_eq!(lines[2]["error"]["code"], -32700);
+        assert_eq!(lines[3]["id"], 3);
+        assert_eq!(lines[3]["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn dispatch_tool_roundtrips_mock_daemon_and_flags_daemon_errors() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let mock = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(sr).lines();
+            let mut count = 0;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let req: Request = decode_line(line.as_bytes()).unwrap();
+                count += 1;
+                let result = match (count, req.cmd) {
+                    (1, Command::DaemonStatus) => CommandResult::DaemonStatus(DaemonStatus {
+                        version: VERSION.into(),
+                        pid: 42,
+                        socket: "/tmp/mock.sock".into(),
+                        tcp_listen: None,
+                        session_count: 0,
+                        uptime_secs: 5,
+                    }),
+                    (2, Command::LayoutGet) => CommandResult::Layout(LayoutSpec::default()),
+                    _ => CommandResult::Error {
+                        message: "denied".into(),
+                    },
+                };
+                let resp = Response::ok(req.id, result);
+                sw.write_all(&encode_line(&resp).unwrap()).await.unwrap();
+                sw.flush().await.unwrap();
+                if count == 3 {
+                    break;
+                }
+            }
+        });
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let mut client = Client::from_io(Box::new(cr), Box::new(cw), None);
+
+        let status = dispatch_tool(&mut client, "daemon_status", json!({}))
+            .await
+            .unwrap();
+        assert!(!status.is_error);
+        assert!(status.text.contains("42"));
+
+        let layout = dispatch_tool(&mut client, "layout_get", json!({}))
+            .await
+            .unwrap();
+        assert!(!layout.is_error);
+
+        let denied = dispatch_tool(&mut client, "session_list", json!({}))
+            .await
+            .unwrap();
+        assert!(denied.is_error);
+        assert!(denied.text.contains("denied"));
+
+        let bad_sig = dispatch_tool(
+            &mut client,
+            "harness_signal",
+            json!({ "id": SessionId::new().to_string(), "signal": "explode" }),
+        )
+        .await;
+        assert!(bad_sig.is_err());
+
+        mock.await.unwrap();
+    }
 }

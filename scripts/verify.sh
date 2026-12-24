@@ -27,6 +27,9 @@ TIERS=(lint smoke unit integration system perf stress torture security)
 
 # Emit "stage<TAB>tier" pairs. Auto-discovers tests/<tier>/* and top-level tests/*.
 all_stages() {
+  if [ -f Cargo.toml ]; then
+    echo -e "fmt\tlint"
+  fi
   echo -e "lint\tlint"
   if [ -f Cargo.toml ]; then
     echo -e "unit\tunit"
@@ -62,7 +65,7 @@ cmd_for() {
     case "$s" in
       fmt)    echo "cargo fmt --check" ;;
       lint)   echo "cargo clippy -q --workspace --all-targets -- -D warnings" ;;
-      unit)   echo "cargo test -q --workspace --lib ${m:+-- $m} --no-fail-fast" ;;
+      unit)   echo "cargo test -q --workspace --lib --bins ${m:+-- $m} --no-fail-fast" ;;
       smoke:smoke_core) echo "cargo test -q -p aibterm-core --test smoke_core ${m:+-- $m} --no-fail-fast" ;;
       integration:daemon_roundtrip) echo "cargo test -q -p aibterm-daemon --test daemon_roundtrip ${m:+-- $m} --no-fail-fast" ;;
       unit:test_docs_assets) echo "$PYTHON_BIN -m pytest -q tests/unit/test_docs_assets.py ${m:+-k $m}" ;;
