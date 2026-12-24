@@ -6,8 +6,8 @@ Thank you for contributing! Please review our [Code of Conduct](CODE_OF_CONDUCT.
 
 - Rust toolchain pinned in `rust-toolchain.toml` (with `rustfmt` and `clippy`).
 - macOS or Linux (Windows crash survival is deferred — see [docs/PLAN-resilience.md](docs/PLAN-resilience.md)).
-- On Linux, GUI build deps: `libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev pkg-config`.
-- Optional: Python 3 + `pytest` for `tests/unit/test_docs_assets.py`.
+- On Linux, install Zig 0.17 for the libghostty-vt source build. GUI dependencies include `libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev pkg-config`.
+- Python 3 + `pytest` for `tests/unit/test_docs_assets.py`.
 
 ## Local verification gate
 
