@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Phase 3 real checkpoint/restore & Phase 4 multi-agent (Milestone 5):**
+  - `VtEmulator::restore_snapshot` replay on `CheckpointRestore` with terminal resize reconciliation
+  - Per-harness resume recipes (`claude`, `opencode`, `cursor-agent`, `shell` cwd-only) probing CLI `--help` before injecting `--resume`/`--continue`, with fallback warning
+  - Best-effort `git_ref` capture (`HEAD`, branch, dirty flag) on checkpoints and `Command::CheckpointGc` / `aibterm checkpoint gc` / MCP `checkpoint_gc`
+  - Periodic (`--autocheckpoint-secs` / `AIBTERM_AUTOCHECKPOINT_SECS`), pre-restart, and graceful shutdown autocheckpoint for changed sessions with retention GC (`--autocheckpoint-keep` / `AIBTERM_AUTOCHECKPOINT_KEEP`)
+  - Extended `AgentMeta` lifecycle (`agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, `restart_count`) with background `supervise_agents` and crash-loop breaker (`AIBTERM_CRASH_LOOP_MAX`, `AIBTERM_CRASH_LOOP_WINDOW_SECS`)
+  - Durable Mailbox v2: leases, `ack`/`nack`, TTL expiry, dead-letter queue (`~/.aibterm/mail/dead-letter/`), and real `wait_ms` wakeup via `Notify`
+  - Zero-dependency `swarm.toml` parser (`crates/aibterm-core/src/swarm.rs`) and staggered `SwarmLaunch` (`aibterm swarm launch|list`, `aibterm agent list`, MCP `agent_list` / `swarm_launch`)
+  - Scoped auth tokens (`AuthScope`: `admin`, `agent`, `readonly`) via `--scoped-token SCOPE:TOKEN` / `AIBTERM_SCOPED_TOKENS`
+  - **26** JSON-Schema-typed MCP tools (+6: `checkpoint_gc`, `mailbox_ack`, `mailbox_nack`, `mailbox_dead_letters`, `agent_list`, `swarm_launch`)
+  - 5 new `daemon_roundtrip` integration tests covering VT snapshot replay & git ref, Mailbox v2 lease/ack/dead-letter, staggered swarm launch & filtering, crash-loop breaker, and scoped token boundaries
 - **Phase 2 persistence & ops (Milestone 4):**
   - `sessions.json` crash-safe session & layout journal (`0o600`, `schema_version`, allowlisted env, monotonic serialized writes) with automatic restore-all on daemon startup preserving `SessionId`, `LayoutSpec`, and `AgentMeta` (`--no-restore` / `AIBTERM_NO_RESTORE` opt-out)
   - `aibterm daemon service print|install|uninstall|status` for `launchd` (`KeepAlive` on non-zero exit) and `systemd --user` (`Restart=on-failure`) units

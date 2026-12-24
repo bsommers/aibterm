@@ -47,6 +47,18 @@ struct Args {
     /// Do not restore sessions from sessions.json on startup
     #[arg(long, default_value_t = false, env = "AIBTERM_NO_RESTORE")]
     no_restore: bool,
+
+    /// Scoped token entry `SCOPE:TOKEN` (repeatable; scope is admin|agent|readonly)
+    #[arg(long = "scoped-token")]
+    scoped_tokens: Vec<String>,
+
+    /// Periodic autocheckpoint interval in seconds (0 disables)
+    #[arg(long, default_value_t = 300, env = "AIBTERM_AUTOCHECKPOINT_SECS")]
+    autocheckpoint_secs: u64,
+
+    /// Number of checkpoints retained per session by autocheckpoint GC
+    #[arg(long, default_value_t = 20, env = "AIBTERM_AUTOCHECKPOINT_KEEP")]
+    autocheckpoint_keep: usize,
 }
 
 fn main() -> Result<()> {
@@ -84,11 +96,23 @@ fn main() -> Result<()> {
             args.auth_token
         };
 
+        let mut scoped_tokens = Vec::new();
+        for raw in &args.scoped_tokens {
+            scoped_tokens.push(server::parse_scoped_token_entry(raw)?);
+        }
+        if let Ok(env_list) = std::env::var("AIBTERM_SCOPED_TOKENS") {
+            for part in env_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                scoped_tokens.push(server::parse_scoped_token_entry(part)?);
+            }
+        }
+
         let (conns, max_conns) = server::new_conns();
         let state = Arc::new(Mutex::new(DaemonState::new(
             sock.display().to_string(),
             args.listen.clone(),
             auth,
+            scoped_tokens,
+            args.autocheckpoint_keep,
             conns.clone(),
             max_conns,
             active_log.map(|p| p.display().to_string()),
@@ -99,6 +123,52 @@ fn main() -> Result<()> {
             if restored > 0 {
                 tracing::info!(restored, "restored sessions from journal");
             }
+        }
+
+        // Background agent supervisor (exited detection, auto-restart & crash-loop breaker).
+        {
+            let sup_state = state.clone();
+            let max_restarts = std::env::var("AIBTERM_CRASH_LOOP_MAX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(5);
+            let window_secs = std::env::var("AIBTERM_CRASH_LOOP_WINDOW_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(60);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    state::supervise_agents(&sup_state, max_restarts, window_secs).await;
+                }
+            });
+        }
+
+        // Background autocheckpoint loop (if enabled).
+        if args.autocheckpoint_secs > 0 {
+            let cp_state = state.clone();
+            let secs = args.autocheckpoint_secs;
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await; // skip immediate first tick at startup
+                loop {
+                    tick.tick().await;
+                    let saved = state::autocheckpoint_changed_sessions(
+                        &cp_state,
+                        "auto",
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await;
+                    if saved > 0 {
+                        tracing::info!(saved, "autocheckpoint completed");
+                    }
+                }
+            });
         }
 
         if let Some(addr) = args.listen.clone() {
@@ -153,8 +223,17 @@ fn main() -> Result<()> {
             anyhow::bail!("unix sockets are not supported on this platform")
         };
 
-        // Graceful exit: flush final session metadata to journal, drain sessions under lock,
+        // Graceful exit: best-effort shutdown autocheckpoint for changed sessions,
+        // flush final session metadata to journal, drain sessions under lock,
         // kill outside lock, and remove socket.
+        if args.autocheckpoint_secs > 0 {
+            let _ = state::autocheckpoint_changed_sessions(
+                &state,
+                "shutdown",
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+        }
         state::persist_journal(&state).await;
         let drained: Vec<_> = {
             let mut st = state.lock().await;

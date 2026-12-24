@@ -1,6 +1,6 @@
 use crate::state::DaemonState;
 use aibterm_core::{
-    decode_line, encode_line, AibError, CommandResult, Request, Response, MAX_LINE_BYTES,
+    decode_line, encode_line, AibError, Command, CommandResult, Request, Response, MAX_LINE_BYTES,
     PROTOCOL_VERSION,
 };
 use anyhow::{bail, Result};
@@ -8,6 +8,80 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Mutex, Semaphore};
+
+/// Authorization scope attached to a daemon auth token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthScope {
+    Admin,
+    Agent,
+    Readonly,
+}
+
+impl AuthScope {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "admin" => Ok(Self::Admin),
+            "agent" => Ok(Self::Agent),
+            "readonly" | "read-only" | "ro" => Ok(Self::Readonly),
+            other => bail!("unknown auth scope `{other}` (expected admin, agent, or readonly)"),
+        }
+    }
+
+    pub fn allows(&self, cmd: &Command) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Readonly => matches!(
+                cmd,
+                Command::DaemonStatus
+                    | Command::DaemonHealth
+                    | Command::Hello { .. }
+                    | Command::Help
+                    | Command::SessionList
+                    | Command::SessionReadScreen { .. }
+                    | Command::ScreensRead { .. }
+                    | Command::LayoutGet
+                    | Command::CheckpointList { .. }
+                    | Command::HarnessList
+                    | Command::AgentList { .. }
+                    | Command::MailboxDeadLetters { .. }
+            ),
+            Self::Agent => {
+                Self::Readonly.allows(cmd)
+                    || matches!(
+                        cmd,
+                        Command::SessionCreate { .. }
+                            | Command::SessionAttach { .. }
+                            | Command::SessionWrite { .. }
+                            | Command::SessionWriteBytes { .. }
+                            | Command::SessionResize { .. }
+                            | Command::SessionScroll { .. }
+                            | Command::SessionKey { .. }
+                            | Command::SessionMouse { .. }
+                            | Command::SessionPaste { .. }
+                            | Command::SessionFocus { .. }
+                            | Command::CheckpointCreate { .. }
+                            | Command::MailboxSend { .. }
+                            | Command::MailboxRecv { .. }
+                            | Command::MailboxAck { .. }
+                            | Command::MailboxNack { .. }
+                            | Command::AgentMetaUpdate { .. }
+                            | Command::Ui { .. }
+                    )
+            }
+        }
+    }
+}
+
+pub fn parse_scoped_token_entry(raw: &str) -> Result<(AuthScope, String)> {
+    let Some((scope_s, token)) = raw.split_once(':') else {
+        bail!("invalid scoped token `{raw}` (expected SCOPE:TOKEN)");
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("scoped token for `{scope_s}` must not be empty");
+    }
+    Ok((AuthScope::parse(scope_s.trim())?, token.to_string()))
+}
 
 /// Maximum simultaneous client connections (unix + tcp combined).
 pub const MAX_CONNECTIONS: usize = 256;
@@ -199,9 +273,21 @@ async fn process_line(line: &[u8], state: &Arc<Mutex<DaemonState>>) -> Response 
     }
     {
         let st = state.lock().await;
-        if let Err(e) = st.check_auth(&req.auth) {
+        let scope = match st.check_auth(&req.auth) {
+            Ok(s) => s,
+            Err(e) => {
+                drop(st);
+                return auth_failure(req.id, e).await;
+            }
+        };
+        if !scope.allows(&req.cmd) {
             drop(st);
-            return auth_failure(req.id, e).await;
+            return Response::err(
+                req.id,
+                AibError::msg(format!(
+                    "auth scope `{scope:?}` is not permitted to run this command"
+                )),
+            );
         }
     }
     let result = crate::state::dispatch(state, req.cmd).await;
@@ -212,4 +298,51 @@ async fn process_line(line: &[u8], state: &Arc<Mutex<DaemonState>>) -> Response 
 async fn auth_failure(id: u64, e: AibError) -> Response {
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     Response::err(id, e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aibterm_core::{AgentAddr, MailMessage, SessionId};
+
+    #[test]
+    fn auth_scope_permissions_match_tiers() {
+        let sid = SessionId::new();
+        assert!(AuthScope::Admin.allows(&Command::DaemonShutdown));
+        assert!(AuthScope::Readonly.allows(&Command::DaemonHealth));
+        assert!(AuthScope::Readonly.allows(&Command::SessionList));
+        assert!(AuthScope::Readonly.allows(&Command::AgentList { group: None }));
+        assert!(!AuthScope::Readonly.allows(&Command::SessionCreate {
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+        }));
+        assert!(!AuthScope::Readonly.allows(&Command::DaemonShutdown));
+
+        assert!(AuthScope::Agent.allows(&Command::SessionCreate {
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+        }));
+        assert!(AuthScope::Agent.allows(&Command::MailboxSend {
+            to: AgentAddr::session(sid),
+            msg: MailMessage {
+                subject: "s".into(),
+                body: "b".into(),
+                from: None,
+                ttl_secs: None,
+                max_deliveries: None,
+            },
+        }));
+        assert!(!AuthScope::Agent.allows(&Command::SessionKill { id: sid }));
+        assert!(!AuthScope::Agent.allows(&Command::DaemonShutdown));
+
+        let (sc, tok) = parse_scoped_token_entry("readonly:abc-123").unwrap();
+        assert_eq!(sc, AuthScope::Readonly);
+        assert_eq!(tok, "abc-123");
+        assert!(parse_scoped_token_entry("badentry").is_err());
+        assert!(parse_scoped_token_entry("agent:").is_err());
+    }
 }

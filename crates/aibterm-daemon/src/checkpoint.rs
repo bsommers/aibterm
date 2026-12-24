@@ -1,12 +1,14 @@
 use aibterm_core::{
-    checkpoints_dir, ensure_private_dir, AgentMeta, AibError, CheckpointId, CheckpointInfo,
-    SessionId,
+    checkpoints_dir, ensure_private_dir, AgentMeta, AibError, CheckpointGcResult, CheckpointId,
+    CheckpointInfo, GitRef, SessionId,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
@@ -59,12 +61,14 @@ impl CheckpointStore {
         vt_snapshot: Vec<u8>,
     ) -> anyhow::Result<CheckpointInfo> {
         let id = CheckpointId::new();
+        let git_ref = capture_git_ref(Path::new(&cwd));
         let info = CheckpointInfo {
             id,
             session_id,
             label,
             created_at: Utc::now().to_rfc3339(),
             agent_meta,
+            git_ref,
         };
         let scrubbed_env = scrub_env(env);
         let rec = CheckpointRecord {
@@ -138,6 +142,117 @@ impl CheckpointStore {
         }
         Ok(rec)
     }
+
+    /// Garbage-collect corrupt, unsupported-schema, over-quota, and expired checkpoints.
+    pub fn gc(
+        &self,
+        max_per_session: usize,
+        max_age_secs: Option<u64>,
+    ) -> anyhow::Result<CheckpointGcResult> {
+        let mut by_session: HashMap<SessionId, Vec<(CheckpointInfo, PathBuf)>> = HashMap::new();
+        let mut corrupt_removed = 0usize;
+        let now = Utc::now();
+
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let parsed = fs::read(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|d| serde_json::from_slice::<CheckpointRecord>(&d).map_err(Into::into));
+            match parsed {
+                Ok(rec) if rec.schema_version == SUPPORTED_SCHEMA_VERSION => {
+                    by_session
+                        .entry(rec.info.session_id)
+                        .or_default()
+                        .push((rec.info, path));
+                }
+                _ => {
+                    if fs::remove_file(&path).is_ok() {
+                        corrupt_removed += 1;
+                    }
+                }
+            }
+        }
+
+        let mut kept = 0usize;
+        let mut removed = 0usize;
+
+        for (_sid, mut items) in by_session {
+            items.sort_by(|a, b| b.0.created_at.cmp(&a.0.created_at));
+            for (idx, (info, path)) in items.into_iter().enumerate() {
+                let over_count = max_per_session > 0 && idx >= max_per_session;
+                let too_old = max_age_secs
+                    .and_then(|max_s| {
+                        DateTime::parse_from_rfc3339(&info.created_at)
+                            .ok()
+                            .map(|dt| {
+                                now.signed_duration_since(dt.with_timezone(&Utc))
+                                    .num_seconds()
+                                    > max_s as i64
+                            })
+                    })
+                    .unwrap_or(false);
+                if over_count || too_old {
+                    if fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    } else {
+                        kept += 1;
+                    }
+                } else {
+                    kept += 1;
+                }
+            }
+        }
+
+        Ok(CheckpointGcResult {
+            kept,
+            removed,
+            corrupt_removed,
+        })
+    }
+}
+
+/// Capture best-effort git HEAD, branch, and dirty flag for `cwd`.
+pub fn capture_git_ref(cwd: &Path) -> Option<GitRef> {
+    let head_out = ProcessCommand::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !head_out.status.success() {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if head.is_empty() {
+        return None;
+    }
+    let branch = ProcessCommand::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|b| !b.is_empty() && b != "HEAD");
+    let dirty = ProcessCommand::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| !o.stdout.is_empty())
+        .unwrap_or(false);
+    Some(GitRef {
+        head,
+        branch,
+        dirty,
+    })
 }
 
 pub(crate) fn scrub_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -240,6 +355,7 @@ mod tests {
                     label: format!("v{ver}"),
                     created_at: Utc::now().to_rfc3339(),
                     agent_meta: AgentMeta::default(),
+                    git_ref: None,
                 },
                 cwd: "/tmp".into(),
                 argv: vec!["/bin/sh".into()],
@@ -288,6 +404,7 @@ mod tests {
             harness: Some(aibterm_core::HarnessKind::Claude),
             label: Some("worker-alpha".into()),
             notes: Some("before refactor".into()),
+            ..Default::default()
         };
         let raw_snap = vec![0x1b, 0x5b, 0x33, 0x32, 0x6d, 0x6f, 0x6b, 0x00, 0xff];
 
@@ -355,5 +472,85 @@ mod tests {
             store.load(CheckpointId::new()),
             Err(AibError::CheckpointNotFound(_))
         ));
+    }
+
+    #[test]
+    fn gc_removes_corrupt_over_quota_and_expired_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new_in(dir.path().to_path_buf()).unwrap();
+        let sid = SessionId::new();
+
+        for i in 0..3 {
+            let id = CheckpointId::new();
+            let rec = CheckpointRecord {
+                schema_version: SUPPORTED_SCHEMA_VERSION,
+                info: CheckpointInfo {
+                    id,
+                    session_id: sid,
+                    label: format!("c{i}"),
+                    created_at: format!("2026-12-0{}T00:00:00Z", i + 1),
+                    agent_meta: AgentMeta::default(),
+                    git_ref: None,
+                },
+                cwd: "/tmp".into(),
+                argv: vec!["/bin/sh".into()],
+                env: vec![],
+                cols: 80,
+                rows: 24,
+                screen_text: String::new(),
+                vt_snapshot_b64: String::new(),
+            };
+            fs::write(
+                dir.path().join(format!("{id}.json")),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+        }
+        // Very old checkpoint that fails max_age_secs even within keep quota
+        let old_id = CheckpointId::new();
+        let old_rec = CheckpointRecord {
+            schema_version: SUPPORTED_SCHEMA_VERSION,
+            info: CheckpointInfo {
+                id: old_id,
+                session_id: SessionId::new(),
+                label: "ancient".into(),
+                created_at: "2020-01-01T00:00:00Z".into(),
+                agent_meta: AgentMeta::default(),
+                git_ref: None,
+            },
+            cwd: "/tmp".into(),
+            argv: vec!["/bin/sh".into()],
+            env: vec![],
+            cols: 80,
+            rows: 24,
+            screen_text: String::new(),
+            vt_snapshot_b64: String::new(),
+        };
+        fs::write(
+            dir.path().join(format!("{old_id}.json")),
+            serde_json::to_vec(&old_rec).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.path().join("bad.json"), b"{corrupt").unwrap();
+
+        let res = store.gc(2, Some(365 * 24 * 3600)).unwrap();
+        assert_eq!(res.kept, 2);
+        assert_eq!(res.removed, 2);
+        assert_eq!(res.corrupt_removed, 1);
+
+        let left = store.list(None).unwrap();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].label, "c2");
+        assert_eq!(left[1].label, "c1");
+    }
+
+    #[test]
+    fn capture_git_ref_handles_repo_and_non_repo() {
+        let non_repo = tempfile::tempdir().unwrap();
+        assert!(capture_git_ref(non_repo.path()).is_none());
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let git_ref = capture_git_ref(repo_root).expect("should detect git repo");
+        assert_eq!(git_ref.head.len(), 40);
     }
 }

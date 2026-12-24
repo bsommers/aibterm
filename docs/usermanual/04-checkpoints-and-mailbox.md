@@ -8,19 +8,25 @@
 aibterm checkpoint create <session-id> --label before-refactor
 aibterm checkpoint list --session <session-id>
 aibterm checkpoint restore <checkpoint-id>
+aibterm checkpoint gc --keep 20 [--max-age-secs 86400]
 ```
 
-A checkpoint is stored atomically (`0o600`) with `schema_version`, VT snapshot, screen text, cwd/argv, allowlisted env (secrets and unknown vars excluded), size, and `AgentMeta`. `list` skips corrupt files and unsupported schema versions with a warning; `load` validates `schema_version`. Restore respawns the recorded process in `cwd` at the saved `cols`×`rows` with its allowlisted env and harness metadata, and adds the new session to the active layout.
+A checkpoint is stored atomically (`0o600`) with `schema_version`, VT snapshot, screen text, cwd/argv, allowlisted env (secrets and unknown vars excluded), size, `AgentMeta`, and best-effort `git_ref` (`HEAD`, branch, dirty flag). `list` skips corrupt files and unsupported schema versions with a warning; `load` validates `schema_version`. Restore replays the VT snapshot via `VtEmulator::restore_snapshot` (resizing if needed), resolves per-harness resume flags off-lock (`claude`, `opencode`, `cursor-agent` probe `--help` before injecting `--resume`/`--continue` and warn on fallback; `shell` is cwd-only), and adds the session to the active layout.
+
+`aibtermd` automatically checkpoints changed sessions periodically (`--autocheckpoint-secs`, default `300`, `0` disables), before harness restart, and on graceful shutdown, then runs retention GC (`--autocheckpoint-keep`, default `20`).
 
 TUI: `Ctrl-b` then `c` checkpoints the focused session. GUI: right-click → Checkpoint.
 
-## Mailbox
+## Mailbox v2
 
-Durable per-agent FIFO persisted under `~/.aibterm/mail/` (reloaded on daemon restart; `wait_ms` waiters wake via `Notify`):
+Durable per-agent queue persisted under `~/.aibterm/mail/` (with dead-letter storage under `~/.aibterm/mail/dead-letter/`). Supports leases, `ack`/`nack`, TTL expiry, delivery caps, automatic reload/reclaim on daemon restart, and real `wait_ms` wakeup via `Notify`:
 
 ```bash
-aibterm mail send session:<id> --subject ping --body hello
-aibterm mail recv session:<id>
+aibterm mail send session:<id> --subject ping --body hello [--ttl-secs 300] [--max-deliveries 3]
+aibterm mail recv session:<id> [--wait-ms 5000] [--lease-ms 30000]
+aibterm mail ack <msg-id> [--token <lease-token>]
+aibterm mail nack <msg-id> [--token <lease-token>] [--no-requeue]
+aibterm mail dead-letters [--agent session:<id>]
 ```
 
 Prefer mailbox over relying on shared chat alone ([AGENTS.md](../../AGENTS.md)).

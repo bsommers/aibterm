@@ -20,6 +20,23 @@ pub enum RestartPolicy {
     SignalResume,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumePlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub strategy: String,
+    pub warning: Option<String>,
+}
+
+fn cli_supports_flag(program: &str, flag: &str) -> bool {
+    let Ok(out) = Command::new(program).arg("--help").output() else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stdout.contains(flag) || stderr.contains(flag)
+}
+
 fn which_bin(names: &[&str]) -> Option<PathBuf> {
     for n in names {
         if let Ok(p) = which::which(n) {
@@ -90,7 +107,13 @@ impl Harness for ShellHarness {
     fn spawn_cmd(&self, opts: &HarnessOpts) -> Command {
         let bin = self.binary_path().unwrap();
         let mut cmd = Command::new(bin);
-        cmd.arg("-l");
+        if opts.args.is_empty() {
+            cmd.arg("-l");
+        } else {
+            for a in &opts.args {
+                cmd.arg(a);
+            }
+        }
         if let Some(cwd) = &opts.cwd {
             cmd.current_dir(cwd);
         }
@@ -164,6 +187,16 @@ impl Registry {
         kind: &HarnessKind,
         opts: &HarnessOpts,
     ) -> Result<(PathBuf, Vec<String>, PathBuf), String> {
+        if let HarnessKind::Custom(bin) = kind {
+            if bin.trim().is_empty() {
+                return Err("custom harness binary path must not be empty".into());
+            }
+            let cwd =
+                opts.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                });
+            return Ok((PathBuf::from(bin), opts.args.clone(), cwd));
+        }
         let h = self
             .get(kind)
             .ok_or_else(|| format!("unknown harness: {}", kind.as_str()))?;
@@ -173,7 +206,7 @@ impl Registry {
                 kind.as_str()
             ));
         }
-        if !h.detect() && !matches!(kind, HarnessKind::Shell | HarnessKind::Custom(_)) {
+        if !h.detect() && !matches!(kind, HarnessKind::Shell) {
             return Err(format!(
                 "harness not available: {} (binary not on PATH)",
                 kind.as_str()
@@ -191,6 +224,134 @@ impl Registry {
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         Ok((program, args, cwd))
+    }
+
+    /// Resolve a per-harness resume command, probing the CLI's `--help` output
+    /// before injecting version-sensitive flags. Falls back to `saved_argv` with
+    /// a warning when a flag is unsupported.
+    pub fn resolve_resume(
+        &self,
+        kind: Option<&HarnessKind>,
+        saved_argv: &[String],
+        resume_id: Option<&str>,
+    ) -> ResumePlan {
+        self.resolve_resume_with_probe(kind, saved_argv, resume_id, cli_supports_flag)
+    }
+
+    pub fn resolve_resume_with_probe<F>(
+        &self,
+        kind: Option<&HarnessKind>,
+        saved_argv: &[String],
+        resume_id: Option<&str>,
+        probe: F,
+    ) -> ResumePlan
+    where
+        F: Fn(&str, &str) -> bool,
+    {
+        let default_prog = || {
+            std::env::var("SHELL")
+                .or_else(|_| Ok::<_, std::env::VarError>("/bin/sh".into()))
+                .unwrap_or_else(|_| "/bin/sh".into())
+        };
+        let program = saved_argv
+            .first()
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                kind.and_then(|k| self.get(k))
+                    .and_then(|h| h.binary_path())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(default_prog)
+            });
+        let base_args: Vec<String> = if saved_argv.len() > 1 {
+            saved_argv[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        match kind {
+            Some(HarnessKind::Claude) => {
+                if let Some(id) = resume_id.filter(|s| !s.is_empty()) {
+                    if probe(&program, "--resume") {
+                        return ResumePlan {
+                            program,
+                            args: vec!["--resume".into(), id.to_string()],
+                            strategy: "claude-resume-id".into(),
+                            warning: None,
+                        };
+                    }
+                }
+                if probe(&program, "--continue") {
+                    ResumePlan {
+                        program,
+                        args: vec!["--continue".into()],
+                        strategy: "claude-continue".into(),
+                        warning: None,
+                    }
+                } else {
+                    ResumePlan {
+                        program,
+                        args: base_args,
+                        strategy: "relaunch-fallback".into(),
+                        warning: Some(
+                            "claude binary does not advertise --resume/--continue; relaunching without resume flag"
+                                .into(),
+                        ),
+                    }
+                }
+            }
+            Some(HarnessKind::OpenCode) => {
+                if probe(&program, "--continue") {
+                    ResumePlan {
+                        program,
+                        args: vec!["--continue".into()],
+                        strategy: "opencode-continue".into(),
+                        warning: None,
+                    }
+                } else {
+                    ResumePlan {
+                        program,
+                        args: base_args,
+                        strategy: "relaunch-fallback".into(),
+                        warning: Some(
+                            "opencode binary does not advertise --continue; relaunching without resume flag"
+                                .into(),
+                        ),
+                    }
+                }
+            }
+            Some(HarnessKind::CursorAgent) => {
+                if probe(&program, "--resume") {
+                    let args = if let Some(id) = resume_id.filter(|s| !s.is_empty()) {
+                        vec!["--resume".into(), id.to_string()]
+                    } else {
+                        vec!["--resume".into()]
+                    };
+                    ResumePlan {
+                        program,
+                        args,
+                        strategy: "cursor-agent-resume".into(),
+                        warning: None,
+                    }
+                } else {
+                    ResumePlan {
+                        program,
+                        args: base_args,
+                        strategy: "relaunch-fallback".into(),
+                        warning: Some(
+                            "cursor-agent binary does not advertise --resume; relaunching without resume flag"
+                                .into(),
+                        ),
+                    }
+                }
+            }
+            _ => ResumePlan {
+                program,
+                args: base_args,
+                strategy: "cwd-only".into(),
+                warning: None,
+            },
+        }
     }
 
     pub fn signal_policy(&self, kind: &HarnessKind, signal: &HarnessSignal) -> RestartPolicy {
@@ -236,5 +397,123 @@ mod tests {
             .resolve_spawn(&HarnessKind::Grok, &HarnessOpts::default())
             .unwrap_err();
         assert!(err.contains("detect-only"));
+    }
+
+    #[test]
+    fn custom_and_shell_args_resolve_for_spawn() {
+        let reg = Registry::new();
+        let (prog, args, _) = reg
+            .resolve_spawn(
+                &HarnessKind::Custom("/bin/sh".into()),
+                &HarnessOpts {
+                    args: vec!["-c".into(), "exit 1".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(prog, PathBuf::from("/bin/sh"));
+        assert_eq!(args, vec!["-c", "exit 1"]);
+
+        let (_, shell_args, _) = reg
+            .resolve_spawn(
+                &HarnessKind::Shell,
+                &HarnessOpts {
+                    args: vec!["-c".into(), "true".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(shell_args, vec!["-c", "true"]);
+    }
+
+    #[test]
+    fn resume_recipes_probe_flags_and_warn_on_fallback() {
+        let reg = Registry::new();
+
+        // Claude with resume_id + --resume
+        let p = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::Claude),
+            &["claude".into()],
+            Some("sess-42"),
+            |_, flag| flag == "--resume",
+        );
+        assert_eq!(p.args, vec!["--resume", "sess-42"]);
+        assert_eq!(p.strategy, "claude-resume-id");
+        assert!(p.warning.is_none());
+
+        // Claude without resume_id falls back to --continue
+        let p = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::Claude),
+            &["claude".into()],
+            None,
+            |_, flag| flag == "--continue",
+        );
+        assert_eq!(p.args, vec!["--continue"]);
+        assert_eq!(p.strategy, "claude-continue");
+        assert!(p.warning.is_none());
+
+        // Claude with no supported flags emits warning and preserves saved args
+        let p = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::Claude),
+            &["claude".into(), "--model".into(), "opus".into()],
+            Some("sess-42"),
+            |_, _| false,
+        );
+        assert_eq!(p.args, vec!["--model", "opus"]);
+        assert_eq!(p.strategy, "relaunch-fallback");
+        assert!(p.warning.is_some());
+
+        // OpenCode --continue and fallback
+        let p = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::OpenCode),
+            &["opencode".into()],
+            None,
+            |_, flag| flag == "--continue",
+        );
+        assert_eq!(p.args, vec!["--continue"]);
+        assert_eq!(p.strategy, "opencode-continue");
+        let p_fb = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::OpenCode),
+            &["opencode".into()],
+            None,
+            |_, _| false,
+        );
+        assert_eq!(p_fb.strategy, "relaunch-fallback");
+        assert!(p_fb.warning.is_some());
+
+        // CursorAgent with and without resume_id, plus fallback
+        let p = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::CursorAgent),
+            &["agent".into()],
+            Some("cur-7"),
+            |_, flag| flag == "--resume",
+        );
+        assert_eq!(p.args, vec!["--resume", "cur-7"]);
+        let p_no_id = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::CursorAgent),
+            &["agent".into()],
+            None,
+            |_, flag| flag == "--resume",
+        );
+        assert_eq!(p_no_id.args, vec!["--resume"]);
+        let p_fb = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::CursorAgent),
+            &["agent".into()],
+            None,
+            |_, _| false,
+        );
+        assert_eq!(p_fb.strategy, "relaunch-fallback");
+        assert!(p_fb.warning.is_some());
+
+        // Shell is cwd-only
+        let p = reg.resolve_resume_with_probe(
+            Some(&HarnessKind::Shell),
+            &["/bin/sh".into(), "-l".into()],
+            None,
+            |_, _| true,
+        );
+        assert_eq!(p.args, vec!["-l"]);
+        assert_eq!(p.strategy, "cwd-only");
+        assert!(p.warning.is_none());
     }
 }

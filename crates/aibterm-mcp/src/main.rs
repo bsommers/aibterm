@@ -223,11 +223,20 @@ fn tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "checkpoint_restore",
-            "Restore a checkpoint",
+            "Restore a checkpoint (replays VT snapshot and resolves per-harness resume)",
             json!({
                 "id": { "type": "string", "description": "Checkpoint UUID" }
             }),
             &["id"],
+        ),
+        tool_def(
+            "checkpoint_gc",
+            "Garbage-collect old, over-quota, and corrupt checkpoints",
+            json!({
+                "max_per_session": { "type": "integer", "minimum": 0, "description": "Max checkpoints to keep per session (default 20)" },
+                "max_age_secs": { "type": "integer", "minimum": 1, "description": "Optional max age in seconds" }
+            }),
+            &[],
         ),
         tool_def(
             "mailbox_send",
@@ -235,16 +244,63 @@ fn tool_defs() -> Vec<Value> {
             json!({
                 "to": { "type": "string", "description": "Recipient agent address (default \"broadcast\")" },
                 "subject": { "type": "string", "description": "Message subject" },
-                "body": { "type": "string", "description": "Message body" }
+                "body": { "type": "string", "description": "Message body" },
+                "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional message TTL in seconds" },
+                "max_deliveries": { "type": "integer", "minimum": 1, "description": "Optional max delivery attempts before dead-letter (default 3)" }
             }),
             &[],
         ),
         tool_def(
             "mailbox_recv",
-            "Receive mailbox message",
+            "Receive mailbox message (optionally leased)",
             json!({
                 "agent": { "type": "string", "description": "Recipient agent address (default \"broadcast\")" },
-                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Long-poll duration in ms (0..500, default 200)" }
+                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Long-poll duration in ms (0..30000, default 200)" },
+                "lease_ms": { "type": "integer", "minimum": 1, "description": "Optional lease duration in ms; requires mailbox_ack or mailbox_nack" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "mailbox_ack",
+            "Acknowledge and delete a leased mailbox message",
+            json!({
+                "id": { "type": "string", "description": "Message UUID" },
+                "lease_token": { "type": "string", "description": "Lease token returned by mailbox_recv" }
+            }),
+            &["id"],
+        ),
+        tool_def(
+            "mailbox_nack",
+            "Negative-acknowledge a leased mailbox message (requeue or dead-letter)",
+            json!({
+                "id": { "type": "string", "description": "Message UUID" },
+                "lease_token": { "type": "string", "description": "Lease token returned by mailbox_recv" },
+                "requeue": { "type": "boolean", "description": "Requeue message if retries remain (default true)" }
+            }),
+            &["id"],
+        ),
+        tool_def(
+            "mailbox_dead_letters",
+            "List dead-lettered mailbox messages",
+            json!({
+                "agent": { "type": "string", "description": "Optional recipient agent filter" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "agent_list",
+            "List sessions with agent lifecycle metadata",
+            json!({
+                "group": { "type": "string", "description": "Optional swarm/group filter" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "swarm_launch",
+            "Launch a multi-agent swarm from swarm.toml text or a SwarmSpec object",
+            json!({
+                "toml": { "type": "string", "description": "Inline swarm.toml content" },
+                "spec": { "type": "object", "description": "SwarmSpec JSON object (alternative to toml)" }
             }),
             &[],
         ),
@@ -253,7 +309,12 @@ fn tool_defs() -> Vec<Value> {
             "Spawn an AI harness",
             json!({
                 "kind": { "type": "string", "enum": ["shell", "cursor-agent", "claude", "opencode"], "description": "Harness kind (default \"shell\")" },
-                "cwd": { "type": "string", "description": "Working directory for the harness" }
+                "cwd": { "type": "string", "description": "Working directory for the harness" },
+                "agent_id": { "type": "string", "description": "Optional logical agent id" },
+                "group": { "type": "string", "description": "Optional agent group name" },
+                "role": { "type": "string", "description": "Optional agent role" },
+                "parent": { "type": "string", "description": "Optional parent agent id" },
+                "restart_policy": { "type": "string", "enum": ["never", "on_failure", "always"], "description": "Restart policy (default \"never\")" }
             }),
             &[],
         ),
@@ -298,6 +359,8 @@ fn is_idempotent(name: &str) -> bool {
             | "session_screen"
             | "layout_get"
             | "checkpoint_list"
+            | "mailbox_dead_letters"
+            | "agent_list"
             | "harness_list"
     )
 }
@@ -420,6 +483,13 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                 .parse()
                 .map_err(|e: uuid::Error| anyhow::anyhow!(e))?,
         },
+        "checkpoint_gc" => Command::CheckpointGc {
+            max_per_session: args
+                .get("max_per_session")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20) as usize,
+            max_age_secs: args.get("max_age_secs").and_then(|v| v.as_u64()),
+        },
         "mailbox_send" => Command::MailboxSend {
             to: AgentAddr::named(
                 args.get("to")
@@ -439,6 +509,11 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                     .unwrap_or("")
                     .to_string(),
                 from: None,
+                ttl_secs: args.get("ttl_secs").and_then(|v| v.as_u64()),
+                max_deliveries: args
+                    .get("max_deliveries")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
             },
         },
         "mailbox_recv" => Command::MailboxRecv {
@@ -452,9 +527,58 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                 args.get("wait_ms")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(200)
-                    .min(500),
+                    .min(30_000),
             ),
+            lease_ms: args.get("lease_ms").and_then(|v| v.as_u64()),
         },
+        "mailbox_ack" => Command::MailboxAck {
+            id: args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("id required"))?
+                .to_string(),
+            lease_token: args
+                .get("lease_token")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        },
+        "mailbox_nack" => Command::MailboxNack {
+            id: args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("id required"))?
+                .to_string(),
+            lease_token: args
+                .get("lease_token")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            requeue: args
+                .get("requeue")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        },
+        "mailbox_dead_letters" => Command::MailboxDeadLetters {
+            agent: args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .map(AgentAddr::named),
+        },
+        "agent_list" => Command::AgentList {
+            group: args
+                .get("group")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        },
+        "swarm_launch" => {
+            let spec = if let Some(toml) = args.get("toml").and_then(|v| v.as_str()) {
+                SwarmSpec::from_toml_str(toml).map_err(|e| anyhow::anyhow!("{e}"))?
+            } else if let Some(obj) = args.get("spec") {
+                serde_json::from_value::<SwarmSpec>(obj.clone())?
+            } else {
+                anyhow::bail!("either `toml` or `spec` is required")
+            };
+            Command::SwarmLaunch { spec }
+        }
         "harness_spawn" => Command::HarnessSpawn {
             kind: HarnessKind::parse(args.get("kind").and_then(|v| v.as_str()).unwrap_or("shell")),
             opts: HarnessOpts {
@@ -462,6 +586,32 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                     .get("cwd")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                agent_meta: AgentMeta {
+                    agent_id: args
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    group: args
+                        .get("group")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    role: args
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    parent: args
+                        .get("parent")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    restart_policy: args
+                        .get("restart_policy")
+                        .and_then(|v| v.as_str())
+                        .map(AgentRestartPolicy::parse)
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .unwrap_or_default(),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         },
@@ -514,9 +664,15 @@ mod tests {
         .await
         .expect("tools/list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 26);
         assert!(tools.iter().any(|t| t["name"] == "layout_get"));
         assert!(tools.iter().any(|t| t["name"] == "daemon_health"));
+        assert!(tools.iter().any(|t| t["name"] == "checkpoint_gc"));
+        assert!(tools.iter().any(|t| t["name"] == "mailbox_ack"));
+        assert!(tools.iter().any(|t| t["name"] == "mailbox_nack"));
+        assert!(tools.iter().any(|t| t["name"] == "mailbox_dead_letters"));
+        assert!(tools.iter().any(|t| t["name"] == "agent_list"));
+        assert!(tools.iter().any(|t| t["name"] == "swarm_launch"));
         for tool in tools {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(tool["inputSchema"]["properties"].is_object());
@@ -624,7 +780,7 @@ mod tests {
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "aibterm");
         assert_eq!(lines[1]["id"], 2);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 26);
         assert_eq!(lines[2]["error"]["code"], -32700);
         assert_eq!(lines[3]["id"], 3);
         assert_eq!(lines[3]["result"], json!({}));

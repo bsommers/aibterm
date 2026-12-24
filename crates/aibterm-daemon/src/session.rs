@@ -1,8 +1,8 @@
 //! Per-session PTY + VT worker thread.
 
 use aibterm_core::{
-    AgentMeta, HarnessKind, KeyAction, ScreenMode, ScreenSlot, ScrollAction, SessionId,
-    SessionInfo, StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
+    AgentMeta, AgentStatus, HarnessKind, KeyAction, ScreenMode, ScreenSlot, ScrollAction,
+    SessionId, SessionInfo, StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
 };
 use aibterm_pty::PtySession;
 use aibterm_vt::VtEmulator;
@@ -52,6 +52,19 @@ enum WorkerMsg {
     Kill,
 }
 
+pub struct SpawnSpec<'a> {
+    pub id: SessionId,
+    pub cwd: &'a Path,
+    pub program: &'a str,
+    pub args: &'a [&'a str],
+    pub cols: u16,
+    pub rows: u16,
+    pub env: &'a [(String, String)],
+    pub agent_meta: AgentMeta,
+    pub created_at: Option<String>,
+    pub vt_snapshot: Option<Vec<u8>>,
+}
+
 pub struct Session {
     pub id: SessionId,
     pub cwd: String,
@@ -61,6 +74,8 @@ pub struct Session {
     pub created_at: String,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub last_checkpoint_gen: u64,
+    pub restart_timestamps: Vec<std::time::Instant>,
     screen: Arc<Mutex<SharedScreen>>,
     tx: SyncSender<WorkerMsg>,
     cancelled: Arc<AtomicBool>,
@@ -106,6 +121,33 @@ impl Session {
         agent_meta: AgentMeta,
         created_at: Option<String>,
     ) -> anyhow::Result<Self> {
+        Self::spawn_spec(SpawnSpec {
+            id,
+            cwd,
+            program,
+            args,
+            cols,
+            rows,
+            env,
+            agent_meta,
+            created_at,
+            vt_snapshot: None,
+        })
+    }
+
+    pub fn spawn_spec(spec: SpawnSpec<'_>) -> anyhow::Result<Self> {
+        let SpawnSpec {
+            id,
+            cwd,
+            program,
+            args,
+            cols,
+            rows,
+            env,
+            agent_meta,
+            created_at,
+            vt_snapshot,
+        } = spec;
         let pty = PtySession::spawn(cwd, program, args, cols, rows, env)?;
         let argv = pty.argv.clone();
         let cwd_s = pty.cwd.clone();
@@ -181,7 +223,18 @@ impl Session {
         let pty_gate_w = pty_gate.clone();
         let join = thread::Builder::new()
             .name(format!("sess-{id}"))
-            .spawn(move || worker_loop(pty, rx, screen_w, cols, rows, cancelled_w, pty_gate_w))?;
+            .spawn(move || {
+                worker_loop(
+                    pty,
+                    rx,
+                    screen_w,
+                    cols,
+                    rows,
+                    cancelled_w,
+                    pty_gate_w,
+                    vt_snapshot,
+                )
+            })?;
 
         Ok(Self {
             id,
@@ -192,6 +245,8 @@ impl Session {
             created_at: created_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
             argv,
             env: env.to_vec(),
+            last_checkpoint_gen: 0,
+            restart_timestamps: Vec::new(),
             screen,
             tx,
             cancelled,
@@ -202,6 +257,13 @@ impl Session {
 
     pub fn is_alive(&self) -> bool {
         self.screen.lock().unwrap_or_else(|e| e.into_inner()).alive
+    }
+
+    pub fn screen_generation(&self) -> u64 {
+        self.screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     pub fn to_journal_record(&self) -> crate::journal::SessionRecord {
@@ -221,6 +283,10 @@ impl Session {
 
     pub fn info(&self) -> SessionInfo {
         let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut agent_meta = self.agent_meta.clone();
+        if !g.alive && agent_meta.status == AgentStatus::Running {
+            agent_meta.status = AgentStatus::Exited;
+        }
         SessionInfo {
             id: self.id,
             title: g.title.clone(),
@@ -229,8 +295,9 @@ impl Session {
             cols: g.cols,
             rows: g.rows,
             alive: g.alive,
-            harness: self.agent_meta.harness.clone(),
+            harness: agent_meta.harness.clone(),
             created_at: self.created_at.clone(),
+            agent_meta,
         }
     }
 
@@ -368,6 +435,7 @@ impl Drop for CancelOnExit {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     mut pty: PtySession,
     rx: Receiver<WorkerMsg>,
@@ -376,17 +444,39 @@ fn worker_loop(
     rows: u16,
     cancelled: Arc<AtomicBool>,
     pty_gate: Arc<(Mutex<usize>, Condvar)>,
+    vt_snapshot: Option<Vec<u8>>,
 ) {
     let _exit_guard = CancelOnExit {
         cancelled: cancelled.clone(),
         pty_gate: pty_gate.clone(),
     };
-    let mut vt = match VtEmulator::new(cols, rows, 10_000_000) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!("vt init: {e}");
-            return;
-        }
+    let mut vt = match vt_snapshot.filter(|b| !b.is_empty()) {
+        Some(bytes) => match VtEmulator::restore_snapshot(&bytes) {
+            Ok(mut restored) => {
+                if (restored.cols, restored.rows) != (cols, rows) {
+                    let _ = restored.resize(cols, rows);
+                }
+                refresh_screen(&mut restored, &screen);
+                restored
+            }
+            Err(e) => {
+                tracing::warn!("vt snapshot restore failed, starting fresh VT: {e}");
+                match VtEmulator::new(cols, rows, 10_000_000) {
+                    Ok(v) => v,
+                    Err(e2) => {
+                        tracing::error!("vt init: {e2}");
+                        return;
+                    }
+                }
+            }
+        },
+        None => match VtEmulator::new(cols, rows, 10_000_000) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("vt init: {e}");
+                return;
+            }
+        },
     };
 
     loop {

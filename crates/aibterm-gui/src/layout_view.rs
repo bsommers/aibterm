@@ -459,6 +459,7 @@ mod splitter_tests {
             alive: true,
             harness: None,
             created_at: "now".into(),
+            agent_meta: aibterm_core::AgentMeta::default(),
         }
     }
 

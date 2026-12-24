@@ -64,7 +64,12 @@ CLI EXAMPLES
   aibterm session write <id> "echo hi\n"
   aibterm layout auto tile
   aibterm checkpoint create <id> --label before-refactor
-  aibterm mail send session:<id> --subject ping --body hello
+  aibterm checkpoint gc [--keep 20] [--max-age-secs N]
+  aibterm mail send session:<id> --subject ping --body hello [--ttl-secs N]
+  aibterm mail recv session:<id> [--wait-ms 200] [--lease-ms 5000]
+  aibterm mail ack <msg-id> [--token <lease>] | nack <msg-id> | dead-letters
+  aibterm agent list [--group G]
+  aibterm swarm launch swarm.toml | list [--group G]
   aibterm harness spawn claude
   aibterm help
 

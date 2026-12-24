@@ -139,6 +139,7 @@ mod tests {
                         harness: Some(HarnessKind::Claude),
                         label: Some("worker-1".into()),
                         notes: Some("resume me".into()),
+                        ..Default::default()
                     },
                     created_at: Utc::now().to_rfc3339(),
                 },

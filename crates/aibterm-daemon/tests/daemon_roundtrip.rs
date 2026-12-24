@@ -155,6 +155,8 @@ async fn create_write_screen_kill() {
                 subject: "ping".into(),
                 body: "hello".into(),
                 from: None,
+                ttl_secs: None,
+                max_deliveries: None,
             },
         })
         .await
@@ -163,6 +165,7 @@ async fn create_write_screen_kill() {
         .call(Command::MailboxRecv {
             agent: AgentAddr::session(id),
             wait_ms: Some(100),
+            lease_ms: None,
         })
         .await
         .unwrap();
@@ -1099,6 +1102,7 @@ async fn mailbox_recv_wakes_on_send_via_notify() {
             .call(Command::MailboxRecv {
                 agent: AgentAddr::named("notify-target"),
                 wait_ms: Some(500),
+                lease_ms: None,
             })
             .await
             .unwrap();
@@ -1113,6 +1117,8 @@ async fn mailbox_recv_wakes_on_send_via_notify() {
                 from: None,
                 subject: "wake".into(),
                 body: "now".into(),
+                ttl_secs: None,
+                max_deliveries: None,
             },
         })
         .await
@@ -1127,4 +1133,447 @@ async fn mailbox_recv_wakes_on_send_via_notify() {
         elapsed < Duration::from_millis(400),
         "mailbox_recv took {elapsed:?}, expected Notify wakeup well before 500 ms"
     );
+}
+
+#[tokio::test]
+async fn checkpoint_restore_replays_vt_snapshot_and_records_git_ref() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let cwd = env!("CARGO_MANIFEST_DIR").to_string();
+    let id = match c
+        .call(Command::SessionCreate {
+            cwd,
+            cols: 60,
+            rows: 20,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected session, got {other:?}"),
+    };
+
+    let sentinel = "VT_REPLAY_SENTINEL_7741";
+    c.call(Command::SessionWrite {
+        id,
+        data: format!("echo {sentinel}\n"),
+    })
+    .await
+    .unwrap();
+
+    let mut saw = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let CommandResult::Screen { text, .. } = c
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if text.contains(sentinel) {
+                saw = true;
+                break;
+            }
+        }
+    }
+    assert!(saw, "original session did not echo {sentinel}");
+
+    let cp1 = match c
+        .call(Command::CheckpointCreate {
+            session_id: id,
+            label: "cp-1".into(),
+            agent_meta: AgentMeta::default(),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Checkpoint(info) => info,
+        other => panic!("expected checkpoint, got {other:?}"),
+    };
+    assert!(cp1.git_ref.is_some(), "expected git_ref inside repo");
+
+    // Second checkpoint so GC has something to trim.
+    let _cp2 = match c
+        .call(Command::CheckpointCreate {
+            session_id: id,
+            label: "cp-2".into(),
+            agent_meta: AgentMeta::default(),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Checkpoint(info) => info,
+        other => panic!("expected checkpoint 2, got {other:?}"),
+    };
+
+    let restored_id = match c
+        .call(Command::CheckpointRestore {
+            checkpoint_id: cp1.id,
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected restored session, got {other:?}"),
+    };
+
+    // Immediately verify VT snapshot replay without writing to the restored shell.
+    let mut replayed = false;
+    for _ in 0..20 {
+        if let CommandResult::Screen { text, .. } = c
+            .call(Command::SessionReadScreen {
+                id: restored_id,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if text.contains(sentinel) {
+                replayed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(replayed, "restored session did not replay VT snapshot");
+
+    match c
+        .call(Command::CheckpointGc {
+            max_per_session: 1,
+            max_age_secs: None,
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::CheckpointGc(res) => {
+            assert_eq!(res.kept, 1);
+            assert_eq!(res.removed, 1);
+        }
+        other => panic!("expected CheckpointGc, got {other:?}"),
+    }
+
+    let _ = c.call(Command::SessionKill { id }).await;
+    let _ = c.call(Command::SessionKill { id: restored_id }).await;
+}
+
+#[tokio::test]
+async fn mailbox_v2_lease_expiry_redelivery_ack_and_dead_letter() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let agent = AgentAddr::named("lease-worker");
+
+    c.call(Command::MailboxSend {
+        to: agent.clone(),
+        msg: MailMessage {
+            subject: "retry-job".into(),
+            body: "payload".into(),
+            from: None,
+            ttl_secs: None,
+            max_deliveries: Some(2),
+        },
+    })
+    .await
+    .unwrap();
+
+    let first = match c
+        .call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(100),
+            lease_ms: Some(120),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Mail(m) => m,
+        other => panic!("expected first leased mail, got {other:?}"),
+    };
+    assert_eq!(first.delivery_count, 1);
+    assert!(first.lease_token.is_some());
+
+    // Wait for lease to expire and confirm redelivery via long-poll expiry wakeup.
+    let second = match c
+        .call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(1000),
+            lease_ms: Some(5000),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Mail(m) => m,
+        other => panic!("expected redelivered mail, got {other:?}"),
+    };
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.delivery_count, 2);
+
+    c.call(Command::MailboxAck {
+        id: second.id,
+        lease_token: second.lease_token,
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        c.call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(50),
+            lease_ms: Some(1000),
+        })
+        .await
+        .unwrap(),
+        CommandResult::MailEmpty
+    ));
+
+    // Poison message with max_deliveries=1 moves to dead-letter on lease expiry.
+    let poison = match c
+        .call(Command::MailboxSend {
+            to: agent.clone(),
+            msg: MailMessage {
+                subject: "poison".into(),
+                body: "boom".into(),
+                from: None,
+                ttl_secs: None,
+                max_deliveries: Some(1),
+            },
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Mail(m) => m,
+        other => panic!("expected Mail, got {other:?}"),
+    };
+    assert!(matches!(
+        c.call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(100),
+            lease_ms: Some(80),
+        })
+        .await
+        .unwrap(),
+        CommandResult::Mail(_)
+    ));
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    match c
+        .call(Command::MailboxDeadLetters { agent: Some(agent) })
+        .await
+        .unwrap()
+    {
+        CommandResult::MailList { messages } => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].id, poison.id);
+            assert_eq!(
+                messages[0].dead_letter_reason.as_deref(),
+                Some("max_deliveries_exceeded")
+            );
+        }
+        other => panic!("expected MailList, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn swarm_launch_staggers_group_and_agent_list_filters() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let toml = r#"
+[swarm]
+name = "beta"
+stagger_ms = 20
+layout = "tile"
+
+[[agents]]
+id = "coord"
+harness = "shell"
+role = "coordinator"
+
+[[agents]]
+id = "worker"
+harness = "shell"
+role = "worker"
+parent = "coord"
+count = 2
+"#;
+    let spec = SwarmSpec::from_toml_str(toml).expect("valid swarm.toml");
+    let launched = match c.call(Command::SwarmLaunch { spec }).await.unwrap() {
+        CommandResult::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert_eq!(launched.len(), 3);
+
+    let filtered = match c
+        .call(Command::AgentList {
+            group: Some("beta".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert_eq!(filtered.len(), 3);
+    let ids: Vec<_> = filtered
+        .iter()
+        .filter_map(|s| s.agent_meta.agent_id.as_deref())
+        .collect();
+    assert!(ids.contains(&"coord"));
+    assert!(ids.contains(&"worker-1"));
+    assert!(ids.contains(&"worker-2"));
+
+    match c.call(Command::LayoutGet).await.unwrap() {
+        CommandResult::Layout(l) => assert!(matches!(l.root, LayoutNode::Split { .. })),
+        other => panic!("expected Split layout, got {other:?}"),
+    }
+
+    for s in filtered {
+        let _ = c.call(Command::SessionKill { id: s.id }).await;
+    }
+}
+
+#[tokio::test]
+async fn agent_crash_loop_breaker_restarts_then_trips() {
+    let g = start_daemon_env(&[
+        ("AIBTERM_CRASH_LOOP_MAX", "2"),
+        ("AIBTERM_CRASH_LOOP_WINDOW_SECS", "60"),
+    ]);
+    let mut c = connect(&g).await;
+    let sid = match c
+        .call(Command::HarnessSpawn {
+            kind: HarnessKind::Custom("/bin/sh".into()),
+            opts: HarnessOpts {
+                cwd: Some(std::env::temp_dir().display().to_string()),
+                args: vec!["-c".into(), "exit 1".into()],
+                env: vec![],
+                cols: Some(40),
+                rows: Some(12),
+                agent_meta: AgentMeta {
+                    agent_id: Some("crashy".into()),
+                    restart_policy: AgentRestartPolicy::Always,
+                    ..Default::default()
+                },
+            },
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected session, got {other:?}"),
+    };
+
+    let mut tripped = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let CommandResult::SessionList { sessions } = c.call(Command::SessionList).await.unwrap()
+        {
+            if let Some(s) = sessions.iter().find(|s| s.id == sid) {
+                if s.agent_meta.status == AgentStatus::CrashLoop {
+                    assert_eq!(s.agent_meta.restart_count, 2);
+                    tripped = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(tripped, "agent did not trip crash-loop breaker");
+}
+
+#[tokio::test]
+async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
+    let g = start_daemon_env(&[
+        ("AIBTERM_TOKEN", "admin-tok"),
+        ("AIBTERM_SCOPED_TOKENS", "readonly:ro-tok,agent:ag-tok"),
+    ]);
+
+    let mut ro = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("ro-tok".into()),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        ro.call(Command::DaemonHealth).await.unwrap(),
+        CommandResult::DaemonHealth(_)
+    ));
+    assert!(matches!(
+        ro.call(Command::SessionList).await.unwrap(),
+        CommandResult::SessionList { .. }
+    ));
+    match ro
+        .call(Command::SessionCreate {
+            cwd: std::env::temp_dir().display().to_string(),
+            cols: 40,
+            rows: 10,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Error { message } => assert!(message.contains("scope"), "{message}"),
+        other => panic!("expected scope error for readonly create, got {other:?}"),
+    }
+    match ro.call(Command::DaemonShutdown).await.unwrap() {
+        CommandResult::Error { message } => assert!(message.contains("scope"), "{message}"),
+        other => panic!("expected scope error for readonly shutdown, got {other:?}"),
+    }
+
+    let mut ag = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("ag-tok".into()),
+    })
+    .await
+    .unwrap();
+    let ag_sid = match ag
+        .call(Command::SessionCreate {
+            cwd: std::env::temp_dir().display().to_string(),
+            cols: 40,
+            rows: 10,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected agent SessionCreate to succeed, got {other:?}"),
+    };
+    assert!(matches!(
+        ag.call(Command::MailboxSend {
+            to: AgentAddr::named("coord"),
+            msg: MailMessage {
+                subject: "hi".into(),
+                body: "ok".into(),
+                from: None,
+                ttl_secs: None,
+                max_deliveries: None,
+            },
+        })
+        .await
+        .unwrap(),
+        CommandResult::Mail(_)
+    ));
+    match ag.call(Command::DaemonShutdown).await.unwrap() {
+        CommandResult::Error { message } => assert!(message.contains("scope"), "{message}"),
+        other => panic!("expected scope error for agent shutdown, got {other:?}"),
+    }
+
+    let mut admin = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("admin-tok".into()),
+    })
+    .await
+    .unwrap();
+    admin
+        .call(Command::SessionKill { id: ag_sid })
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin.call(Command::DaemonHealth).await.unwrap(),
+        CommandResult::DaemonHealth(_)
+    ));
 }

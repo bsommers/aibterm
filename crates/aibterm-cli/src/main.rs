@@ -71,6 +71,16 @@ enum Commands {
         #[command(subcommand)]
         action: HarnessCmd,
     },
+    /// Agent lifecycle commands
+    Agent {
+        #[command(subcommand)]
+        action: AgentCmd,
+    },
+    /// Multi-agent swarm launcher (`swarm.toml`)
+    Swarm {
+        #[command(subcommand)]
+        action: SwarmCmd,
+    },
     /// Daemon status
     Status,
     /// Structured daemon health, session liveness, journal & log check
@@ -210,6 +220,12 @@ enum CheckpointCmd {
     Restore {
         id: String,
     },
+    Gc {
+        #[arg(long, default_value_t = 20)]
+        keep: usize,
+        #[arg(long)]
+        max_age_secs: Option<u64>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -220,9 +236,52 @@ enum MailCmd {
         subject: String,
         #[arg(long)]
         body: String,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[arg(long)]
+        max_deliveries: Option<u32>,
     },
     Recv {
         agent: String,
+        #[arg(long, default_value_t = 200)]
+        wait_ms: u64,
+        #[arg(long)]
+        lease_ms: Option<u64>,
+    },
+    Ack {
+        id: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    Nack {
+        id: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        no_requeue: bool,
+    },
+    DeadLetters {
+        #[arg(long)]
+        agent: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AgentCmd {
+    List {
+        #[arg(long)]
+        group: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SwarmCmd {
+    Launch {
+        file: PathBuf,
+    },
+    List {
+        #[arg(long)]
+        group: Option<String>,
     },
 }
 
@@ -372,20 +431,65 @@ async fn main() -> Result<()> {
                     CheckpointCmd::Restore { id } => Command::CheckpointRestore {
                         checkpoint_id: id.parse().map_err(|e| anyhow::anyhow!("{e}"))?,
                     },
+                    CheckpointCmd::Gc { keep, max_age_secs } => Command::CheckpointGc {
+                        max_per_session: keep,
+                        max_age_secs,
+                    },
                 },
                 Commands::Mail { action } => match action {
-                    MailCmd::Send { to, subject, body } => Command::MailboxSend {
+                    MailCmd::Send {
+                        to,
+                        subject,
+                        body,
+                        ttl_secs,
+                        max_deliveries,
+                    } => Command::MailboxSend {
                         to: AgentAddr::named(to),
                         msg: MailMessage {
                             subject,
                             body,
                             from: None,
+                            ttl_secs,
+                            max_deliveries,
                         },
                     },
-                    MailCmd::Recv { agent } => Command::MailboxRecv {
+                    MailCmd::Recv {
+                        agent,
+                        wait_ms,
+                        lease_ms,
+                    } => Command::MailboxRecv {
                         agent: AgentAddr::named(agent),
-                        wait_ms: Some(200),
+                        wait_ms: Some(wait_ms),
+                        lease_ms,
                     },
+                    MailCmd::Ack { id, token } => Command::MailboxAck {
+                        id,
+                        lease_token: token,
+                    },
+                    MailCmd::Nack {
+                        id,
+                        token,
+                        no_requeue,
+                    } => Command::MailboxNack {
+                        id,
+                        lease_token: token,
+                        requeue: !no_requeue,
+                    },
+                    MailCmd::DeadLetters { agent } => Command::MailboxDeadLetters {
+                        agent: agent.map(AgentAddr::named),
+                    },
+                },
+                Commands::Agent { action } => match action {
+                    AgentCmd::List { group } => Command::AgentList { group },
+                },
+                Commands::Swarm { action } => match action {
+                    SwarmCmd::Launch { file } => {
+                        let text = std::fs::read_to_string(&file)?;
+                        let spec =
+                            SwarmSpec::from_toml_str(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+                        Command::SwarmLaunch { spec }
+                    }
+                    SwarmCmd::List { group } => Command::AgentList { group },
                 },
                 Commands::Harness { action } => match action {
                     HarnessCmd::List => Command::HarnessList,
@@ -925,6 +1029,15 @@ mod tests {
             vec!["aibterm", "checkpoint", "create", &sid, "--label", "test"],
             vec![
                 "aibterm",
+                "checkpoint",
+                "gc",
+                "--keep",
+                "10",
+                "--max-age-secs",
+                "3600",
+            ],
+            vec![
+                "aibterm",
                 "mail",
                 "send",
                 "worker",
@@ -932,7 +1045,27 @@ mod tests {
                 "s",
                 "--body",
                 "b",
+                "--ttl-secs",
+                "60",
+                "--max-deliveries",
+                "5",
             ],
+            vec![
+                "aibterm",
+                "mail",
+                "recv",
+                "worker",
+                "--lease-ms",
+                "5000",
+                "--wait-ms",
+                "1000",
+            ],
+            vec!["aibterm", "mail", "ack", "m1", "--token", "t1"],
+            vec!["aibterm", "mail", "nack", "m1", "--no-requeue"],
+            vec!["aibterm", "mail", "dead-letters", "--agent", "worker"],
+            vec!["aibterm", "agent", "list", "--group", "alpha"],
+            vec!["aibterm", "swarm", "launch", "swarm.toml"],
+            vec!["aibterm", "swarm", "list", "--group", "alpha"],
             vec!["aibterm", "harness", "signal", &sid, "pause"],
             vec![
                 "aibterm",

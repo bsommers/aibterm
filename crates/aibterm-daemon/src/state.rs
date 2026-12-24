@@ -1,7 +1,8 @@
 use crate::checkpoint::{base64_decode, CheckpointStore};
 use crate::journal::{JournalStore, SessionJournal, JOURNAL_SCHEMA_VERSION};
 use crate::mailbox::Mailbox;
-use crate::session::Session;
+use crate::server::AuthScope;
+use crate::session::{Session, SpawnSpec};
 use aibterm_core::*;
 use aibterm_harness::Registry;
 use chrono::Utc;
@@ -27,6 +28,8 @@ pub struct DaemonState {
     pub socket_display: String,
     pub tcp_listen: Option<String>,
     pub auth_token: Option<String>,
+    pub scoped_tokens: Vec<(AuthScope, String)>,
+    pub autocheckpoint_keep: usize,
     pub conns: Arc<Semaphore>,
     pub max_connections: usize,
     pub log_file: Option<String>,
@@ -35,10 +38,13 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         socket_display: String,
         tcp_listen: Option<String>,
         auth_token: Option<String>,
+        scoped_tokens: Vec<(AuthScope, String)>,
+        autocheckpoint_keep: usize,
         conns: Arc<Semaphore>,
         max_connections: usize,
         log_file: Option<String>,
@@ -60,6 +66,8 @@ impl DaemonState {
             socket_display,
             tcp_listen,
             auth_token,
+            scoped_tokens,
+            autocheckpoint_keep,
             conns,
             max_connections,
             log_file,
@@ -67,22 +75,231 @@ impl DaemonState {
         })
     }
 
-    pub fn check_auth(&self, auth: &Option<String>) -> Result<(), AibError> {
-        match &self.auth_token {
-            None => Ok(()),
-            Some(expected) => {
-                if auth
-                    .as_deref()
-                    .map(|a| ct_eq(a.as_bytes(), expected.as_bytes()))
-                    .unwrap_or(false)
-                {
-                    Ok(())
-                } else {
-                    Err(AibError::AuthFailed)
+    pub fn check_auth(&self, auth: &Option<String>) -> Result<AuthScope, AibError> {
+        if self.auth_token.is_none() && self.scoped_tokens.is_empty() {
+            return Ok(AuthScope::Admin);
+        }
+        let provided = auth.as_deref().unwrap_or("");
+        if let Some(expected) = &self.auth_token {
+            if !provided.is_empty() && ct_eq(provided.as_bytes(), expected.as_bytes()) {
+                return Ok(AuthScope::Admin);
+            }
+        }
+        for (scope, expected) in &self.scoped_tokens {
+            if !provided.is_empty() && ct_eq(provided.as_bytes(), expected.as_bytes()) {
+                return Ok(*scope);
+            }
+        }
+        Err(AibError::AuthFailed)
+    }
+}
+
+/// Snapshot a single session into `CheckpointStore` off-lock.
+pub async fn autocheckpoint_one(
+    state: &Arc<Mutex<DaemonState>>,
+    session_id: SessionId,
+    label: &str,
+    timeout: Duration,
+) -> Result<Option<CheckpointInfo>, AibError> {
+    let (snap_rx, text, cols, rows, cwd, argv, env, agent_meta, checkpoints, current_gen) = {
+        let st = state.lock().await;
+        let Some(s) = st.sessions.get(&session_id) else {
+            return Ok(None);
+        };
+        let snap_rx = s
+            .request_snapshot()
+            .map_err(|e| AibError::msg(e.to_string()))?;
+        let (text, cols, rows) = s.screen_text();
+        (
+            snap_rx,
+            text,
+            cols,
+            rows,
+            s.cwd.clone(),
+            s.argv.clone(),
+            s.env.clone(),
+            s.agent_meta.clone(),
+            st.checkpoints.clone(),
+            s.screen_generation(),
+        )
+    };
+    let snap = tokio::time::timeout(timeout, snap_rx)
+        .await
+        .map_err(|_| AibError::msg("snapshot timeout"))?
+        .map_err(|_| AibError::msg("session worker dead"))?
+        .ok_or_else(|| AibError::msg("snapshot failed"))?;
+    let label_s = label.to_string();
+    let info = run_blocking(move || {
+        checkpoints
+            .create(
+                session_id, label_s, agent_meta, cwd, argv, env, cols, rows, text, snap,
+            )
+            .map_err(|e| AibError::msg(e.to_string()))
+    })
+    .await?;
+    if let Some(s) = state.lock().await.sessions.get_mut(&session_id) {
+        s.last_checkpoint_gen = current_gen;
+    }
+    Ok(Some(info))
+}
+
+/// Checkpoint every session whose screen generation changed since its last
+/// checkpoint, then run retention GC when `autocheckpoint_keep > 0`.
+pub async fn autocheckpoint_changed_sessions(
+    state: &Arc<Mutex<DaemonState>>,
+    label: &str,
+    timeout_per_session: Duration,
+) -> usize {
+    let (dirty_ids, checkpoints, keep) = {
+        let st = state.lock().await;
+        let ids: Vec<SessionId> = st
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.screen_generation() > s.last_checkpoint_gen)
+            .map(|(id, _)| *id)
+            .collect();
+        (ids, st.checkpoints.clone(), st.autocheckpoint_keep)
+    };
+    let mut count = 0usize;
+    for id in dirty_ids {
+        match autocheckpoint_one(state, id, label, timeout_per_session).await {
+            Ok(Some(_)) => count += 1,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session_id = %id, label, error = %e, "autocheckpoint failed");
+            }
+        }
+    }
+    if count > 0 && keep > 0 {
+        let _ = run_blocking(move || {
+            checkpoints
+                .gc(keep, None)
+                .map_err(|e| AibError::msg(e.to_string()))
+        })
+        .await;
+    }
+    count
+}
+
+struct RestartJob {
+    id: SessionId,
+    cwd: String,
+    argv: Vec<String>,
+    cols: u16,
+    rows: u16,
+    env: Vec<(String, String)>,
+    agent_meta: AgentMeta,
+    created_at: String,
+    timestamps: Vec<Instant>,
+}
+
+/// Supervise exited sessions: mark `Exited` when policy is `Never`, or restart
+/// in-place preserving `SessionId` up to `max_restarts` within `window_secs`
+/// before tripping `AgentStatus::CrashLoop`.
+pub async fn supervise_agents(
+    state: &Arc<Mutex<DaemonState>>,
+    max_restarts: usize,
+    window_secs: u64,
+) {
+    let window = Duration::from_secs(window_secs.max(1));
+    let now = Instant::now();
+    let to_restart: Vec<RestartJob> = {
+        let mut st = state.lock().await;
+        let mut jobs = Vec::new();
+        for (id, s) in st.sessions.iter_mut() {
+            if s.is_alive() {
+                continue;
+            }
+            if matches!(
+                s.agent_meta.status,
+                AgentStatus::CrashLoop | AgentStatus::Paused
+            ) {
+                continue;
+            }
+            match s.agent_meta.restart_policy {
+                AgentRestartPolicy::Never => {
+                    s.agent_meta.status = AgentStatus::Exited;
+                }
+                AgentRestartPolicy::OnFailure | AgentRestartPolicy::Always => {
+                    s.restart_timestamps
+                        .retain(|t| now.duration_since(*t) <= window);
+                    if s.restart_timestamps.len() >= max_restarts {
+                        tracing::warn!(
+                            session_id = %id,
+                            restarts = s.restart_timestamps.len(),
+                            window_secs,
+                            "agent tripped crash-loop breaker"
+                        );
+                        s.agent_meta.status = AgentStatus::CrashLoop;
+                        continue;
+                    }
+                    s.restart_timestamps.push(now);
+                    s.agent_meta.restart_count = s.agent_meta.restart_count.saturating_add(1);
+                    s.agent_meta.status = AgentStatus::Running;
+                    jobs.push(RestartJob {
+                        id: *id,
+                        cwd: s.cwd.clone(),
+                        argv: s.argv.clone(),
+                        cols: s.cols,
+                        rows: s.rows,
+                        env: s.env.clone(),
+                        agent_meta: s.agent_meta.clone(),
+                        created_at: s.created_at.clone(),
+                        timestamps: s.restart_timestamps.clone(),
+                    });
+                }
+            }
+        }
+        jobs
+    };
+
+    if to_restart.is_empty() {
+        return;
+    }
+
+    for job in to_restart {
+        let id = job.id;
+        let timestamps = job.timestamps;
+        let res = run_blocking(move || {
+            let program = job
+                .argv
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "/bin/sh".into());
+            let args: Vec<&str> = job.argv.iter().skip(1).map(|a| a.as_str()).collect();
+            Session::spawn_spec(SpawnSpec {
+                id: job.id,
+                cwd: Path::new(&job.cwd),
+                program: &program,
+                args: &args,
+                cols: job.cols,
+                rows: job.rows,
+                env: &job.env,
+                agent_meta: job.agent_meta,
+                created_at: Some(job.created_at),
+                vt_snapshot: None,
+            })
+            .map_err(|e| AibError::msg(e.to_string()))
+        })
+        .await;
+
+        match res {
+            Ok(mut new_sess) => {
+                new_sess.restart_timestamps = timestamps;
+                let old = state.lock().await.sessions.insert(id, new_sess);
+                if let Some(old_sess) = old {
+                    let _ = tokio::task::spawn_blocking(move || drop(old_sess)).await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(session_id = %id, error = %e, "supervisor respawn failed");
+                if let Some(s) = state.lock().await.sessions.get_mut(&id) {
+                    s.agent_meta.status = AgentStatus::CrashLoop;
                 }
             }
         }
     }
+    persist_journal(state).await;
 }
 
 pub async fn dispatch(state: &Arc<Mutex<DaemonState>>, cmd: Command) -> CommandResult {
@@ -610,7 +827,7 @@ async fn dispatch_inner(
             label,
             agent_meta,
         } => {
-            let (snap_rx, text, cols, rows, cwd, argv, env, merged_meta, checkpoints) = {
+            let (snap_rx, text, cols, rows, cwd, argv, env, merged_meta, checkpoints, current_gen) = {
                 let st = state.lock().await;
                 let s = st
                     .sessions
@@ -624,7 +841,24 @@ async fn dispatch_inner(
                     harness: agent_meta.harness.or_else(|| s.agent_meta.harness.clone()),
                     label: agent_meta.label.or_else(|| s.agent_meta.label.clone()),
                     notes: agent_meta.notes.or_else(|| s.agent_meta.notes.clone()),
+                    agent_id: agent_meta
+                        .agent_id
+                        .or_else(|| s.agent_meta.agent_id.clone()),
+                    parent: agent_meta.parent.or_else(|| s.agent_meta.parent.clone()),
+                    group: agent_meta.group.or_else(|| s.agent_meta.group.clone()),
+                    role: agent_meta.role.or_else(|| s.agent_meta.role.clone()),
+                    status: s.agent_meta.status,
+                    restart_policy: if agent_meta.restart_policy != AgentRestartPolicy::Never {
+                        agent_meta.restart_policy
+                    } else {
+                        s.agent_meta.restart_policy
+                    },
+                    resume_id: agent_meta
+                        .resume_id
+                        .or_else(|| s.agent_meta.resume_id.clone()),
+                    restart_count: s.agent_meta.restart_count,
                 };
+                let current_gen = s.screen_generation();
                 (
                     snap_rx,
                     text,
@@ -635,6 +869,7 @@ async fn dispatch_inner(
                     s.env.clone(),
                     merged_meta,
                     st.checkpoints.clone(),
+                    current_gen,
                 )
             };
             let snap = tokio::time::timeout(Duration::from_secs(5), snap_rx)
@@ -659,6 +894,9 @@ async fn dispatch_inner(
                     .map_err(|e| AibError::msg(e.to_string()))
             })
             .await?;
+            if let Some(s) = state.lock().await.sessions.get_mut(&session_id) {
+                s.last_checkpoint_gen = current_gen;
+            }
             CommandResult::Checkpoint(info)
         }
         Command::CheckpointList { session_id } => {
@@ -671,29 +909,52 @@ async fn dispatch_inner(
             .await?;
             CommandResult::CheckpointList { checkpoints: list }
         }
+        Command::CheckpointGc {
+            max_per_session,
+            max_age_secs,
+        } => {
+            let checkpoints = state.lock().await.checkpoints.clone();
+            let res = run_blocking(move || {
+                checkpoints
+                    .gc(max_per_session, max_age_secs)
+                    .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            CommandResult::CheckpointGc(res)
+        }
         Command::CheckpointRestore { checkpoint_id } => {
             let checkpoints = state.lock().await.checkpoints.clone();
+            let rec = run_blocking(move || checkpoints.load(checkpoint_id)).await?;
             let sess = run_blocking(move || {
-                let rec = checkpoints.load(checkpoint_id)?;
-                let _vt_bytes = base64_decode(&rec.vt_snapshot_b64)
+                let plan = aibterm_harness::Registry::new().resolve_resume(
+                    rec.info.agent_meta.harness.as_ref(),
+                    &rec.argv,
+                    rec.info.agent_meta.resume_id.as_deref(),
+                );
+                if let Some(ref warning) = plan.warning {
+                    tracing::warn!(
+                        checkpoint_id = %checkpoint_id,
+                        strategy = %plan.strategy,
+                        "{warning}"
+                    );
+                }
+                let vt_bytes = base64_decode(&rec.vt_snapshot_b64)
                     .map_err(|e| AibError::msg(e.to_string()))?;
-                let program = rec
-                    .argv
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "/bin/zsh".into());
-                let args: Vec<&str> = rec.argv.iter().skip(1).map(|s| s.as_str()).collect();
-                Session::spawn_with_id(
-                    SessionId::new(),
-                    PathBuf::from(&rec.cwd).as_path(),
-                    &program,
-                    &args,
-                    rec.cols,
-                    rec.rows,
-                    &rec.env,
-                    rec.info.agent_meta,
-                    None,
-                )
+                let args: Vec<&str> = plan.args.iter().map(|s| s.as_str()).collect();
+                let mut agent_meta = rec.info.agent_meta;
+                agent_meta.status = AgentStatus::Running;
+                Session::spawn_spec(SpawnSpec {
+                    id: SessionId::new(),
+                    cwd: PathBuf::from(&rec.cwd).as_path(),
+                    program: &plan.program,
+                    args: &args,
+                    cols: rec.cols,
+                    rows: rec.rows,
+                    env: &rec.env,
+                    agent_meta,
+                    created_at: None,
+                    vt_snapshot: (!vt_bytes.is_empty()).then_some(vt_bytes),
+                })
                 .map_err(|e| AibError::msg(e.to_string()))
             })
             .await?;
@@ -720,9 +981,13 @@ async fn dispatch_inner(
             st.mailbox_notify.notify_waiters();
             CommandResult::Mail(env)
         }
-        Command::MailboxRecv { agent, wait_ms } => {
+        Command::MailboxRecv {
+            agent,
+            wait_ms,
+            lease_ms,
+        } => {
             let notify = state.lock().await.mailbox_notify.clone();
-            let max_wait = wait_ms.unwrap_or(0).min(500);
+            let max_wait = wait_ms.unwrap_or(0).min(30_000);
             let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait);
             loop {
                 let notified = notify.notified();
@@ -730,22 +995,112 @@ async fn dispatch_inner(
                 // Register interest before checking the queue so a send right after
                 // unlocking cannot be missed.
                 notified.as_mut().enable();
-                let taken = {
+                let (taken, ops, mail_dir, dl_dir, next_expiry) = {
                     let mut st = state.lock().await;
-                    st.mailbox.take_next(&agent)
+                    let (msg, ops) = st.mailbox.take_next_or_lease(&agent, lease_ms);
+                    let next_exp = st.mailbox.next_lease_expiry(&agent);
+                    (
+                        msg,
+                        ops,
+                        st.mailbox.dir().to_path_buf(),
+                        st.mailbox.dead_letter_dir().to_path_buf(),
+                        next_exp,
+                    )
                 };
-                if let Some((msg, path)) = taken {
+                if !ops.is_empty() {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = std::fs::remove_file(path);
+                        Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops);
                     })
                     .await;
+                }
+                if let Some(msg) = taken {
                     return Ok(CommandResult::Mail(msg));
                 }
-                if tokio::time::Instant::now() >= deadline {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
                     return Ok(CommandResult::MailEmpty);
                 }
-                let _ = tokio::time::timeout_at(deadline, notified).await;
+                let sleep_until = next_expiry
+                    .map(|dt| {
+                        let delta = dt.signed_duration_since(Utc::now()).num_milliseconds();
+                        if delta <= 0 {
+                            now
+                        } else {
+                            (now + Duration::from_millis(delta as u64)).min(deadline)
+                        }
+                    })
+                    .unwrap_or(deadline);
+                let _ = tokio::time::timeout_at(sleep_until, notified).await;
             }
+        }
+        Command::MailboxAck { id, lease_token } => {
+            let (op, mail_dir, dl_dir) = {
+                let mut st = state.lock().await;
+                let op = st.mailbox.ack(&id, lease_token.as_deref())?;
+                (
+                    op,
+                    st.mailbox.dir().to_path_buf(),
+                    st.mailbox.dead_letter_dir().to_path_buf(),
+                )
+            };
+            run_blocking(move || {
+                Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]);
+                Ok(())
+            })
+            .await?;
+            CommandResult::Empty
+        }
+        Command::MailboxNack {
+            id,
+            lease_token,
+            requeue,
+        } => {
+            let (requeued, op, mail_dir, dl_dir, notify) = {
+                let mut st = state.lock().await;
+                let (requeued, op) = st.mailbox.nack(&id, lease_token.as_deref(), requeue)?;
+                (
+                    requeued,
+                    op,
+                    st.mailbox.dir().to_path_buf(),
+                    st.mailbox.dead_letter_dir().to_path_buf(),
+                    st.mailbox_notify.clone(),
+                )
+            };
+            run_blocking(move || {
+                Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]);
+                Ok(())
+            })
+            .await?;
+            if requeued {
+                notify.notify_waiters();
+            }
+            CommandResult::UiAck {
+                detail: if requeued {
+                    "requeued".into()
+                } else {
+                    "dead-lettered".into()
+                },
+            }
+        }
+        Command::MailboxDeadLetters { agent } => {
+            let (messages, ops, mail_dir, dl_dir) = {
+                let mut st = state.lock().await;
+                let (messages, ops) = st.mailbox.dead_letters(agent.as_ref());
+                (
+                    messages,
+                    ops,
+                    st.mailbox.dir().to_path_buf(),
+                    st.mailbox.dead_letter_dir().to_path_buf(),
+                )
+            };
+            if !ops.is_empty() {
+                run_blocking(move || {
+                    Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops);
+                    Ok(())
+                })
+                .await?;
+            }
+            CommandResult::MailList { messages }
         }
         Command::HarnessSpawn { kind, opts } => {
             let (program, args, cwd) = {
@@ -757,17 +1112,23 @@ async fn dispatch_inner(
             let cols = opts.cols.unwrap_or(80);
             let rows = opts.rows.unwrap_or(24);
             let env = opts.env;
+            let mut agent_meta = opts.agent_meta;
+            agent_meta.harness = Some(kind);
+            agent_meta.status = AgentStatus::Running;
             let sess = run_blocking(move || {
                 let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                Session::spawn(
-                    &cwd,
-                    &program.display().to_string(),
-                    &arg_refs,
+                Session::spawn_spec(SpawnSpec {
+                    id: SessionId::new(),
+                    cwd: &cwd,
+                    program: &program.display().to_string(),
+                    args: &arg_refs,
                     cols,
                     rows,
-                    &env,
-                    Some(kind),
-                )
+                    env: &env,
+                    agent_meta,
+                    created_at: None,
+                    vt_snapshot: None,
+                })
                 .map_err(|e| AibError::msg(e.to_string()))
             })
             .await?;
@@ -781,27 +1142,164 @@ async fn dispatch_inner(
             persist_journal(state).await;
             CommandResult::Session(info)
         }
-        Command::HarnessSignal { id, signal } => match signal {
-            HarnessSignal::Pause => {
-                let st = state.lock().await;
+        Command::AgentList { group } => {
+            let st = state.lock().await;
+            let mut sessions: Vec<_> = st
+                .sessions
+                .values()
+                .map(|s| s.info())
+                .filter(|s| match group.as_deref() {
+                    Some(g) => s.agent_meta.group.as_deref() == Some(g),
+                    None => true,
+                })
+                .collect();
+            sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            CommandResult::SessionList { sessions }
+        }
+        Command::AgentMetaUpdate { id, agent_meta } => {
+            let info = {
+                let mut st = state.lock().await;
                 let s = st
                     .sessions
-                    .get(&id)
+                    .get_mut(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                if let Some(h) = agent_meta.harness {
+                    s.agent_meta.harness = Some(h);
+                }
+                if let Some(l) = agent_meta.label {
+                    s.agent_meta.label = Some(l);
+                }
+                if let Some(n) = agent_meta.notes {
+                    s.agent_meta.notes = Some(n);
+                }
+                if let Some(aid) = agent_meta.agent_id {
+                    s.agent_meta.agent_id = Some(aid);
+                }
+                if let Some(p) = agent_meta.parent {
+                    s.agent_meta.parent = Some(p);
+                }
+                if let Some(g) = agent_meta.group {
+                    s.agent_meta.group = Some(g);
+                }
+                if let Some(r) = agent_meta.role {
+                    s.agent_meta.role = Some(r);
+                }
+                if let Some(rid) = agent_meta.resume_id {
+                    s.agent_meta.resume_id = Some(rid);
+                }
+                s.agent_meta.restart_policy = agent_meta.restart_policy;
+                s.info()
+            };
+            persist_journal(state).await;
+            CommandResult::Session(info)
+        }
+        Command::SwarmLaunch { spec } => {
+            let expanded = spec.expand_agents()?;
+            let stagger = Duration::from_millis(spec.stagger_ms);
+            let mut spawned_ids = Vec::with_capacity(expanded.len());
+            let mut spawned_infos = Vec::with_capacity(expanded.len());
+
+            for (idx, agent) in expanded.into_iter().enumerate() {
+                if idx > 0 && !stagger.is_zero() {
+                    tokio::time::sleep(stagger).await;
+                }
+                let opts = HarnessOpts {
+                    cwd: agent.cwd,
+                    args: agent.args,
+                    env: agent.env.clone(),
+                    cols: agent.cols,
+                    rows: agent.rows,
+                    agent_meta: AgentMeta {
+                        harness: Some(agent.harness.clone()),
+                        label: Some(agent.id.clone()),
+                        notes: None,
+                        agent_id: Some(agent.id),
+                        parent: agent.parent,
+                        group: agent.group,
+                        role: agent.role,
+                        status: AgentStatus::Running,
+                        restart_policy: agent.restart_policy,
+                        resume_id: None,
+                        restart_count: 0,
+                    },
+                };
+                let (program, args, cwd) = {
+                    let st = state.lock().await;
+                    st.harnesses
+                        .resolve_spawn(&agent.harness, &opts)
+                        .map_err(AibError::HarnessUnavailable)?
+                };
+                let cols = opts.cols.unwrap_or(80);
+                let rows = opts.rows.unwrap_or(24);
+                let env = opts.env;
+                let agent_meta = opts.agent_meta;
+                let sess = run_blocking(move || {
+                    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                    Session::spawn_spec(SpawnSpec {
+                        id: SessionId::new(),
+                        cwd: &cwd,
+                        program: &program.display().to_string(),
+                        args: &arg_refs,
+                        cols,
+                        rows,
+                        env: &env,
+                        agent_meta,
+                        created_at: None,
+                        vt_snapshot: None,
+                    })
+                    .map_err(|e| AibError::msg(e.to_string()))
+                })
+                .await?;
+                let info = sess.info();
+                let id = sess.id;
+                {
+                    let mut st = state.lock().await;
+                    st.sessions.insert(id, sess);
+                    st.layout.add_session(id);
+                }
+                spawned_ids.push(id);
+                spawned_infos.push(info);
+            }
+
+            if let Some(mode) = spec.layout {
+                if !spawned_ids.is_empty() {
+                    let mut st = state.lock().await;
+                    st.layout = auto_layout(mode, &spawned_ids);
+                }
+            }
+            persist_journal(state).await;
+            CommandResult::SessionList {
+                sessions: spawned_infos,
+            }
+        }
+        Command::HarnessSignal { id, signal } => match signal {
+            HarnessSignal::Pause => {
+                let mut st = state.lock().await;
+                let s = st
+                    .sessions
+                    .get_mut(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
                 // Soft pause: send Ctrl-Z
                 let _ = s.write_bytes(&[0x1a]);
+                s.agent_meta.status = AgentStatus::Paused;
                 CommandResult::Empty
             }
             HarnessSignal::Resume => {
-                let st = state.lock().await;
+                let mut st = state.lock().await;
                 let s = st
                     .sessions
-                    .get(&id)
+                    .get_mut(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
                 let _ = s.write_bytes(b"fg\r");
+                s.agent_meta.status = AgentStatus::Running;
                 CommandResult::Empty
             }
             HarnessSignal::Restart => {
+                let keep = state.lock().await.autocheckpoint_keep;
+                if keep > 0 {
+                    let _ =
+                        autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await;
+                }
                 let (mut old, agent_meta, cwd, cols, rows, argv, env) = {
                     let mut st = state.lock().await;
                     let s = st
@@ -819,6 +1317,8 @@ async fn dispatch_inner(
                     old.kill();
                     let program = argv.first().cloned().unwrap_or_else(|| "/bin/zsh".into());
                     let args: Vec<&str> = argv.iter().skip(1).map(|a| a.as_str()).collect();
+                    let mut meta = agent_meta;
+                    meta.status = AgentStatus::Running;
                     Session::spawn_with_id(
                         SessionId::new(),
                         PathBuf::from(&cwd).as_path(),
@@ -827,7 +1327,7 @@ async fn dispatch_inner(
                         cols,
                         rows,
                         &env,
-                        agent_meta,
+                        meta,
                         None,
                     )
                     .map_err(|e| AibError::msg(e.to_string()))

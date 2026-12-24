@@ -1,11 +1,22 @@
 ---
-status: COMPLETE — Milestone 4 done (ready for Milestone 5)
+status: COMPLETE — Milestone 5 done (Phase 3 & Phase 4 shipped; Phase 5 shim pending ADR)
 next: `./scripts/verify.sh --quick`
 ---
-# Checkpoint — aibterm Milestones 1–4 complete (ready for Milestone 5) — 2026-12-23
-**Status:** COMPLETE — Milestone 4 done (ready for Milestone 5)
+# Checkpoint — aibterm Milestones 1–5 complete (Phase 5 shim pending ADR) — 2026-12-23
+**Status:** COMPLETE — Milestone 5 done (Phase 3 & Phase 4 shipped; Phase 5 shim pending ADR)
 
 ## Done (with evidence)
+- **Milestone 5 (Phase 3 — Real Checkpoint/Restore & Phase 4 — Multi-Agent)** implemented and verified on `main`:
+  - `crates/aibterm-core`: added zero-dep `swarm.rs` (`SwarmSpec`, `SwarmAgentSpec`, `from_toml_str`, `expand_agents`), extended `AgentMeta`/`AgentStatus`/`AgentRestartPolicy`, `GitRef`, `CheckpointGcResult`, `MailMessage` (`ttl_secs`, `max_deliveries`), `MailEnvelope` lease fields, new `Command`/`CommandResult` variants, and updated `help.rs`.
+  - `crates/aibterm-harness`: added per-harness `resolve_resume` / `resolve_resume_with_probe` (`claude`, `opencode`, `cursor-agent` probing `--help` before injecting `--resume`/`--continue` with fallback warning; `shell` cwd-only) + unit tests.
+  - `crates/aibterm-daemon`: wired `VtEmulator::restore_snapshot` in `session.rs` (`SpawnSpec`), moved `resolve_resume` off the daemon state mutex into `run_blocking` in `state.rs`, added `capture_git_ref` and `CheckpointStore::gc`, periodic/pre-restart/shutdown `autocheckpoint_*`, durable Mailbox v2 (`mailbox.rs`: leases, `ack`/`nack`, TTL expiry, dead-letter queue, startup reclaim, real `wait_ms`), `supervise_agents` with crash-loop breaker, `SwarmLaunch` staggered spawn, and `AuthScope` scoped tokens (`server.rs`, `main.rs`).
+  - `crates/aibterm-cli` & `crates/aibterm-mcp`: added `checkpoint gc`, `mail ack|nack|dead-letters`, `agent list`, `swarm launch|list`, and 6 new MCP tools (**26** total typed JSON-Schema tools).
+  - `crates/aibterm-daemon/tests/daemon_roundtrip.rs`: added 5 integration tests (`checkpoint_restore_replays_vt_snapshot_and_records_git_ref`, `mailbox_v2_lease_expiry_redelivery_ack_and_dead_letter`, `swarm_launch_staggers_group_and_agent_list_filters`, `agent_crash_loop_breaker_restarts_then_trips`, `scoped_tokens_enforce_readonly_and_agent_boundaries`).
+  - Docs synced: `AGENTS.md`, `README.md`, `CHANGELOG.md`, `HANDOFF.md`, `docs/PLAN-resilience.md`, `docs/architecture.md`, `docs/running.md`, `docs/usermanual/04-checkpoints-and-mailbox.md`, `docs/usermanual/05-harnesses-and-agents.md`, `docs/index.html`, `docs/CHECKPOINT.md`.
+- Verification run on Milestone 5:
+  - `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release ./scripts/verify.sh --quick` → `PASS 5/5 81s` (`fmt`, `lint` clippy `-D warnings`, `smoke:smoke_core` **3/3**, `unit` **89/89** workspace lib+bins, `unit:test_docs_assets` **4/4**)
+  - `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release cargo test -p aibterm-daemon --test daemon_roundtrip` (unsandboxed) → **25/25 passed** (`2.07s`)
+  - `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release cargo build -q --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui` → **PASS** (`1m22s`)
 - **Milestone 4 (Phase 2 — Persistence & Ops)** implemented and verified on `main`:
   - `crates/aibterm-core`: added `sessions_journal_path()`, `daemon_log_path()`, monotonic `TMP_SEQ` suffix in `atomic_write`, `DaemonHealth` (`healthy` field), `Command::DaemonHealth`, `CommandResult::DaemonHealth`, updated `help.rs`, and added tagged serde roundtrip test.
   - `crates/aibterm-daemon`: added zero-dep `journal.rs` (`sessions.json` with `schema_version`, `0o600`, allowlisted env via `checkpoint::scrub_env`) and `logging.rs` (rotating `0o600` JSON/text log file, 10 MiB `.1` rotation); updated `session.rs` (`agent_meta`, `spawn_with_id`, `is_alive`, `to_journal_record`), `server.rs` (`new_conns() -> (Conns, usize)`), `state.rs` (serialized `persist_journal`, startup `restore_from_journal`, `DaemonHealth`, `AgentMeta` merge/preserve), and `main.rs` (`--log-file`, `--no-log-file`, `--log-format`, `--no-restore`, startup restore, shutdown flush).
@@ -41,11 +52,9 @@ next: `./scripts/verify.sh --quick`
 - **Background tasks / daemons:** none assumed
 
 ## Next steps (exact commands, in order)
-1. `cd /Users/bill/src/terminals/aibterm && ./scripts/verify.sh --quick` → expect `PASS 6/6`.
-2. Plan and implement **Milestone 5 (Phase 3 — Real Checkpoint/Restore & Phase 4 — Multi-Agent)** from `docs/PLAN-resilience.md`:
-   - Wire `VtEmulator::restore_snapshot` + per-harness resume recipes + autocheckpoint/GC.
-   - Durable leased mailbox v2 + `AgentMeta` lifecycle/crash-loop breaker + `swarm.toml`.
+1. `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release ./scripts/verify.sh --quick` → expect `PASS 5/5`.
+2. Draft an ADR amending "daemon owns PTYs" before starting **Phase 5 (`aibterm-shim`)** live PTY survival across `kill -9`.
 3. Optional (only if the user asks): run `./scripts/ci-local.sh` and `git push origin main`.
 
 ## Open questions
-- None blocking Milestone 5. (Phase 5 `aibterm-shim` live PTY survival still requires an ADR before starting.)
+- Phase 5 `aibterm-shim` live PTY survival still requires an ADR before starting.

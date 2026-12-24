@@ -407,6 +407,54 @@ impl HarnessSignal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    #[default]
+    Running,
+    Paused,
+    Exited,
+    CrashLoop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRestartPolicy {
+    #[default]
+    Never,
+    OnFailure,
+    Always,
+}
+
+impl AgentRestartPolicy {
+    pub fn parse(s: &str) -> crate::error::AibResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "never" => Ok(Self::Never),
+            "on_failure" | "on-failure" => Ok(Self::OnFailure),
+            "always" => Ok(Self::Always),
+            _ => Err(crate::error::AibError::msg(format!(
+                "unknown restart policy `{s}` (expected never, on_failure, or always)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRef {
+    pub head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointGcResult {
+    pub kept: usize,
+    pub removed: usize,
+    pub corrupt_removed: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HarnessOpts {
     pub cwd: Option<String>,
@@ -414,6 +462,8 @@ pub struct HarnessOpts {
     pub env: Vec<(String, String)>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
+    #[serde(default)]
+    pub agent_meta: AgentMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -421,6 +471,22 @@ pub struct AgentMeta {
     pub harness: Option<HarnessKind>,
     pub label: Option<String>,
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub status: AgentStatus,
+    #[serde(default)]
+    pub restart_policy: AgentRestartPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+    #[serde(default)]
+    pub restart_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -429,6 +495,10 @@ pub struct MailMessage {
     pub body: String,
     #[serde(default)]
     pub from: Option<AgentAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deliveries: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -443,6 +513,8 @@ pub struct SessionInfo {
     pub alive: bool,
     pub harness: Option<HarnessKind>,
     pub created_at: String,
+    #[serde(default)]
+    pub agent_meta: AgentMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -452,6 +524,8 @@ pub struct CheckpointInfo {
     pub label: String,
     pub created_at: String,
     pub agent_meta: AgentMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<GitRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -462,6 +536,18 @@ pub struct MailEnvelope {
     pub subject: String,
     pub body: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<String>,
+    #[serde(default)]
+    pub delivery_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deliveries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -652,6 +738,11 @@ pub enum Command {
     CheckpointRestore {
         checkpoint_id: CheckpointId,
     },
+    CheckpointGc {
+        max_per_session: usize,
+        #[serde(default)]
+        max_age_secs: Option<u64>,
+    },
     MailboxSend {
         to: AgentAddr,
         msg: MailMessage,
@@ -659,6 +750,35 @@ pub enum Command {
     MailboxRecv {
         agent: AgentAddr,
         wait_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_ms: Option<u64>,
+    },
+    MailboxAck {
+        id: String,
+        #[serde(default)]
+        lease_token: Option<String>,
+    },
+    MailboxNack {
+        id: String,
+        #[serde(default)]
+        lease_token: Option<String>,
+        #[serde(default = "default_true")]
+        requeue: bool,
+    },
+    MailboxDeadLetters {
+        #[serde(default)]
+        agent: Option<AgentAddr>,
+    },
+    AgentList {
+        #[serde(default)]
+        group: Option<String>,
+    },
+    AgentMetaUpdate {
+        id: SessionId,
+        agent_meta: AgentMeta,
+    },
+    SwarmLaunch {
+        spec: crate::SwarmSpec,
     },
     HarnessSpawn {
         kind: HarnessKind,
@@ -731,7 +851,11 @@ pub enum CommandResult {
     CheckpointList {
         checkpoints: Vec<CheckpointInfo>,
     },
+    CheckpointGc(CheckpointGcResult),
     Mail(MailEnvelope),
+    MailList {
+        messages: Vec<MailEnvelope>,
+    },
     MailEmpty,
     HarnessList {
         harnesses: Vec<HarnessListEntry>,
@@ -843,5 +967,49 @@ mod tests {
         let json = serde_json::to_string(&r).unwrap();
         let back: CommandResult = serde_json::from_str(&json).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn phase3_4_results_roundtrip_and_legacy_structs_deserialize() {
+        let gc = CommandResult::CheckpointGc(CheckpointGcResult {
+            kept: 4,
+            removed: 2,
+            corrupt_removed: 1,
+        });
+        let gc_back: CommandResult =
+            serde_json::from_str(&serde_json::to_string(&gc).unwrap()).unwrap();
+        assert_eq!(gc_back, gc);
+
+        let list = CommandResult::MailList { messages: vec![] };
+        let list_back: CommandResult =
+            serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert_eq!(list_back, list);
+
+        let legacy_meta: AgentMeta =
+            serde_json::from_str(r#"{"harness":"claude","label":"w","notes":null}"#).unwrap();
+        assert_eq!(legacy_meta.status, AgentStatus::Running);
+        assert_eq!(legacy_meta.restart_policy, AgentRestartPolicy::Never);
+        assert_eq!(legacy_meta.restart_count, 0);
+
+        let sid = SessionId::new();
+        let cid = CheckpointId::new();
+        let legacy_cp: CheckpointInfo = serde_json::from_str(&format!(
+            r#"{{"id":"{cid}","session_id":"{sid}","label":"old","created_at":"2026-01-01T00:00:00Z","agent_meta":{{}}}}"#
+        ))
+        .unwrap();
+        assert!(legacy_cp.git_ref.is_none());
+
+        let legacy_mail: MailEnvelope = serde_json::from_str(
+            r#"{"id":"m1","to":"a","from":null,"subject":"s","body":"b","created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_mail.delivery_count, 0);
+        assert!(legacy_mail.lease_token.is_none());
+
+        assert_eq!(
+            AgentRestartPolicy::parse("on-failure").unwrap(),
+            AgentRestartPolicy::OnFailure
+        );
+        assert!(AgentRestartPolicy::parse("bogus").is_err());
     }
 }
