@@ -68,13 +68,7 @@ fn start_daemon_env(extra: &[(&str, &str)]) -> DaemonGuard {
 #[tokio::test]
 async fn create_write_screen_kill() {
     let guard = start_daemon();
-    let mut client = Client::connect(ConnectOpts {
-        unix: Some(guard.sock.clone()),
-        tcp: None,
-        auth_token: None,
-    })
-    .await
-    .expect("connect");
+    let mut client = connect(&guard).await;
 
     let status = client.call(Command::DaemonStatus).await.unwrap();
     assert!(matches!(status, CommandResult::DaemonStatus(_)));
@@ -256,13 +250,7 @@ async fn vim_escape_and_exit() {
         return;
     }
     let guard = start_daemon();
-    let mut client = Client::connect(ConnectOpts {
-        unix: Some(guard.sock.clone()),
-        tcp: None,
-        auth_token: None,
-    })
-    .await
-    .expect("connect");
+    let mut client = connect(&guard).await;
 
     let cwd = std::env::temp_dir().display().to_string();
     let created = client
@@ -430,14 +418,27 @@ async fn vim_escape_and_exit() {
 
 // ---- Phase 0 hardening tests ----
 
+// The socket path can appear between bind and listen. Retry only this
+// transport race, without sending Hello before auth and overload tests.
+async fn connect_raw(options: ConnectOpts) -> anyhow::Result<Client> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match Client::connect(options.clone()).await {
+            Err(err)
+                if tokio::time::Instant::now() < deadline
+                    && err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn connect(g: &DaemonGuard) -> Client {
-    Client::connect(ConnectOpts {
-        unix: Some(g.sock.clone()),
-        tcp: None,
-        auth_token: None,
-    })
-    .await
-    .expect("connect")
+    connect_raw(opts(g)).await.expect("connect")
 }
 
 #[tokio::test]
@@ -771,7 +772,7 @@ async fn connect_retry_waits_for_a_daemon_that_starts_late() {
 async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
     let g = start_daemon_env(&[("AIBTERM_TOKEN", "secret-test-token")]);
 
-    let mut no_auth = Client::connect(ConnectOpts {
+    let mut no_auth = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: None,
@@ -785,7 +786,7 @@ async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
         other => panic!("expected auth error, got {other:?}"),
     }
 
-    let mut wrong_auth = Client::connect(ConnectOpts {
+    let mut wrong_auth = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("wrong-token".into()),
@@ -799,7 +800,7 @@ async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
         other => panic!("expected auth error, got {other:?}"),
     }
 
-    let mut valid_auth = Client::connect(ConnectOpts {
+    let mut valid_auth = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("secret-test-token".into()),
@@ -1478,7 +1479,7 @@ async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
         ("AIBTERM_SCOPED_TOKENS", "readonly:ro-tok,agent:ag-tok"),
     ]);
 
-    let mut ro = Client::connect(ConnectOpts {
+    let mut ro = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("ro-tok".into()),
@@ -1511,7 +1512,7 @@ async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
         other => panic!("expected scope error for readonly shutdown, got {other:?}"),
     }
 
-    let mut ag = Client::connect(ConnectOpts {
+    let mut ag = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("ag-tok".into()),
@@ -1551,7 +1552,7 @@ async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
         other => panic!("expected scope error for agent shutdown, got {other:?}"),
     }
 
-    let mut admin = Client::connect(ConnectOpts {
+    let mut admin = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("admin-tok".into()),
