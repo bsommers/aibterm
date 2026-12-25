@@ -26,8 +26,8 @@ Install scopes (pick one; default is --local):
   --prefix DIR      Install into custom prefix (DIR/bin, DIR/share/$TOOL_NAME)
 
 Options:
-  --copy            Copy files instead of symlinking (default for --global)
-  --skip-build      Use existing target/release binaries
+  --copy            Select copy mode (both modes link to installed copies)
+  --skip-build      Use existing release binaries (honors CARGO_TARGET_DIR)
   --dry-run         Print actions without modifying the filesystem
   --force           Overwrite existing unmanaged installation
   --uninstall       Remove installed files for the selected scope
@@ -135,7 +135,13 @@ if [ "$SKIP_BUILD" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
   (cd "$REPO_ROOT" && cargo build --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-gui -p aibterm-mcp)
 fi
 
-RELEASE="$REPO_ROOT/target/release"
+# Build runs from the workspace root, including for relative target paths.
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+case "$TARGET_DIR" in
+  /*) ;;
+  *) TARGET_DIR="$REPO_ROOT/$TARGET_DIR" ;;
+esac
+RELEASE="$TARGET_DIR/release"
 for b in "${BINS[@]}"; do
   if [ ! -x "$RELEASE/$b" ] && [ "$DRY_RUN" -eq 0 ]; then
     echo "error: missing binary $RELEASE/$b (build failed or use without --skip-build)" >&2
@@ -197,7 +203,7 @@ cat <<EOF >&2
 
 Next steps:
   1. aibterm init                 # create ~/.aibterm data dirs
-  2. aibterm doctor               # verify install + environment
-  3. aibterm daemon start         # start aibtermd
+  2. aibterm daemon start         # start aibtermd
+  3. aibterm doctor               # verify install + environment
   4. aibterm guide                # full workflow guide
 EOF
