@@ -20,7 +20,25 @@ Phase 1 **detect-only**: `grok`, `agy`, `pi`, `devin`.
 
 `AgentMeta` tracks `agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, and `restart_count`. A background supervisor automatically restarts exited sessions according to `restart_policy` and trips `CrashLoop` after `AIBTERM_CRASH_LOOP_MAX` (default `5`) restarts within `AIBTERM_CRASH_LOOP_WINDOW_SECS` (default `60`).
 
-Launch a staggered group from a `swarm.toml` manifest:
+Save this example as `swarm.toml`. Launching it creates two real shell sessions in the same daemon.
+
+```toml
+[swarm]
+name = "my-group"
+stagger_ms = 250
+layout = "tile"
+
+[[agents]]
+id = "worker"
+harness = "shell"
+role = "reviewer"
+count = 2
+restart_policy = "never"
+```
+
+The [manifest parser](../../crates/aibterm-core/src/swarm.rs) supports a subset of TOML. Use quoted strings and unique IDs. The example expands to `worker-1` and `worker-2`. At most 64 agents may be expanded. Optional agent fields include `parent`, `group`, `cwd`, `args`, `env` (an array of `KEY=value` strings), `cols` and `rows`. Keep secrets out of saved manifests.
+
+Launch and inspect the group with the following commands. To clean up, match each agent to its session and use `aibterm session kill ID` for those shells.
 
 ```bash
 aibterm swarm launch swarm.toml
@@ -31,6 +49,8 @@ aibterm agent list [--group my-group]
 ## Scoped tokens
 
 Start `aibtermd` with repeatable `--scoped-token SCOPE:TOKEN` flags (or comma-separated `AIBTERM_SCOPED_TOKENS`) where `SCOPE` is `admin`, `agent`, or `readonly` to restrict remote or agent callers.
+
+See [permissions and tool arguments](../interfaces.md) before assigning scopes.
 
 ## MCP
 

@@ -114,7 +114,7 @@
         <span class="pill">v0.1.0</span>
         <span class="pill">10 crates</span>
         <span class="pill pass">verify --quick ✓</span>
-        <span class="pill amber">Phase 1.5</span>
+        <span class="pill amber">macOS + Linux</span>
       </div>
       <div class="actions">
         <button type="button" id="copy-install" aria-label="Copy install commands">Copy quickstart</button>
@@ -178,10 +178,9 @@
           <img src="assets/examples/workflow-session-roundtrip.svg" alt="Session roundtrip workflow" />
           <h3>Session roundtrip</h3>
           <div style="position:relative">
-            <pre id="ex-session"><button class="copy-btn" type="button" data-copy="ex-session">Copy</button>cargo run -p aibterm-daemon &amp;
-cargo run -p aibterm-cli -- session create --shell /bin/sh
-cargo run -p aibterm-cli -- session write &lt;id&gt; "printf 'aibterm-ok\\n'\\n"
-cargo run -p aibterm-cli -- session screen &lt;id&gt;</pre>
+            <pre id="ex-session"><button class="copy-btn" type="button" data-copy="ex-session">Copy</button>sid=$(aibterm session create --shell /bin/sh | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+aibterm session write "$sid" 'echo aibterm-$((6*7))\n'
+aibterm session screen "$sid"</pre>
           </div>
         </article>
         <article class="card hud">
@@ -192,7 +191,7 @@ cargo run -p aibterm-cli -- session screen &lt;id&gt;</pre>
 aibtermd --listen 127.0.0.1:7422
 # local
 aibterm remote ssh user@host
-AIBTERM_TCP=127.0.0.1:7422 AIBTERM_TOKEN=&lt;token&gt; aibterm status</pre>
+AIBTERM_TCP=127.0.0.1:7422 aibterm status  # second terminal with AIBTERM_TOKEN set</pre>
           </div>
         </article>
       </div>
@@ -206,6 +205,9 @@ AIBTERM_TCP=127.0.0.1:7422 AIBTERM_TOKEN=&lt;token&gt; aibterm status</pre>
         <a class="hud" href="running.md"><h3>Running</h3><p>Install, env, CLI reference.</p></a>
         <a class="hud" href="how-to.md"><h3>How-to</h3><p>Recipes with diagrams.</p></a>
         <a class="hud" href="usermanual/README.md"><h3>User manual</h3><p>Seven-chapter guide.</p></a>
+        <a class="hud" href="operations.md"><h3>Operations</h3><p>State, recovery and maintenance.</p></a>
+        <a class="hud" href="interfaces.md"><h3>Agent interfaces</h3><p>MCP tools, protocol and permissions.</p></a>
+        <a class="hud" href="repository.md"><h3>Repository guide</h3><p>Crate map and API documentation.</p></a>
         <a class="hud" href="TESTING.md"><h3>Testing</h3><p>verify.sh gates &amp; smoke.</p></a>
         <a class="hud" href="EVIDENCE.md"><h3>Evidence</h3><p>Command → result log.</p></a>
         <a class="hud" href="adr/001-daemon-ipc-vt.md"><h3>ADR 001</h3><p>Daemon IPC &amp; VT choice.</p></a>
@@ -221,8 +223,13 @@ AIBTERM_TCP=127.0.0.1:7422 AIBTERM_TOKEN=&lt;token&gt; aibterm status</pre>
   <script>
     const install = `git clone https://github.com/bsommers/aibterm.git
 cd aibterm
-cargo build --workspace
-cargo run -p aibterm-daemon`;
+./scripts/install.sh --local
+export PATH="$HOME/.local/bin:$PATH"
+aibterm init
+aibterm daemon start
+aibterm doctor
+aibterm session create
+aibterm gui`;
     document.getElementById('copy-install').addEventListener('click', async () => {
       await navigator.clipboard.writeText(install);
       const b = document.getElementById('copy-install');

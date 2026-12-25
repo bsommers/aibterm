@@ -17,6 +17,8 @@ aibterm daemon restart [--listen ADDR] [-y]   # stop + start; keeps previous --l
 
 You can also run `aibtermd` directly in the foreground (`Ctrl-C` / `SIGTERM` removes the socket cleanly; a single-instance `flock` prevents a second daemon from hijacking a live socket).
 
+Before stopping the daemon, save work inside each shell. The [recovery guide](../operations.md) explains what is restored after a restart and what is lost.
+
 ## Persistence & user service
 
 - **Session journal:** `aibtermd` atomically writes `~/.aibterm/sessions.json` (`0o600`) after session and layout changes and on graceful shutdown, preserving `SessionId`, `cwd`/`pwd`, `argv`, allowlisted env, `cols`×`rows`, `AgentMeta`, and `LayoutSpec`. On restart (including after `SIGKILL`), sessions and layout are automatically restored with the same IDs (pass `--no-restore` or set `AIBTERM_NO_RESTORE=1` to start empty).

@@ -2,6 +2,10 @@
 
 [← Docs hub](README.md)
 
+## Setup
+
+Install the [build prerequisites](running.md#prerequisites). Use `python3 -m venv .venv` outside the checkout or another preferred Python environment. Install `pytest` there and set `PYTHON` to that interpreter if it differs from `python3`. The runner writes `target/verify/summary.tsv` and one log per stage. A partial run keeps earlier results for other stages. Run `./scripts/verify.sh` for a fresh full summary.
+
 ## Quick gate
 
 ```bash
@@ -48,6 +52,6 @@ PY
 | Surface | Smoke |
 |---------|-------|
 | CLI | `aibterm status` after daemon start |
-| TUI | `aibterm tui` → `?` help |
+| TUI | `aibterm tui` → Ctrl-b then `?` for help |
 | GUI | `aibterm gui` → Help menu |
 | MCP | `echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \| aibterm-mcp` |
