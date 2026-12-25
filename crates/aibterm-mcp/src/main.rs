@@ -147,8 +147,8 @@ fn tool_defs() -> Vec<Value> {
             "Create a shell session",
             json!({
                 "cwd": { "type": "string", "description": "Working directory for the shell" },
-                "cols": { "type": "integer", "minimum": 1, "description": "Initial columns (default 80)" },
-                "rows": { "type": "integer", "minimum": 1, "description": "Initial rows (default 24)" },
+                "cols": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Initial columns (default 80)" },
+                "rows": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Initial rows (default 24)" },
                 "shell": { "type": "string", "description": "Shell binary path override" }
             }),
             &[],
@@ -233,7 +233,7 @@ fn tool_defs() -> Vec<Value> {
             "checkpoint_gc",
             "Garbage-collect old, over-quota, and corrupt checkpoints",
             json!({
-                "max_per_session": { "type": "integer", "minimum": 0, "description": "Max checkpoints to keep per session (default 20)" },
+                "max_per_session": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Max checkpoints to keep per session (default 20)" },
                 "max_age_secs": { "type": "integer", "minimum": 1, "description": "Optional max age in seconds" }
             }),
             &[],
@@ -246,7 +246,7 @@ fn tool_defs() -> Vec<Value> {
                 "subject": { "type": "string", "description": "Message subject" },
                 "body": { "type": "string", "description": "Message body" },
                 "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional message TTL in seconds" },
-                "max_deliveries": { "type": "integer", "minimum": 1, "description": "Optional max delivery attempts before dead-letter (default 3)" }
+                "max_deliveries": { "type": "integer", "minimum": 1, "maximum": 4294967295u64, "description": "Optional max delivery attempts before dead-letter (default 3)" }
             }),
             &[],
         ),
@@ -370,19 +370,22 @@ struct ToolOutput {
     is_error: bool,
 }
 
-/// Run a tool, transparently reconnecting if the daemon restarted. Mutating tools are
-/// never replayed (the first attempt may have been applied); the next call just works.
+/// Validate arguments before connecting, then run the tool with transparent reconnect
+/// if the daemon restarted. Mutating tools are never replayed (the first attempt may
+/// have been applied); the next call just works.
 async fn call_tool(client: &mut Option<Client>, name: &str, args: Value) -> Result<ToolOutput> {
+    let cmd = build_command(name, &args)?;
     if client.is_none() {
         *client = Some(connect(Duration::from_secs(10)).await?);
     }
-    let first = dispatch_tool(client.as_mut().expect("connected"), name, args.clone()).await;
+    let first = dispatch_command(client.as_mut().expect("connected"), cmd).await;
     match first {
         Err(e) if is_connection_error(&e) => {
             *client = connect(Duration::from_secs(10)).await.ok();
             if is_idempotent(name) {
                 if let Some(c) = client.as_mut() {
-                    match dispatch_tool(c, name, args).await {
+                    let retry_cmd = build_command(name, &args)?;
+                    match dispatch_command(c, retry_cmd).await {
                         Ok(out) => return Ok(out),
                         Err(retry_err) => {
                             if is_connection_error(&retry_err) {
@@ -403,7 +406,53 @@ async fn call_tool(client: &mut Option<Client>, name: &str, args: Value) -> Resu
     }
 }
 
-async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<ToolOutput> {
+fn parse_opt_u64(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let n = v
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("{key} must be an integer between {min} and {max}"))?;
+    if n < min || n > max {
+        anyhow::bail!("{key} must be between {min} and {max} (got {n})");
+    }
+    Ok(Some(n))
+}
+
+fn parse_opt_u16(args: &Value, key: &str, min: u16, max: u16) -> Result<Option<u16>> {
+    parse_opt_u64(args, key, u64::from(min), u64::from(max))?
+        .map(|n| u16::try_from(n).map_err(|_| anyhow::anyhow!("{key} out of range for u16")))
+        .transpose()
+}
+
+fn parse_opt_u32(args: &Value, key: &str, min: u32, max: u32) -> Result<Option<u32>> {
+    parse_opt_u64(args, key, u64::from(min), u64::from(max))?
+        .map(|n| u32::try_from(n).map_err(|_| anyhow::anyhow!("{key} out of range for u32")))
+        .transpose()
+}
+
+fn parse_opt_usize(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<usize>> {
+    parse_opt_u64(args, key, min, max)?
+        .map(|n| usize::try_from(n).map_err(|_| anyhow::anyhow!("{key} out of range for usize")))
+        .transpose()
+}
+
+fn parse_opt_bool(args: &Value, key: &str) -> Result<Option<bool>> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool()
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("{key} must be a boolean"))
+}
+
+fn build_command(name: &str, args: &Value) -> Result<Command> {
     let cmd = match name {
         "daemon_status" => Command::DaemonStatus,
         "daemon_health" => Command::DaemonHealth,
@@ -414,8 +463,8 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| std::env::current_dir().unwrap().display().to_string()),
-            cols: args.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16,
-            rows: args.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16,
+            cols: parse_opt_u16(args, "cols", 1, u16::MAX)?.unwrap_or(80),
+            rows: parse_opt_u16(args, "rows", 1, u16::MAX)?.unwrap_or(24),
             shell: args
                 .get("shell")
                 .and_then(|v| v.as_str())
@@ -484,11 +533,9 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                 .map_err(|e: uuid::Error| anyhow::anyhow!(e))?,
         },
         "checkpoint_gc" => Command::CheckpointGc {
-            max_per_session: args
-                .get("max_per_session")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20) as usize,
-            max_age_secs: args.get("max_age_secs").and_then(|v| v.as_u64()),
+            max_per_session: parse_opt_usize(args, "max_per_session", 0, u64::from(u32::MAX))?
+                .unwrap_or(20),
+            max_age_secs: parse_opt_u64(args, "max_age_secs", 1, u64::MAX)?,
         },
         "mailbox_send" => Command::MailboxSend {
             to: AgentAddr::named(
@@ -509,11 +556,8 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                     .unwrap_or("")
                     .to_string(),
                 from: None,
-                ttl_secs: args.get("ttl_secs").and_then(|v| v.as_u64()),
-                max_deliveries: args
-                    .get("max_deliveries")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as u32),
+                ttl_secs: parse_opt_u64(args, "ttl_secs", 1, u64::MAX)?,
+                max_deliveries: parse_opt_u32(args, "max_deliveries", 1, u32::MAX)?,
             },
         },
         "mailbox_recv" => Command::MailboxRecv {
@@ -523,13 +567,8 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                     .unwrap_or("broadcast")
                     .to_string(),
             ),
-            wait_ms: Some(
-                args.get("wait_ms")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(200)
-                    .min(30_000),
-            ),
-            lease_ms: args.get("lease_ms").and_then(|v| v.as_u64()),
+            wait_ms: Some(parse_opt_u64(args, "wait_ms", 0, 30_000)?.unwrap_or(200)),
+            lease_ms: parse_opt_u64(args, "lease_ms", 1, u64::MAX)?,
         },
         "mailbox_ack" => Command::MailboxAck {
             id: args
@@ -552,10 +591,7 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
                 .get("lease_token")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
-            requeue: args
-                .get("requeue")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
+            requeue: parse_opt_bool(args, "requeue")?.unwrap_or(true),
         },
         "mailbox_dead_letters" => Command::MailboxDeadLetters {
             agent: args
@@ -626,12 +662,22 @@ async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<T
         "harness_list" => Command::HarnessList,
         other => anyhow::bail!("unknown tool: {other}"),
     };
+    Ok(cmd)
+}
+
+async fn dispatch_command(client: &mut Client, cmd: Command) -> Result<ToolOutput> {
     let result = client.call(cmd).await?;
     let is_error = matches!(result, CommandResult::Error { .. });
     Ok(ToolOutput {
         text: serde_json::to_string_pretty(&result)?,
         is_error,
     })
+}
+
+#[cfg(test)]
+async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<ToolOutput> {
+    let cmd = build_command(name, &args)?;
+    dispatch_command(client, cmd).await
 }
 
 fn parse_id(v: Option<&Value>) -> Result<SessionId> {
@@ -908,6 +954,137 @@ mod tests {
         )
         .await;
         assert!(bad_sig.is_err());
+
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_numeric_args_fail_before_contacting_daemon() {
+        let mut client = None;
+        let cases = [
+            ("session_create", json!({ "cols": 0 })),
+            ("session_create", json!({ "cols": 65536 })),
+            ("session_create", json!({ "cols": -1 })),
+            ("session_create", json!({ "cols": 80.5 })),
+            ("session_create", json!({ "cols": "80" })),
+            ("session_create", json!({ "rows": 0 })),
+            ("session_create", json!({ "rows": 65536 })),
+            ("session_create", json!({ "rows": -2 })),
+            ("session_create", json!({ "rows": 24.5 })),
+            ("mailbox_send", json!({ "max_deliveries": 0 })),
+            ("mailbox_send", json!({ "max_deliveries": 4294967296u64 })),
+            ("mailbox_send", json!({ "max_deliveries": -1 })),
+            ("mailbox_send", json!({ "max_deliveries": 1.5 })),
+            ("mailbox_send", json!({ "ttl_secs": 0 })),
+            ("mailbox_send", json!({ "ttl_secs": -1 })),
+            ("mailbox_send", json!({ "ttl_secs": 2.5 })),
+            ("mailbox_recv", json!({ "wait_ms": 30001 })),
+            ("mailbox_recv", json!({ "wait_ms": -1 })),
+            ("mailbox_recv", json!({ "wait_ms": 10.5 })),
+            ("mailbox_recv", json!({ "lease_ms": 0 })),
+            ("mailbox_recv", json!({ "lease_ms": -5 })),
+            ("mailbox_recv", json!({ "lease_ms": 1.5 })),
+            ("checkpoint_gc", json!({ "max_per_session": 4294967296u64 })),
+            ("checkpoint_gc", json!({ "max_per_session": -1 })),
+            ("checkpoint_gc", json!({ "max_per_session": 2.5 })),
+            ("checkpoint_gc", json!({ "max_age_secs": 0 })),
+            ("checkpoint_gc", json!({ "max_age_secs": -1 })),
+            ("checkpoint_gc", json!({ "max_age_secs": 1.5 })),
+            ("mailbox_nack", json!({ "id": "abc", "requeue": "yes" })),
+        ];
+
+        for (i, (name, args)) in cases.iter().enumerate() {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": i + 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            })
+            .to_string();
+            let resp = handle_request_line(&req, &mut client).await.unwrap();
+            assert_eq!(resp["result"]["isError"], true, "{name} {args}");
+            assert!(
+                client.is_none(),
+                "must not connect to daemon for invalid {name} {args}"
+            );
+        }
+
+        // Valid boundaries succeed in build_command.
+        assert!(build_command("session_create", &json!({ "cols": 1, "rows": 65535 })).is_ok());
+        assert!(build_command(
+            "mailbox_send",
+            &json!({ "ttl_secs": 1, "max_deliveries": 4294967295u64 })
+        )
+        .is_ok());
+        assert!(build_command("mailbox_recv", &json!({ "wait_ms": 0, "lease_ms": 1 })).is_ok());
+        assert!(build_command("mailbox_recv", &json!({ "wait_ms": 30000 })).is_ok());
+        assert!(build_command("checkpoint_gc", &json!({ "max_per_session": 0 })).is_ok());
+        assert!(build_command(
+            "checkpoint_gc",
+            &json!({ "max_per_session": 4294967295u64 })
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn mcp_daemon_wire_error_recovers_on_next_call() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let mock = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(sr).lines();
+            let mut count = 0;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let req: Request = decode_line(line.as_bytes()).unwrap();
+                count += 1;
+                let result = match (count, req.cmd) {
+                    (1, Command::MailboxSend { .. }) => CommandResult::Error {
+                        message: "ttl_secs exceeds supported timestamp range".into(),
+                    },
+                    (2, Command::DaemonStatus) => CommandResult::DaemonStatus(DaemonStatus {
+                        version: VERSION.into(),
+                        pid: 99,
+                        socket: "/tmp/mock.sock".into(),
+                        tcp_listen: None,
+                        session_count: 0,
+                        uptime_secs: 1,
+                    }),
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                let resp = Response::ok(req.id, result);
+                sw.write_all(&encode_line(&resp).unwrap()).await.unwrap();
+                sw.flush().await.unwrap();
+                if count == 2 {
+                    break;
+                }
+            }
+        });
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let mut client = Some(Client::from_io(Box::new(cr), Box::new(cw), None));
+
+        let err_resp = handle_request_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mailbox_send","arguments":{"ttl_secs":300000000000000}}}"#,
+            &mut client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err_resp["result"]["isError"], true);
+        assert!(err_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ttl_secs"));
+
+        let ok_resp = handle_request_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"daemon_status","arguments":{}}}"#,
+            &mut client,
+        )
+        .await
+        .unwrap();
+        assert!(ok_resp["result"].get("isError").is_none());
+        assert!(ok_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("99"));
 
         mock.await.unwrap();
     }

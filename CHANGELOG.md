@@ -33,6 +33,11 @@ All notable changes to this project are documented in this file.
 - **Tests, docs & CI hygiene (Milestone 3):** `fmt` and `--bins` wired into `scripts/verify.sh`, expanded daemon/CLI/MCP/docs unit tests, synchronized `HANDOFF.md` / user manual / `architecture.md`, `macos-latest` CI job, `.github/workflows/release.yml`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`
 
 ### Fixed
+- **2026-12-24 review follow-ups:**
+  - Surfaced mailbox persistence errors from `Mailbox::apply_disk_ops_in`, serialized mailbox disk operations with `mailbox_io_lock` across concurrent handlers, and added rollback/two-phase `prepare`/`commit` helpers so failed lease/ack/nack writes preserve in-memory state
+  - Added checked integer parsing and aligned JSON Schema maxima in `aibterm-mcp`, validating arguments before connecting to `aibtermd`
+  - Separated current-run verification verdict (`last.tsv`, `STATUS`, `junit.xml`) from cumulative history (`summary.tsv`) in `scripts/verify.sh`, added `VERIFY_OUT`, and placed Cargo `--no-fail-fast` before `-- <pattern>`
+  - Consolidated duplicate `.github/CONTRIBUTING.md` and `.github/CODE_OF_CONDUCT.md` into the root community guides
 - **Phase 0b client fixes:** splitter drag resize, single paste path, OSC 52 baseline, wide-char selection/copy, mouse release outside pane, non-QWERTY Ctrl chords, command-bar `Ctrl-C` on Linux/Windows, Windows `AltGr`, TUI `unshifted_codepoint`, `exec_sibling` exit codes, strict enum parsing
 - **Milestone 1 concurrency & security:** off-lock session spawn/kill and FS I/O, bounded `WorkerMsg` channel, removed `umask(0o177)` race, client `read_line` cap, `ScreensRead` batch cap, allowlist `scrub_env`, `0o700` subdirs, `schema_version` validation on `load()`, mailbox `Notify` wakeup, GUI mouse-tracking deadlock regression test
 

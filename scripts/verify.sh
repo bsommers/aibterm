@@ -9,17 +9,18 @@
 #   scripts/verify.sh --list                 list stage<TAB>tier inventory
 #   scripts/verify.sh --status               print last one-line result (no run)
 #   scripts/verify.sh --report               print markdown report from last run
-# Result tree (target/verify/):
-#   STATUS            PASS | FAIL            (read this first)
-#   summary.tsv       stage<TAB>tier<TAB>PASS|FAIL<TAB>secs   (read on FAIL)
-#   report.md         human-readable hierarchical report
-#   junit.xml         JUnit XML summary for CI / test tooling
+# Result tree (target/verify/, override with VERIFY_OUT):
+#   STATUS            PASS | FAIL            (current run; read this first)
+#   last.tsv          stage<TAB>tier<TAB>PASS|FAIL<TAB>secs   (current run)
+#   summary.tsv       stage<TAB>tier<TAB>PASS|FAIL<TAB>secs   (cumulative history for --failed)
+#   report.md         human-readable hierarchical report (current run + history)
+#   junit.xml         JUnit XML summary for current run
 #   <stage>/status    PASS|FAIL   <stage>/fail.txt  compact failure excerpt (<=40 lines)
 #   <stage>/log       full output (read only if fail.txt is not enough)
 # Exit code: 0 all pass, 1 any fail, 2 usage.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-OUT=target/verify
+OUT="${VERIFY_OUT:-target/verify}"
 mkdir -p "$OUT"
 PYTHON_BIN="${PYTHON:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || echo python3)}"
 
@@ -58,59 +59,116 @@ stage_tier() {
   all_stages | awk -F'\t' -v s="$1" '$1==s{print $2}'
 }
 
-cmd_for() {
-  local s="$1" m="${2:-}"
-  local tier="${s%%:*}" name="${s#*:}"
+stage_exists() {
+  local s="$1" tier="${1%%:*}" name="${1#*:}"
   if [ -f Cargo.toml ]; then
     case "$s" in
-      fmt)    echo "cargo fmt --check" ;;
-      lint)   echo "cargo clippy -q --workspace --all-targets -- -D warnings" ;;
-      unit)   echo "cargo test -q --workspace --lib --bins ${m:+-- $m} --no-fail-fast" ;;
-      smoke:smoke_core) echo "cargo test -q -p aibterm-core --test smoke_core ${m:+-- $m} --no-fail-fast" ;;
-      integration:daemon_roundtrip) echo "cargo test -q -p aibterm-daemon --test daemon_roundtrip ${m:+-- $m} --no-fail-fast" ;;
-      unit:test_docs_assets) echo "$PYTHON_BIN -m pytest -q tests/unit/test_docs_assets.py ${m:+-k $m}" ;;
+      fmt|lint|unit|smoke:smoke_core|integration:daemon_roundtrip|unit:test_docs_assets) return 0 ;;
       *:*)
-        if [ -f "tests/$tier/$name.py" ]; then
-          echo "$PYTHON_BIN -m pytest -q \"tests/$tier/$name.py\" ${m:+-k $m}"
-        else
-          echo "cargo test -q --test $name ${m:+-- $m} --no-fail-fast"
-        fi
-        ;;
-      *)      return 1 ;;
+        [ -f "tests/$tier/$name.py" ] || [ -f "tests/$tier/$name.rs" ] || [ -f "tests/$name.rs" ]
+        return $? ;;
+      *) return 1 ;;
     esac
   elif [ -f pyproject.toml ] || [ -d tests ]; then
     case "$s" in
-      lint)   echo "ruff check . 2>/dev/null || $PYTHON_BIN -m py_compile src/**/*.py 2>/dev/null || true" ;;
-      unit)   echo "pytest -q -rs tests/unit ${m:+-k $m}" ;;
-      *:*)
-        local target
-        target=$(ls "tests/$tier/$name".* "tests/$name".* 2>/dev/null | head -n1)
-        [ -n "$target" ] || return 1
-        echo "pytest -q -rs \"$target\" ${m:+-k $m}" ;;
-      *)      return 1 ;;
+      lint|unit) return 0 ;;
+      *:*) ls "tests/$tier/$name".* "tests/$name".* >/dev/null 2>&1; return $? ;;
+      *) return 1 ;;
     esac
   else
     return 1
   fi
 }
 
-line() {
-  [ -f "$OUT/summary.tsv" ] || { echo "NORUN"; return; }
+run_stage() {
+  local s="$1" m="${2:-}"
+  local tier="${s%%:*}" name="${s#*:}"
+  local -a cmd=()
+  if [ -f Cargo.toml ]; then
+    case "$s" in
+      fmt) cmd=(cargo fmt --check) ;;
+      lint) cmd=(cargo clippy -q --workspace --all-targets -- -D warnings) ;;
+      unit)
+        cmd=(cargo test -q --workspace --lib --bins --no-fail-fast)
+        [ -n "$m" ] && cmd+=(-- "$m")
+        ;;
+      smoke:smoke_core)
+        cmd=(cargo test -q -p aibterm-core --test smoke_core --no-fail-fast)
+        [ -n "$m" ] && cmd+=(-- "$m")
+        ;;
+      integration:daemon_roundtrip)
+        cmd=(cargo test -q -p aibterm-daemon --test daemon_roundtrip --no-fail-fast)
+        [ -n "$m" ] && cmd+=(-- "$m")
+        ;;
+      unit:test_docs_assets)
+        cmd=("$PYTHON_BIN" -m pytest -q tests/unit/test_docs_assets.py)
+        [ -n "$m" ] && cmd+=(-k "$m")
+        ;;
+      *:*)
+        if [ -f "tests/$tier/$name.py" ]; then
+          cmd=("$PYTHON_BIN" -m pytest -q "tests/$tier/$name.py")
+          [ -n "$m" ] && cmd+=(-k "$m")
+        else
+          cmd=(cargo test -q --test "$name" --no-fail-fast)
+          [ -n "$m" ] && cmd+=(-- "$m")
+        fi
+        ;;
+      *) return 2 ;;
+    esac
+  elif [ -f pyproject.toml ] || [ -d tests ]; then
+    case "$s" in
+      lint)
+        if command -v ruff >/dev/null 2>&1; then
+          cmd=(ruff check .)
+        else
+          cmd=("$PYTHON_BIN" -m compileall -q src)
+        fi
+        ;;
+      unit)
+        cmd=(pytest -q -rs tests/unit)
+        [ -n "$m" ] && cmd+=(-k "$m")
+        ;;
+      *:*)
+        local target
+        target=$(ls "tests/$tier/$name".* "tests/$name".* 2>/dev/null | head -n1)
+        [ -n "$target" ] || return 2
+        cmd=(pytest -q -rs "$target")
+        [ -n "$m" ] && cmd+=(-k "$m")
+        ;;
+      *) return 2 ;;
+    esac
+  else
+    return 2
+  fi
+  "${cmd[@]}"
+}
+
+line_for_file() {
+  local file="$1"
+  [ -f "$file" ] || { echo "NORUN"; return; }
   local n p f secs
-  n=$(wc -l <"$OUT/summary.tsv"); f=$(grep -c $'\tFAIL\t' "$OUT/summary.tsv"); p=$((n-f))
-  secs=$(awk -F'\t' '{s+=$4} END{print s+0}' "$OUT/summary.tsv")
+  n=$(wc -l <"$file" | tr -d ' '); f=$(grep -c $'\tFAIL\t' "$file" || true); p=$((n-f))
+  secs=$(awk -F'\t' '{s+=$4} END{print s+0}' "$file")
   if [ "$f" -eq 0 ]; then echo "PASS $p/$n ${secs}s"
-  else echo "FAIL $f/$n: $(awk -F'\t' '$3=="FAIL"{printf "%s ",$1}' "$OUT/summary.tsv")-> $OUT/<stage>/fail.txt"; fi
+  else echo "FAIL $f/$n: $(awk -F'\t' '$3=="FAIL"{printf "%s ",$1}' "$file")-> $OUT/<stage>/fail.txt"; fi
+}
+
+line() {
+  if [ -f "$OUT/last.tsv" ]; then
+    line_for_file "$OUT/last.tsv"
+  else
+    line_for_file "$OUT/summary.tsv"
+  fi
 }
 
 write_reports() {
-  [ -f "$OUT/summary.tsv" ] || return
-  local status_line
-  status_line=$(line)
+  [ -f "$OUT/last.tsv" ] || return
+  local status_line history_line
+  status_line=$(line_for_file "$OUT/last.tsv")
   {
     echo "# Verification Report"
     echo ""
-    echo "**Result:** \`$status_line\`"
+    echo "**Result (current run):** \`$status_line\`"
     echo ""
     echo "| Stage | Tier | Status | Time (s) | Log / Failure Excerpt |"
     echo "|---|---|---|---|---|"
@@ -118,12 +176,27 @@ write_reports() {
       s = $1; gsub(/:/, "_", s)
       ref = ($3 == "FAIL") ? out "/" s "/fail.txt" : out "/" s "/log"
       printf "| `%s` | `%s` | **%s** | %ss | `%s` |\n", $1, $2, $3, $4, ref
-    }' "$OUT/summary.tsv"
+    }' "$OUT/last.tsv"
+    if [ -f "$OUT/summary.tsv" ] && ! cmp -s "$OUT/last.tsv" "$OUT/summary.tsv"; then
+      history_line=$(line_for_file "$OUT/summary.tsv")
+      echo ""
+      echo "## Cumulative History"
+      echo ""
+      echo "**History:** \`$history_line\`"
+      echo ""
+      echo "| Stage | Tier | Status | Time (s) | Log / Failure Excerpt |"
+      echo "|---|---|---|---|---|"
+      awk -F'\t' -v out="$OUT" '{
+        s = $1; gsub(/:/, "_", s)
+        ref = ($3 == "FAIL") ? out "/" s "/fail.txt" : out "/" s "/log"
+        printf "| `%s` | `%s` | **%s** | %ss | `%s` |\n", $1, $2, $3, $4, ref
+      }' "$OUT/summary.tsv"
+    fi
   } >"$OUT/report.md"
 
   local n f secs
-  n=$(wc -l <"$OUT/summary.tsv"); f=$(grep -c $'\tFAIL\t' "$OUT/summary.tsv")
-  secs=$(awk -F'\t' '{s+=$4} END{print s+0}' "$OUT/summary.tsv")
+  n=$(wc -l <"$OUT/last.tsv" | tr -d ' '); f=$(grep -c $'\tFAIL\t' "$OUT/last.tsv" || true)
+  secs=$(awk -F'\t' '{s+=$4} END{print s+0}' "$OUT/last.tsv")
   {
     echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
     echo "<testsuites tests=\"$n\" failures=\"$f\" time=\"$secs\">"
@@ -134,7 +207,7 @@ write_reports() {
         echo "      <failure message=\"stage $stg failed\"><![CDATA[$(cat "$OUT/${stg//:/_}/fail.txt" 2>/dev/null)]]></failure>"
       fi
       echo "    </testcase>"
-    done <"$OUT/summary.tsv"
+    done <"$OUT/last.tsv"
     echo "  </testsuite>"
     echo "</testsuites>"
   } >"$OUT/junit.xml"
@@ -170,11 +243,11 @@ esac
 
 new=$(mktemp)
 for s in "${stages[@]}"; do
-  c=$(cmd_for "$s" "$match_pat") || { echo "unknown stage: $s (try --list)"; rm -f "$new"; exit 2; }
+  stage_exists "$s" || { echo "unknown stage: $s (try --list)"; rm -f "$new"; exit 2; }
   tr=$(stage_tier "$s"); [ -z "$tr" ] && tr="${s%%:*}"
   d="$OUT/${s//:/_}"; rm -rf "$d"; mkdir -p "$d"
   t0=$SECONDS
-  if bash -c "$c" >"$d/log" 2>&1; then st=PASS; else st=FAIL; fi
+  if run_stage "$s" "$match_pat" >"$d/log" 2>&1; then st=PASS; else st=FAIL; fi
   echo "$st" >"$d/status"
   if [ "$st" = FAIL ]; then
     { grep -E '^(error|warning|FAIL|FAILED|E   )(\[|:| )|panicked at|^test .* FAILED|^failures:|^--- FAIL:|^AssertionError' "$d/log" || tail -n 25 "$d/log"; } \
@@ -187,13 +260,14 @@ for s in "${stages[@]}"; do
   printf '%s\t%s\t%s\t%s\n' "$s" "$tr" "$st" $((SECONDS-t0)) >>"$new"
 done
 
+sort -u -k1,1 "$new" >"$OUT/last.tsv"
 if [ "$mode" = full ] || [ ! -f "$OUT/summary.tsv" ]; then
-  sort -u -k1,1 "$new" >"$OUT/summary.tsv"
+  cp "$OUT/last.tsv" "$OUT/summary.tsv"
 else
   { grep -vFf <(printf '%s\t\n' "${stages[@]}") "$OUT/summary.tsv" 2>/dev/null || true; cat "$new"; } | sort -u -k1,1 >"$OUT/summary.tsv.tmp"
   mv "$OUT/summary.tsv.tmp" "$OUT/summary.tsv"
 fi
 rm -f "$new"
 write_reports
-r=$(line); echo "${r%% *}" >"$OUT/STATUS"; echo "$r"
+r=$(line_for_file "$OUT/last.tsv"); echo "${r%% *}" >"$OUT/STATUS"; echo "$r"
 [ "${r%% *}" = PASS ]

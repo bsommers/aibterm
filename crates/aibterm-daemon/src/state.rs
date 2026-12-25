@@ -19,6 +19,9 @@ pub struct DaemonState {
     pub layout: LayoutSpec,
     pub mailbox: Mailbox,
     pub mailbox_notify: Arc<Notify>,
+    /// Serializes mailbox disk operations across concurrent handlers.
+    /// Lock order: always acquire `mailbox_io_lock` before `state.lock()`.
+    pub mailbox_io_lock: Arc<Mutex<()>>,
     pub checkpoints: CheckpointStore,
     pub journal: JournalStore,
     pub journal_seq: u64,
@@ -61,6 +64,7 @@ impl DaemonState {
             layout: LayoutSpec::default(),
             mailbox: Mailbox::new()?,
             mailbox_notify: Arc::new(Notify::new()),
+            mailbox_io_lock: Arc::new(Mutex::new(())),
             checkpoints: CheckpointStore::new()?,
             journal: JournalStore::new(),
             journal_seq: 0,
@@ -1023,7 +1027,11 @@ async fn dispatch_inner(
             CommandResult::Session(info)
         }
         Command::MailboxSend { to, msg } => {
-            let dir = state.lock().await.mailbox.dir().to_path_buf();
+            let (mail_io, dir) = {
+                let st = state.lock().await;
+                (st.mailbox_io_lock.clone(), st.mailbox.dir().to_path_buf())
+            };
+            let _io_guard = mail_io.lock().await;
             let env = Mailbox::make_envelope(to, msg)?;
             let env_fs = env.clone();
             run_blocking(move || {
@@ -1040,7 +1048,10 @@ async fn dispatch_inner(
             wait_ms,
             lease_ms,
         } => {
-            let notify = state.lock().await.mailbox_notify.clone();
+            let (notify, mail_io) = {
+                let st = state.lock().await;
+                (st.mailbox_notify.clone(), st.mailbox_io_lock.clone())
+            };
             let max_wait = wait_ms.unwrap_or(0).min(30_000);
             let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait);
             loop {
@@ -1049,27 +1060,50 @@ async fn dispatch_inner(
                 // Register interest before checking the queue so a send right after
                 // unlocking cannot be missed.
                 notified.as_mut().enable();
-                let (taken, ops, mail_dir, dl_dir, next_expiry) = {
-                    let mut st = state.lock().await;
-                    let (msg, ops) = st.mailbox.take_next_or_lease(&agent, lease_ms)?;
-                    let next_exp = st.mailbox.next_lease_expiry(&agent);
-                    (
-                        msg,
-                        ops,
-                        st.mailbox.dir().to_path_buf(),
-                        st.mailbox.dead_letter_dir().to_path_buf(),
-                        next_exp,
-                    )
+                let next_expiry = {
+                    let _io_guard = mail_io.lock().await;
+                    let (staged, mail_dir, dl_dir, next_exp) = {
+                        let mut st = state.lock().await;
+                        let staged = st.mailbox.take_next_or_lease_staged(&agent, lease_ms)?;
+                        let next_exp = st.mailbox.next_lease_expiry(&agent);
+                        (
+                            staged,
+                            st.mailbox.dir().to_path_buf(),
+                            st.mailbox.dead_letter_dir().to_path_buf(),
+                            next_exp,
+                        )
+                    };
+                    if !staged.reclaim_ops.is_empty() {
+                        let mail_dir_r = mail_dir.clone();
+                        let dl_dir_r = dl_dir.clone();
+                        let reclaim_ops = staged.reclaim_ops;
+                        let res = run_blocking(move || {
+                            Mailbox::apply_disk_ops_in(&mail_dir_r, &dl_dir_r, reclaim_ops)
+                        })
+                        .await;
+                        if let Err(e) = res {
+                            if let Some(delivery) = staged.delivery {
+                                state.lock().await.mailbox.rollback_take(delivery.original);
+                            }
+                            return Err(e);
+                        }
+                    }
+                    if let Some(delivery) = staged.delivery {
+                        let orig = delivery.original;
+                        let delivered = delivery.delivered;
+                        let op = delivery.op;
+                        let res = run_blocking(move || {
+                            Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])
+                        })
+                        .await;
+                        if let Err(e) = res {
+                            state.lock().await.mailbox.rollback_take(orig);
+                            return Err(e);
+                        }
+                        return Ok(CommandResult::Mail(delivered));
+                    }
+                    next_exp
                 };
-                if !ops.is_empty() {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops);
-                    })
-                    .await;
-                }
-                if let Some(msg) = taken {
-                    return Ok(CommandResult::Mail(msg));
-                }
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
                     return Ok(CommandResult::MailEmpty);
@@ -1088,20 +1122,19 @@ async fn dispatch_inner(
             }
         }
         Command::MailboxAck { id, lease_token } => {
+            let mail_io = state.lock().await.mailbox_io_lock.clone();
+            let _io_guard = mail_io.lock().await;
             let (op, mail_dir, dl_dir) = {
-                let mut st = state.lock().await;
-                let op = st.mailbox.ack(&id, lease_token.as_deref())?;
+                let st = state.lock().await;
+                let op = st.mailbox.prepare_ack(&id, lease_token.as_deref())?;
                 (
                     op,
                     st.mailbox.dir().to_path_buf(),
                     st.mailbox.dead_letter_dir().to_path_buf(),
                 )
             };
-            run_blocking(move || {
-                Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]);
-                Ok(())
-            })
-            .await?;
+            run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])).await?;
+            state.lock().await.mailbox.commit_ack(&id);
             CommandResult::Empty
         }
         Command::MailboxNack {
@@ -1109,22 +1142,23 @@ async fn dispatch_inner(
             lease_token,
             requeue,
         } => {
-            let (requeued, op, mail_dir, dl_dir, notify) = {
-                let mut st = state.lock().await;
-                let (requeued, op) = st.mailbox.nack(&id, lease_token.as_deref(), requeue)?;
+            let mail_io = state.lock().await.mailbox_io_lock.clone();
+            let _io_guard = mail_io.lock().await;
+            let (op, mail_dir, dl_dir, notify) = {
+                let st = state.lock().await;
+                let (_will_requeue, op) =
+                    st.mailbox
+                        .prepare_nack(&id, lease_token.as_deref(), requeue)?;
                 (
-                    requeued,
                     op,
                     st.mailbox.dir().to_path_buf(),
                     st.mailbox.dead_letter_dir().to_path_buf(),
                     st.mailbox_notify.clone(),
                 )
             };
-            run_blocking(move || {
-                Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]);
-                Ok(())
-            })
-            .await?;
+            run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])).await?;
+            let requeued = state.lock().await.mailbox.commit_nack(&id, requeue);
+            drop(_io_guard);
             if requeued {
                 notify.notify_waiters();
             }
@@ -1137,6 +1171,8 @@ async fn dispatch_inner(
             }
         }
         Command::MailboxDeadLetters { agent } => {
+            let mail_io = state.lock().await.mailbox_io_lock.clone();
+            let _io_guard = mail_io.lock().await;
             let (messages, ops, mail_dir, dl_dir) = {
                 let mut st = state.lock().await;
                 let (messages, ops) = st.mailbox.dead_letters(agent.as_ref());
@@ -1148,11 +1184,7 @@ async fn dispatch_inner(
                 )
             };
             if !ops.is_empty() {
-                run_blocking(move || {
-                    Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops);
-                    Ok(())
-                })
-                .await?;
+                run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops)).await?;
             }
             CommandResult::MailList { messages }
         }

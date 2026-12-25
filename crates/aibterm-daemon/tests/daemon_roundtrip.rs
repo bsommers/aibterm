@@ -1700,3 +1700,291 @@ async fn restore_legacy_layout(invalid_ratio: bool) {
         CommandResult::SessionList { sessions } if sessions.len() == 1 && sessions[0].id == id)
     );
 }
+
+#[tokio::test]
+async fn mailbox_fault_injection_surfaces_errors_and_recovers() {
+    let g = start_daemon_env(&[]);
+    let mut c = connect(&g).await;
+    let agent = AgentAddr::named("fault-worker");
+
+    // Invalid TTL and lease wire values must return errors without breaking subsequent calls.
+    for bad_ttl in [u64::MAX, 300_000_000_000_000] {
+        match c
+            .call(Command::MailboxSend {
+                to: agent.clone(),
+                msg: MailMessage {
+                    subject: "bad-ttl".into(),
+                    body: "x".into(),
+                    from: None,
+                    ttl_secs: Some(bad_ttl),
+                    max_deliveries: None,
+                },
+            })
+            .await
+            .unwrap()
+        {
+            CommandResult::Error { message } => assert!(message.contains("ttl_secs"), "{message}"),
+            other => panic!("expected ttl_secs error, got {other:?}"),
+        }
+    }
+
+    let sent = match c
+        .call(Command::MailboxSend {
+            to: agent.clone(),
+            msg: MailMessage {
+                subject: "ok".into(),
+                body: "body".into(),
+                from: None,
+                ttl_secs: None,
+                max_deliveries: None,
+            },
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Mail(env) => env,
+        other => panic!("expected Mail, got {other:?}"),
+    };
+
+    for bad_lease in [u64::MAX, 300_000_000_000_000] {
+        match c
+            .call(Command::MailboxRecv {
+                agent: agent.clone(),
+                wait_ms: Some(0),
+                lease_ms: Some(bad_lease),
+            })
+            .await
+            .unwrap()
+        {
+            CommandResult::Error { message } => assert!(message.contains("lease_ms"), "{message}"),
+            other => panic!("expected lease_ms error, got {other:?}"),
+        }
+    }
+
+    let leased = match c
+        .call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(0),
+            lease_ms: Some(5_000),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Mail(env) => env,
+        other => panic!("expected leased Mail, got {other:?}"),
+    };
+    assert_eq!(leased.id, sent.id);
+    let tok = leased.lease_token.clone().expect("lease token");
+
+    // Replace dead-letter dir with a regular file so dead-letter persistence fails even as root.
+    let mail_dir = g._home.path().join("mail");
+    let dl_dir = mail_dir.join("dead-letter");
+    let dl_bak = mail_dir.join("dead-letter.bak");
+    std::fs::rename(&dl_dir, &dl_bak).unwrap();
+    std::fs::write(&dl_dir, b"blocker").unwrap();
+
+    match c
+        .call(Command::MailboxNack {
+            id: leased.id.clone(),
+            lease_token: Some(tok.clone()),
+            requeue: false,
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Error { message } => {
+            assert!(message.contains("mailbox persistence failed"), "{message}")
+        }
+        other => panic!("expected persistence error on dead-letter nack, got {other:?}"),
+    }
+    assert!(
+        mail_dir.join(format!("{}.json", leased.id)).is_file(),
+        "original mail file must remain after failed dead-letter write"
+    );
+
+    // Restore dead-letter dir; because the nack was not committed, ack still succeeds.
+    std::fs::remove_file(&dl_dir).unwrap();
+    std::fs::rename(&dl_bak, &dl_dir).unwrap();
+
+    assert!(matches!(
+        c.call(Command::MailboxAck {
+            id: leased.id.clone(),
+            lease_token: Some(tok),
+        })
+        .await
+        .unwrap(),
+        CommandResult::Empty
+    ));
+    assert!(!mail_dir.join(format!("{}.json", leased.id)).exists());
+}
+
+#[tokio::test]
+async fn mailbox_concurrent_requeue_recv_ack_restart_consistency() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let home = tempfile::tempdir().expect("tmpdir");
+    let sock = home.path().join("aibtermd.sock");
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let spawn_daemon = || {
+        let mut child = ProcessCommand::new(bin)
+            .env("AIBTERM_HOME", home.path())
+            .env("AIBTERM_SOCK", &sock)
+            .env("RUST_LOG", "error")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn aibtermd");
+        wait_for_socket(&mut child, &sock);
+        child
+    };
+
+    let mut child1 = spawn_daemon();
+    let opts = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let mut seed = Client::connect_retry(opts.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let agent = AgentAddr::named("race-worker");
+
+    let mut ack_targets = HashSet::new();
+    let mut pending_targets = HashSet::new();
+    for i in 0..16 {
+        let env = match seed
+            .call(Command::MailboxSend {
+                to: agent.clone(),
+                msg: MailMessage {
+                    subject: format!("msg-{i}"),
+                    body: "payload".into(),
+                    from: None,
+                    ttl_secs: None,
+                    max_deliveries: Some(10),
+                },
+            })
+            .await
+            .unwrap()
+        {
+            CommandResult::Mail(env) => env,
+            other => panic!("expected Mail, got {other:?}"),
+        };
+        if i < 8 {
+            ack_targets.insert(env.id);
+        } else {
+            pending_targets.insert(env.id);
+        }
+    }
+    drop(seed);
+
+    let ack_targets = Arc::new(ack_targets);
+    let requeued_once = Arc::new(StdMutex::new(HashSet::<String>::new()));
+    let acked = Arc::new(StdMutex::new(HashSet::<String>::new()));
+
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let opts_t = opts.clone();
+        let agent_t = agent.clone();
+        let ack_targets_t = ack_targets.clone();
+        let requeued_t = requeued_once.clone();
+        let acked_t = acked.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut c = Client::connect_retry(opts_t, Duration::from_secs(5))
+                .await
+                .unwrap();
+            loop {
+                if acked_t.lock().unwrap().len() == ack_targets_t.len() {
+                    break;
+                }
+                let env = match c
+                    .call(Command::MailboxRecv {
+                        agent: agent_t.clone(),
+                        wait_ms: Some(20),
+                        lease_ms: Some(250),
+                    })
+                    .await
+                    .unwrap()
+                {
+                    CommandResult::Mail(env) => env,
+                    CommandResult::MailEmpty => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    other => panic!("unexpected recv result: {other:?}"),
+                };
+                if ack_targets_t.contains(&env.id) {
+                    let first_time = requeued_t.lock().unwrap().insert(env.id.clone());
+                    if first_time {
+                        let _ = c
+                            .call(Command::MailboxNack {
+                                id: env.id,
+                                lease_token: env.lease_token,
+                                requeue: true,
+                            })
+                            .await
+                            .unwrap();
+                    } else {
+                        assert!(matches!(
+                            c.call(Command::MailboxAck {
+                                id: env.id.clone(),
+                                lease_token: env.lease_token,
+                            })
+                            .await
+                            .unwrap(),
+                            CommandResult::Empty
+                        ));
+                        acked_t.lock().unwrap().insert(env.id);
+                    }
+                }
+                // Pending targets stay leased until expiry/restart so workers advance to ack targets.
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    // Let any short leases on pending targets expire before restart.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    unsafe { libc::kill(child1.id() as i32, libc::SIGKILL) };
+    let _ = child1.wait();
+
+    let mut child2 = spawn_daemon();
+    let mut c2 = Client::connect_retry(opts, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let mail_dir = home.path().join("mail");
+    let dl_dir = mail_dir.join("dead-letter");
+    for id in ack_targets.iter() {
+        assert!(!mail_dir.join(format!("{id}.json")).exists());
+        assert!(!dl_dir.join(format!("{id}.json")).exists());
+    }
+    for id in &pending_targets {
+        assert!(
+            mail_dir.join(format!("{id}.json")).is_file(),
+            "pending mail {id} missing on disk after restart"
+        );
+        assert!(!dl_dir.join(format!("{id}.json")).exists());
+    }
+
+    let mut recovered = Vec::new();
+    while let CommandResult::Mail(env) = c2
+        .call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(0),
+            lease_ms: Some(5_000),
+        })
+        .await
+        .unwrap()
+    {
+        recovered.push(env.id);
+    }
+    let recovered_set: HashSet<String> = recovered.iter().cloned().collect();
+    assert_eq!(recovered.len(), pending_targets.len());
+    assert_eq!(recovered_set, pending_targets);
+
+    unsafe { libc::kill(child2.id() as i32, libc::SIGKILL) };
+    let _ = child2.wait();
+}

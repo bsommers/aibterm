@@ -68,6 +68,8 @@ def test_community_and_changelog_files_exist() -> None:
         path = ROOT / name
         assert path.exists(), path
         assert path.read_text(encoding="utf-8").strip(), f"{name} is empty"
+    assert not (ROOT / ".github" / "CONTRIBUTING.md").exists()
+    assert not (ROOT / ".github" / "CODE_OF_CONDUCT.md").exists()
 
 
 def test_markdown_links_resolve() -> None:
