@@ -8,8 +8,9 @@ Human docs: [README.md](README.md) · [docs/](docs/README.md) · [Pages showcase
 
 ```bash
 # preferred after ./scripts/install.sh --local
-aibterm init && aibterm doctor
+aibterm init
 aibterm daemon start                 # Unix socket ~/.aibterm/aibtermd.sock
+aibterm doctor
 # or from checkout:
 cargo run -p aibterm-daemon
 # remote-capable:

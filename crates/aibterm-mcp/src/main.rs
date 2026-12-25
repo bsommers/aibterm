@@ -645,6 +645,43 @@ fn parse_id(v: Option<&Value>) -> Result<SessionId> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn documented_tool_arguments_match_discovery() {
+        let reference = include_str!("../../../docs/interfaces.md");
+        for tool in tool_defs() {
+            let schema = &tool["inputSchema"];
+            let name = tool["name"].as_str().unwrap();
+            let required = schema["required"].as_array().into_iter().flatten();
+            let mut optional = Vec::new();
+            let mut mandatory = Vec::new();
+            for key in schema["properties"].as_object().unwrap().keys() {
+                if required.clone().any(|field| field == key.as_str()) {
+                    mandatory.push(key.as_str());
+                } else {
+                    optional.push(key.as_str());
+                }
+            }
+            let prefix = format!("| `{name}` |");
+            let row = reference
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            for (column, mut expected) in [(2, mandatory), (3, optional)] {
+                let mut fields: Vec<_> = row
+                    .split('|')
+                    .nth(column)
+                    .unwrap()
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .collect();
+                fields.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(fields, expected, "{name} column {column}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn initialize_and_tools_list_work_without_daemon() {
         let mut client = None;

@@ -7,11 +7,11 @@ SURFACES
   aibterm           CLI client
   aibterm tui       Terminal UI
   aibterm gui       GUI egui+wgpu (styled VT grid, tabs, splits, palette)
-  aibterm mcp       MCP stdio server for coding agents
+  aibterm-mcp       MCP stdio server for coding agents
 
 ONBOARDING
   ./scripts/install.sh --local
-  aibterm init | doctor | guide
+  aibterm init && aibterm daemon start && aibterm doctor
 
 KEYS (TUI)
   Ctrl-b then : / p Command palette (type to filter, Enter runs)
@@ -47,13 +47,13 @@ KEYS (GUI)
 
 REMOTE / SSH
   Local socket:     $AIBTERM_SOCK or ~/.aibterm/aibtermd.sock
-  TCP (optional):   aibtermd --listen 0.0.0.0:7422 --auth-token <token>
+  TCP (optional):   aibtermd --listen 127.0.0.1:7422
   SSH tunnel:       ssh -L 7422:127.0.0.1:7422 user@host
                     AIBTERM_TCP=127.0.0.1:7422 AIBTERM_TOKEN=... aibterm status
-  One-shot:         aibterm remote ssh user@host -- status
+  One-shot:         aibterm remote ssh user@host --run-status
 
 CLI EXAMPLES
-  aibterm init && aibterm doctor
+  aibterm init && aibterm daemon start && aibterm doctor
   aibterm health [--json]
   aibterm daemon start | stop | restart | status   (stop/restart end running sessions; -y skips the prompt)
   aibterm daemon service print | install | uninstall | status

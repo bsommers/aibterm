@@ -14,17 +14,17 @@ On macOS/Linux, `aibtermd` owns PTYs + `libghostty-vt`; CLI/TUI/GUI/MCP share on
 
 1. **Daemon-first** — sessions live in `aibtermd`, not in a client process.
 2. **Uniform surfaces** — every capability is one `Command` / `CommandResult` in `aibterm-core`.
-3. **Agent-aware checkpoints** — VT snapshot + cwd/argv/env + harness meta + mailbox cursor.
+3. **Agent-aware checkpoints** — VT snapshot, working directory, arguments, selected environment and harness metadata. Mail persists independently.
 4. **Coordination via mailbox** — durable FIFO between sessions/agents.
 5. **Local trust by default** — Unix socket `0600`; TCP is opt-in with an auth token.
 
-## Threat model (Phase 1)
+## Threat model
 
 | Asset | Threat | Mitigation |
 |-------|--------|------------|
 | Local Unix socket | Same-user peer abuse | Mode `0600`, path under `~/.aibterm` |
 | Optional TCP | Network exposure | Bind loopback; require auth token |
-| Checkpoint env | Secret leakage | Scrub known secret env keys |
+| Checkpoint env | Secret leakage | Allowlist environment keys. Protect screen text and command arguments separately |
 | PTY input | Untrusted agent writes | Agents go through Command API; operator can kill/checkpoint |
 | SSH tunnel | Misconfigured remote bind | Document `127.0.0.1` listen only |
 

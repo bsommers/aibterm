@@ -7,6 +7,9 @@
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | `failed to connect to aibtermd` | Daemon not running / wrong socket | Start `aibtermd`; check `AIBTERM_SOCK` / `AIBTERM_HOME` |
+| `doctor` reports daemon unreachable | The daemon has not started or the shell environment differs | Check `aibterm daemon status`, start once if needed and rerun `aibterm doctor` |
+| Installer cannot find release files | Cargo output was redirected | Export `CARGO_TARGET_DIR` before building and installing |
+| GUI still shows old behavior | A running process or earlier PATH entry is stale | Check `command -v aibterm-gui`, reopen the client and review [upgrade instructions](../running.md#upgrade-or-remove) |
 | TCP auth failure | Missing/wrong token | Read `~/.aibterm/auth.token`; set `AIBTERM_TOKEN` |
 | `harness is detect-only` | grok/agy/pi/devin spawn | Use shell/claude/opencode/cursor-agent in Phase 1 |
 | `harness not available` | Binary not on PATH | Install agent CLI or use `shell` |
@@ -20,6 +23,6 @@
 
 **Windows?** Not a Phase 1 production target.
 
-**Do I need Zig for libghostty?** No — crates.io `ghostty-vt` ships prebuilts.
+**Do I need Zig for libghostty?** Linux builds require Zig 0.17.x. macOS uses a prebuilt archive.
 
-**Where is the Pages site?** [docs/index.html](../index.html) (enable GitHub Pages → Deploy from `/docs`).
+**Where is the Pages site?** [docs/index.html](../index.html) is deployed by the Pages workflow.

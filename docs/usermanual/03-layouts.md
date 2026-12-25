@@ -4,6 +4,8 @@
 
 Layouts are trees of panes stored under `~/.aibterm/layouts/`.
 
+Saving a layout records pane placement. Use [checkpoints](04-checkpoints-and-mailbox.md) to save a screen and launch metadata. To try the modes below, open two or more sessions first.
+
 ## Auto modes
 
 | Mode | Behavior |
