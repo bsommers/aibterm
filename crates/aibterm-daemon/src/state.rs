@@ -1,88 +1,558 @@
 use crate::checkpoint::{base64_decode, CheckpointStore};
+use crate::journal::{JournalStore, SessionJournal, JOURNAL_SCHEMA_VERSION};
 use crate::mailbox::Mailbox;
-use crate::session::Session;
+use crate::server::AuthScope;
+use crate::session::{Session, SpawnSpec};
 use aibterm_core::*;
 use aibterm_harness::Registry;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Instant;
+use chrono::Utc;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 pub struct DaemonState {
     pub sessions: HashMap<SessionId, Session>,
     pub layout: LayoutSpec,
     pub mailbox: Mailbox,
+    pub mailbox_notify: Arc<Notify>,
     pub checkpoints: CheckpointStore,
+    pub journal: JournalStore,
+    pub journal_seq: u64,
+    pub journal_write_lock: Arc<Mutex<u64>>,
+    pub last_journal_error: Option<String>,
+    pub restored_sessions: usize,
     pub harnesses: Registry,
     pub started: Instant,
     pub socket_display: String,
     pub tcp_listen: Option<String>,
     pub auth_token: Option<String>,
+    pub scoped_tokens: Vec<(AuthScope, String)>,
+    pub autocheckpoint_keep: usize,
+    pub conns: Arc<Semaphore>,
+    pub max_connections: usize,
+    pub log_file: Option<String>,
+    /// Signalled by `DaemonShutdown`; `main` exits gracefully when notified.
+    pub shutdown: Arc<Notify>,
 }
 
 impl DaemonState {
-    pub fn new(socket_display: String, tcp_listen: Option<String>, auth_token: Option<String>) -> anyhow::Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        socket_display: String,
+        tcp_listen: Option<String>,
+        auth_token: Option<String>,
+        scoped_tokens: Vec<(AuthScope, String)>,
+        autocheckpoint_keep: usize,
+        conns: Arc<Semaphore>,
+        max_connections: usize,
+        log_file: Option<String>,
+    ) -> anyhow::Result<Self> {
         ensure_data_dirs()?;
         Ok(Self {
             sessions: HashMap::new(),
             layout: LayoutSpec::default(),
             mailbox: Mailbox::new()?,
+            mailbox_notify: Arc::new(Notify::new()),
             checkpoints: CheckpointStore::new()?,
+            journal: JournalStore::new(),
+            journal_seq: 0,
+            journal_write_lock: Arc::new(Mutex::new(0)),
+            last_journal_error: None,
+            restored_sessions: 0,
             harnesses: Registry::new(),
             started: Instant::now(),
             socket_display,
             tcp_listen,
             auth_token,
+            scoped_tokens,
+            autocheckpoint_keep,
+            conns,
+            max_connections,
+            log_file,
+            shutdown: Arc::new(Notify::new()),
         })
     }
 
-    pub fn check_auth(&self, auth: &Option<String>) -> Result<(), AibError> {
-        match &self.auth_token {
-            None => Ok(()),
-            Some(expected) => {
-                if auth.as_deref() == Some(expected.as_str()) {
-                    Ok(())
-                } else {
-                    Err(AibError::AuthFailed)
+    pub fn check_auth(&self, auth: &Option<String>) -> Result<AuthScope, AibError> {
+        if self.auth_token.is_none() && self.scoped_tokens.is_empty() {
+            return Ok(AuthScope::Admin);
+        }
+        let provided = auth.as_deref().unwrap_or("");
+        if let Some(expected) = &self.auth_token {
+            if !provided.is_empty() && ct_eq(provided.as_bytes(), expected.as_bytes()) {
+                return Ok(AuthScope::Admin);
+            }
+        }
+        for (scope, expected) in &self.scoped_tokens {
+            if !provided.is_empty() && ct_eq(provided.as_bytes(), expected.as_bytes()) {
+                return Ok(*scope);
+            }
+        }
+        Err(AibError::AuthFailed)
+    }
+}
+
+/// Snapshot a single session into `CheckpointStore` off-lock.
+pub async fn autocheckpoint_one(
+    state: &Arc<Mutex<DaemonState>>,
+    session_id: SessionId,
+    label: &str,
+    timeout: Duration,
+) -> Result<Option<CheckpointInfo>, AibError> {
+    let (snap_rx, text, cols, rows, cwd, argv, env, agent_meta, checkpoints, current_gen) = {
+        let st = state.lock().await;
+        let Some(s) = st.sessions.get(&session_id) else {
+            return Ok(None);
+        };
+        let snap_rx = s
+            .request_snapshot()
+            .map_err(|e| AibError::msg(e.to_string()))?;
+        let (text, cols, rows) = s.screen_text();
+        (
+            snap_rx,
+            text,
+            cols,
+            rows,
+            s.cwd.clone(),
+            s.argv.clone(),
+            s.env.clone(),
+            s.agent_meta.clone(),
+            st.checkpoints.clone(),
+            s.screen_generation(),
+        )
+    };
+    let snap = tokio::time::timeout(timeout, snap_rx)
+        .await
+        .map_err(|_| AibError::msg("snapshot timeout"))?
+        .map_err(|_| AibError::msg("session worker dead"))?
+        .ok_or_else(|| AibError::msg("snapshot failed"))?;
+    let label_s = label.to_string();
+    let info = run_blocking(move || {
+        checkpoints
+            .create(
+                session_id, label_s, agent_meta, cwd, argv, env, cols, rows, text, snap,
+            )
+            .map_err(|e| AibError::msg(e.to_string()))
+    })
+    .await?;
+    if let Some(s) = state.lock().await.sessions.get_mut(&session_id) {
+        s.last_checkpoint_gen = current_gen;
+    }
+    Ok(Some(info))
+}
+
+/// Checkpoint every session whose screen generation changed since its last
+/// checkpoint, then run retention GC when `autocheckpoint_keep > 0`.
+pub async fn autocheckpoint_changed_sessions(
+    state: &Arc<Mutex<DaemonState>>,
+    label: &str,
+    timeout_per_session: Duration,
+) -> usize {
+    let (dirty_ids, checkpoints, keep) = {
+        let st = state.lock().await;
+        let ids: Vec<SessionId> = st
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.screen_generation() > s.last_checkpoint_gen)
+            .map(|(id, _)| *id)
+            .collect();
+        (ids, st.checkpoints.clone(), st.autocheckpoint_keep)
+    };
+    let mut count = 0usize;
+    for id in dirty_ids {
+        match autocheckpoint_one(state, id, label, timeout_per_session).await {
+            Ok(Some(_)) => count += 1,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session_id = %id, label, error = %e, "autocheckpoint failed");
+            }
+        }
+    }
+    if count > 0 && keep > 0 {
+        let _ = run_blocking(move || {
+            checkpoints
+                .gc(keep, None)
+                .map_err(|e| AibError::msg(e.to_string()))
+        })
+        .await;
+    }
+    count
+}
+
+struct RestartJob {
+    id: SessionId,
+    cwd: String,
+    argv: Vec<String>,
+    cols: u16,
+    rows: u16,
+    env: Vec<(String, String)>,
+    agent_meta: AgentMeta,
+    created_at: String,
+    timestamps: Vec<Instant>,
+}
+
+/// Supervise exited sessions: mark `Exited` when policy is `Never`, or restart
+/// in-place preserving `SessionId` up to `max_restarts` within `window_secs`
+/// before tripping `AgentStatus::CrashLoop`.
+pub async fn supervise_agents(
+    state: &Arc<Mutex<DaemonState>>,
+    max_restarts: usize,
+    window_secs: u64,
+) {
+    let window = Duration::from_secs(window_secs.max(1));
+    let now = Instant::now();
+    let to_restart: Vec<RestartJob> = {
+        let mut st = state.lock().await;
+        let mut jobs = Vec::new();
+        for (id, s) in st.sessions.iter_mut() {
+            if s.is_alive() {
+                continue;
+            }
+            if matches!(
+                s.agent_meta.status,
+                AgentStatus::CrashLoop | AgentStatus::Paused
+            ) {
+                continue;
+            }
+            match s.agent_meta.restart_policy {
+                AgentRestartPolicy::Never => {
+                    s.agent_meta.status = AgentStatus::Exited;
+                }
+                AgentRestartPolicy::OnFailure | AgentRestartPolicy::Always => {
+                    s.restart_timestamps
+                        .retain(|t| now.duration_since(*t) <= window);
+                    if s.restart_timestamps.len() >= max_restarts {
+                        tracing::warn!(
+                            session_id = %id,
+                            restarts = s.restart_timestamps.len(),
+                            window_secs,
+                            "agent tripped crash-loop breaker"
+                        );
+                        s.agent_meta.status = AgentStatus::CrashLoop;
+                        continue;
+                    }
+                    s.restart_timestamps.push(now);
+                    s.agent_meta.restart_count = s.agent_meta.restart_count.saturating_add(1);
+                    s.agent_meta.status = AgentStatus::Running;
+                    jobs.push(RestartJob {
+                        id: *id,
+                        cwd: s.cwd.clone(),
+                        argv: s.argv.clone(),
+                        cols: s.cols,
+                        rows: s.rows,
+                        env: s.env.clone(),
+                        agent_meta: s.agent_meta.clone(),
+                        created_at: s.created_at.clone(),
+                        timestamps: s.restart_timestamps.clone(),
+                    });
+                }
+            }
+        }
+        jobs
+    };
+
+    if to_restart.is_empty() {
+        return;
+    }
+
+    for job in to_restart {
+        let id = job.id;
+        let timestamps = job.timestamps;
+        let res = run_blocking(move || {
+            let program = job
+                .argv
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "/bin/sh".into());
+            let args: Vec<&str> = job.argv.iter().skip(1).map(|a| a.as_str()).collect();
+            Session::spawn_spec(SpawnSpec {
+                id: job.id,
+                cwd: Path::new(&job.cwd),
+                program: &program,
+                args: &args,
+                cols: job.cols,
+                rows: job.rows,
+                env: &job.env,
+                agent_meta: job.agent_meta,
+                created_at: Some(job.created_at),
+                vt_snapshot: None,
+            })
+            .map_err(|e| AibError::msg(e.to_string()))
+        })
+        .await;
+
+        match res {
+            Ok(mut new_sess) => {
+                new_sess.restart_timestamps = timestamps;
+                let old = state.lock().await.sessions.insert(id, new_sess);
+                if let Some(old_sess) = old {
+                    let _ = tokio::task::spawn_blocking(move || drop(old_sess)).await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(session_id = %id, error = %e, "supervisor respawn failed");
+                if let Some(s) = state.lock().await.sessions.get_mut(&id) {
+                    s.agent_meta.status = AgentStatus::CrashLoop;
                 }
             }
         }
     }
+    persist_journal(state).await;
+}
 
-    pub fn dispatch(&mut self, cmd: Command) -> CommandResult {
-        match self.dispatch_inner(cmd) {
-            Ok(r) => r,
-            Err(e) => CommandResult::Error {
-                message: e.to_string(),
-            },
+pub async fn dispatch(state: &Arc<Mutex<DaemonState>>, cmd: Command) -> CommandResult {
+    match dispatch_inner(state, cmd).await {
+        Ok(r) => r,
+        Err(e) => CommandResult::Error {
+            message: e.to_string(),
+        },
+    }
+}
+
+async fn run_blocking<F, T>(f: F) -> Result<T, AibError>
+where
+    F: FnOnce() -> Result<T, AibError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AibError::msg(format!("blocking task failed: {e}")))?
+}
+
+/// Snapshot live sessions and layout and persist `sessions.json` off-lock.
+/// Serialized by `journal_write_lock` with monotonic sequence numbers so an
+/// older concurrent snapshot can never overwrite a newer one.
+pub async fn persist_journal(state: &Arc<Mutex<DaemonState>>) {
+    let (seq, journal, store, write_lock) = {
+        let mut st = state.lock().await;
+        st.journal_seq = st.journal_seq.wrapping_add(1);
+        let seq = st.journal_seq;
+        let mut sessions: Vec<_> = st
+            .sessions
+            .values()
+            .map(|s| s.to_journal_record())
+            .collect();
+        sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        let journal = SessionJournal {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            saved_at: Utc::now().to_rfc3339(),
+            sessions,
+            layout: st.layout.clone(),
+        };
+        (
+            seq,
+            journal,
+            st.journal.clone(),
+            st.journal_write_lock.clone(),
+        )
+    };
+
+    let mut last_written = write_lock.lock().await;
+    if seq <= *last_written {
+        return;
+    }
+    match run_blocking(move || {
+        store
+            .save(&journal)
+            .map_err(|e| AibError::msg(e.to_string()))
+    })
+    .await
+    {
+        Ok(()) => {
+            *last_written = seq;
+            state.lock().await.last_journal_error = None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to persist sessions journal");
+            state.lock().await.last_journal_error = Some(e.to_string());
+        }
+    }
+}
+
+/// Restore persisted sessions and layout from `sessions.json`, preserving
+/// `SessionId`s and `AgentMeta`. Returns the number of restored sessions.
+pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
+    let store = state.lock().await.journal.clone();
+    let loaded =
+        match run_blocking(move || store.load().map_err(|e| AibError::msg(e.to_string()))).await {
+            Ok(Some(j)) => j,
+            Ok(None) => return 0,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not load sessions journal");
+                state.lock().await.last_journal_error = Some(e.to_string());
+                return 0;
+            }
+        };
+
+    let mut restored = Vec::new();
+    let mut any_failed = false;
+
+    for rec in loaded.sessions {
+        let dir = if let Some(ref pwd) = rec.pwd {
+            if Path::new(pwd).is_dir() {
+                PathBuf::from(pwd)
+            } else if Path::new(&rec.cwd).is_dir() {
+                PathBuf::from(&rec.cwd)
+            } else {
+                tracing::warn!(
+                    session_id = %rec.id,
+                    pwd = %pwd,
+                    cwd = %rec.cwd,
+                    "restored session directories missing; falling back to data_dir"
+                );
+                data_dir()
+            }
+        } else if Path::new(&rec.cwd).is_dir() {
+            PathBuf::from(&rec.cwd)
+        } else {
+            tracing::warn!(
+                session_id = %rec.id,
+                cwd = %rec.cwd,
+                "restored session directory missing; falling back to data_dir"
+            );
+            data_dir()
+        };
+
+        let argv = if rec.argv.is_empty() {
+            vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
+        } else {
+            rec.argv
+        };
+        let cols = rec.cols.max(1);
+        let rows = rec.rows.max(1);
+        let id = rec.id;
+        let env = rec.env;
+        let agent_meta = rec.agent_meta;
+        let created_at = rec.created_at;
+
+        match run_blocking(move || {
+            let program = &argv[0];
+            let args: Vec<&str> = argv.iter().skip(1).map(|s| s.as_str()).collect();
+            Session::spawn_with_id(
+                id,
+                &dir,
+                program,
+                &args,
+                cols,
+                rows,
+                &env,
+                agent_meta,
+                Some(created_at),
+            )
+            .map_err(|e| AibError::msg(e.to_string()))
+        })
+        .await
+        {
+            Ok(sess) => restored.push((id, sess)),
+            Err(e) => {
+                any_failed = true;
+                tracing::warn!(session_id = %id, error = %e, "failed to restore session from journal");
+            }
         }
     }
 
-    fn dispatch_inner(&mut self, cmd: Command) -> Result<CommandResult, AibError> {
-        Ok(match cmd {
-            Command::DaemonStatus => CommandResult::DaemonStatus(DaemonStatus {
+    let restored_count = restored.len();
+    {
+        let mut st = state.lock().await;
+        for (id, sess) in restored {
+            st.sessions.insert(id, sess);
+        }
+        let mut layout = loaded.layout;
+        let live_ids: HashSet<SessionId> = st.sessions.keys().copied().collect();
+        for id in layout.session_ids() {
+            if !live_ids.contains(&id) {
+                layout.remove_session(id);
+            }
+        }
+        let mut present: HashSet<SessionId> = layout.session_ids().into_iter().collect();
+        let mut missing_ids: Vec<SessionId> = st
+            .sessions
+            .keys()
+            .copied()
+            .filter(|id| !present.contains(id))
+            .collect();
+        missing_ids.sort_by_key(|id| st.sessions[id].created_at.clone());
+        for id in missing_ids {
+            layout.add_session(id);
+            present.insert(id);
+        }
+        st.layout = layout;
+        st.restored_sessions = restored_count;
+    }
+
+    if any_failed {
+        persist_journal(state).await;
+    }
+    restored_count
+}
+
+async fn dispatch_inner(
+    state: &Arc<Mutex<DaemonState>>,
+    cmd: Command,
+) -> Result<CommandResult, AibError> {
+    Ok(match cmd {
+        Command::DaemonStatus => {
+            let st = state.lock().await;
+            CommandResult::DaemonStatus(DaemonStatus {
                 version: VERSION.to_string(),
                 pid: std::process::id(),
-                socket: self.socket_display.clone(),
-                tcp_listen: self.tcp_listen.clone(),
-                session_count: self.sessions.len(),
-                uptime_secs: self.started.elapsed().as_secs(),
-            }),
-            Command::Help => CommandResult::Help {
-                text: help_text(),
-            },
-            Command::SessionCreate {
-                cwd,
-                cols,
-                rows,
-                shell,
-            } => {
-                let cwd_path = PathBuf::from(&cwd);
-                let shell_name = shell.as_deref();
-                let program = shell_name
-                    .map(str::to_string)
-                    .or_else(|| std::env::var("SHELL").ok())
-                    .unwrap_or_else(|| "/bin/zsh".into());
-                let sess = Session::spawn(
+                socket: st.socket_display.clone(),
+                tcp_listen: st.tcp_listen.clone(),
+                session_count: st.sessions.len(),
+                uptime_secs: st.started.elapsed().as_secs(),
+            })
+        }
+        Command::DaemonHealth => {
+            let st = state.lock().await;
+            let sessions_total = st.sessions.len();
+            let sessions_alive = st.sessions.values().filter(|s| s.is_alive()).count();
+            let sessions_exited = sessions_total.saturating_sub(sessions_alive);
+            let connections_active = st
+                .max_connections
+                .saturating_sub(st.conns.available_permits());
+            let journal_ok = st.last_journal_error.is_none();
+            CommandResult::DaemonHealth(DaemonHealth {
+                healthy: journal_ok,
+                version: VERSION.to_string(),
+                protocol: PROTOCOL_VERSION,
+                pid: std::process::id(),
+                uptime_secs: st.started.elapsed().as_secs(),
+                socket: st.socket_display.clone(),
+                tcp_listen: st.tcp_listen.clone(),
+                sessions_total,
+                sessions_alive,
+                sessions_exited,
+                restored_sessions: st.restored_sessions,
+                connections_active,
+                connections_limit: st.max_connections,
+                journal_path: st.journal.path().display().to_string(),
+                journal_ok,
+                journal_error: st.last_journal_error.clone(),
+                log_file: st.log_file.clone(),
+            })
+        }
+        Command::DaemonShutdown => {
+            tracing::info!("shutdown requested by client");
+            state.lock().await.shutdown.notify_one();
+            CommandResult::UiAck {
+                detail: "daemon shutting down".into(),
+            }
+        }
+        Command::Help => CommandResult::Help { text: help_text() },
+        Command::SessionCreate {
+            cwd,
+            cols,
+            rows,
+            shell,
+        } => {
+            let cwd_path = PathBuf::from(&cwd);
+            let program = shell
+                .or_else(|| std::env::var("SHELL").ok())
+                .unwrap_or_else(|| "/bin/zsh".into());
+            let sess = run_blocking(move || {
+                Session::spawn(
                     &cwd_path,
                     &program,
                     &["-l"],
@@ -91,323 +561,868 @@ impl DaemonState {
                     &[],
                     Some(HarnessKind::Shell),
                 )
-                .map_err(|e| AibError::msg(e.to_string()))?;
-                let info = sess.info();
-                let id = sess.id;
-                self.sessions.insert(id, sess);
-                if self.layout.session_ids().is_empty() {
-                    self.layout = LayoutSpec::single_pane(id);
-                }
-                CommandResult::Session(info)
+                .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            let info = sess.info();
+            let id = sess.id;
+            {
+                let mut st = state.lock().await;
+                st.sessions.insert(id, sess);
+                st.layout.add_session(id);
             }
-            Command::SessionList => {
-                let mut sessions: Vec<_> = self.sessions.values().map(|s| s.info()).collect();
-                sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-                CommandResult::SessionList { sessions }
-            }
-            Command::SessionAttach { id } => {
-                let s = self
-                    .sessions
-                    .get(&id)
-                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                CommandResult::Session(s.info())
-            }
-            Command::SessionKill { id } => {
-                let mut s = self
+            persist_journal(state).await;
+            CommandResult::Session(info)
+        }
+        Command::SessionList => {
+            let st = state.lock().await;
+            let mut sessions: Vec<_> = st.sessions.values().map(|s| s.info()).collect();
+            sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            CommandResult::SessionList { sessions }
+        }
+        Command::SessionAttach { id } => {
+            let st = state.lock().await;
+            let s = st
+                .sessions
+                .get(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            CommandResult::Session(s.info())
+        }
+        Command::SessionKill { id } => {
+            let mut s = {
+                let mut st = state.lock().await;
+                let s = st
                     .sessions
                     .remove(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                st.layout.remove_session(id);
+                s
+            };
+            run_blocking(move || {
                 s.kill();
-                CommandResult::Empty
-            }
-            Command::SessionWrite { id, data } => {
-                let s = self
-                    .sessions
+                Ok(())
+            })
+            .await?;
+            persist_journal(state).await;
+            CommandResult::Empty
+        }
+        Command::SessionWrite { id, data } => {
+            let st = state.lock().await;
+            let s = st
+                .sessions
+                .get(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            s.write_bytes(data.as_bytes())
+                .map_err(|e| AibError::msg(e.to_string()))?;
+            CommandResult::Empty
+        }
+        Command::SessionWriteBytes { id, data_b64 } => {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data_b64)
+                .map_err(|e| AibError::msg(e.to_string()))?;
+            let st = state.lock().await;
+            let s = st
+                .sessions
+                .get(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            s.write_bytes(&bytes)
+                .map_err(|e| AibError::msg(e.to_string()))?;
+            CommandResult::Empty
+        }
+        Command::SessionReadScreen {
+            id,
+            mode,
+            since_generation,
+        } => {
+            let screen = {
+                let st = state.lock().await;
+                st.sessions
                     .get(&id)
-                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                s.write_bytes(data.as_bytes())
-                    .map_err(|e| AibError::msg(e.to_string()))?;
-                CommandResult::Empty
-            }
-            Command::SessionWriteBytes { id, data_b64 } => {
-                use base64::Engine;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(data_b64)
-                    .map_err(|e| AibError::msg(e.to_string()))?;
-                let s = self
-                    .sessions
-                    .get(&id)
-                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                s.write_bytes(&bytes)
-                    .map_err(|e| AibError::msg(e.to_string()))?;
-                CommandResult::Empty
-            }
-            Command::SessionReadScreen { id, mode: _ } => {
-                let s = self
-                    .sessions
-                    .get(&id)
-                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                let (text, cols, rows) = s.screen_text();
-                CommandResult::Screen {
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?
+                    .screen_handle()
+            };
+            match Session::read_screen_slot(id, &screen, mode, since_generation) {
+                ScreenSlot::Screen {
                     id,
                     text,
                     cols,
                     rows,
+                    cursor_col,
+                    cursor_row,
+                    cursor_visible,
+                    styled,
+                    generation,
+                } => CommandResult::Screen {
+                    id,
+                    text,
+                    cols,
+                    rows,
+                    cursor_col,
+                    cursor_row,
+                    cursor_visible,
+                    styled,
+                    generation,
+                },
+                ScreenSlot::Unchanged { id, generation } => {
+                    CommandResult::ScreenUnchanged { id, generation }
                 }
+                ScreenSlot::Gone { id } => return Err(AibError::SessionNotFound(id.to_string())),
             }
-            Command::SessionResize { id, cols, rows } => {
-                let s = self
-                    .sessions
-                    .get_mut(&id)
-                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                s.resize(cols, rows)
-                    .map_err(|e| AibError::msg(e.to_string()))?;
-                CommandResult::Empty
+        }
+        Command::ScreensRead { reads } => {
+            if reads.len() > MAX_SCREENS_READ {
+                return Err(AibError::msg(format!(
+                    "screens_read batch exceeds {MAX_SCREENS_READ} items"
+                )));
             }
-            Command::LayoutApply { layout } => {
-                self.layout = layout.clone();
-                CommandResult::Layout(layout)
+            let targets: Vec<_> = {
+                let st = state.lock().await;
+                reads
+                    .into_iter()
+                    .map(|r| {
+                        let h = st.sessions.get(&r.id).map(|s| s.screen_handle());
+                        (r, h)
+                    })
+                    .collect()
+            };
+            CommandResult::Screens {
+                items: targets
+                    .into_iter()
+                    .map(|(r, handle)| match handle {
+                        Some(screen) => {
+                            Session::read_screen_slot(r.id, &screen, r.mode, r.since_generation)
+                        }
+                        None => ScreenSlot::Gone { id: r.id },
+                    })
+                    .collect(),
             }
-            Command::LayoutSave { name } => {
-                let mut layout = self.layout.clone();
-                layout.name = Some(name.clone());
-                let path = layouts_dir().join(format!("{name}.json"));
-                std::fs::create_dir_all(layouts_dir())
-                    .map_err(|e| AibError::msg(e.to_string()))?;
-                std::fs::write(
-                    &path,
-                    serde_json::to_vec_pretty(&layout).map_err(|e| AibError::msg(e.to_string()))?,
-                )
+        }
+        Command::Hello { .. } => CommandResult::Hello {
+            protocol: PROTOCOL_VERSION,
+            daemon_version: VERSION.to_string(),
+            pid: std::process::id(),
+            ready: true,
+        },
+        Command::SessionResize {
+            id,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+        } => {
+            let mut st = state.lock().await;
+            let s = st
+                .sessions
+                .get_mut(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            s.resize_px(cols, rows, cell_width_px, cell_height_px)
                 .map_err(|e| AibError::msg(e.to_string()))?;
-                self.layout = layout.clone();
-                CommandResult::Layout(layout)
+            CommandResult::Empty
+        }
+        Command::SessionScroll { id, action } => {
+            let st = state.lock().await;
+            let s = st
+                .sessions
+                .get(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            s.scroll(action).map_err(|e| AibError::msg(e.to_string()))?;
+            CommandResult::Empty
+        }
+        Command::SessionKey { id, event } => {
+            let st = state.lock().await;
+            let s = st
+                .sessions
+                .get(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            s.send_key(event)
+                .map_err(|e| AibError::msg(e.to_string()))?;
+            CommandResult::Empty
+        }
+        Command::SessionMouse { id, event } => {
+            let st = state.lock().await;
+            let s = st
+                .sessions
+                .get(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            s.send_mouse(event)
+                .map_err(|e| AibError::msg(e.to_string()))?;
+            CommandResult::Empty
+        }
+        Command::SessionPaste { id, text } => {
+            let st = state.lock().await;
+            let s = st
+                .sessions
+                .get(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            s.send_paste(text)
+                .map_err(|e| AibError::msg(e.to_string()))?;
+            CommandResult::Empty
+        }
+        Command::SessionFocus { id, focused } => {
+            let st = state.lock().await;
+            let s = st
+                .sessions
+                .get(&id)
+                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+            s.send_focus(focused)
+                .map_err(|e| AibError::msg(e.to_string()))?;
+            CommandResult::Empty
+        }
+        Command::LayoutApply { layout } => {
+            state.lock().await.layout = layout.clone();
+            persist_journal(state).await;
+            CommandResult::Layout(layout)
+        }
+        Command::LayoutSave { name } => {
+            if !is_valid_name(&name) {
+                return Err(AibError::msg(format!("invalid layout name: {name:?}")));
             }
-            Command::LayoutLoad { name } => {
+            let mut layout = state.lock().await.layout.clone();
+            layout.name = Some(name.clone());
+            let layout_for_fs = layout.clone();
+            let name_for_fs = name.clone();
+            run_blocking(move || {
+                let dir = layouts_dir();
+                ensure_private_dir(&dir).map_err(|e| AibError::msg(e.to_string()))?;
+                let path = dir.join(format!("{name_for_fs}.json"));
+                let data = serde_json::to_vec_pretty(&layout_for_fs)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                atomic_write(&path, &data).map_err(|e| AibError::msg(e.to_string()))?;
+                Ok(())
+            })
+            .await?;
+            state.lock().await.layout.name = Some(name);
+            CommandResult::Layout(layout)
+        }
+        Command::LayoutLoad { name } => {
+            if !is_valid_name(&name) {
+                return Err(AibError::msg(format!("invalid layout name: {name:?}")));
+            }
+            let layout = run_blocking(move || {
                 let path = layouts_dir().join(format!("{name}.json"));
-                let data = std::fs::read(&path)
-                    .map_err(|_| AibError::LayoutNotFound(name))?;
-                let layout: LayoutSpec =
-                    serde_json::from_slice(&data).map_err(|e| AibError::msg(e.to_string()))?;
-                self.layout = layout.clone();
-                CommandResult::Layout(layout)
-            }
-            Command::LayoutAuto { mode } => {
-                let ids: Vec<_> = self.sessions.keys().copied().collect();
+                let data = std::fs::read(&path).map_err(|_| AibError::LayoutNotFound(name))?;
+                serde_json::from_slice::<LayoutSpec>(&data)
+                    .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            state.lock().await.layout = layout.clone();
+            persist_journal(state).await;
+            CommandResult::Layout(layout)
+        }
+        Command::LayoutAuto { mode } => {
+            let layout = {
+                let mut st = state.lock().await;
+                let ids: Vec<_> = st.sessions.keys().copied().collect();
                 let layout = auto_layout(mode, &ids);
-                self.layout = layout.clone();
-                CommandResult::Layout(layout)
-            }
-            Command::LayoutGet => CommandResult::Layout(self.layout.clone()),
-            Command::CheckpointCreate {
-                session_id,
-                label,
-                agent_meta,
-            } => {
-                let s = self
+                st.layout = layout.clone();
+                layout
+            };
+            persist_journal(state).await;
+            CommandResult::Layout(layout)
+        }
+        Command::LayoutGet => CommandResult::Layout(state.lock().await.layout.clone()),
+        Command::CheckpointCreate {
+            session_id,
+            label,
+            agent_meta,
+        } => {
+            let (snap_rx, text, cols, rows, cwd, argv, env, merged_meta, checkpoints, current_gen) = {
+                let st = state.lock().await;
+                let s = st
                     .sessions
                     .get(&session_id)
                     .ok_or_else(|| AibError::SessionNotFound(session_id.to_string()))?;
-                let snap = s
-                    .snapshot_bytes()
+                let snap_rx = s
+                    .request_snapshot()
                     .map_err(|e| AibError::msg(e.to_string()))?;
                 let (text, cols, rows) = s.screen_text();
-                let info = self
-                    .checkpoints
+                let merged_meta = AgentMeta {
+                    harness: agent_meta.harness.or_else(|| s.agent_meta.harness.clone()),
+                    label: agent_meta.label.or_else(|| s.agent_meta.label.clone()),
+                    notes: agent_meta.notes.or_else(|| s.agent_meta.notes.clone()),
+                    agent_id: agent_meta
+                        .agent_id
+                        .or_else(|| s.agent_meta.agent_id.clone()),
+                    parent: agent_meta.parent.or_else(|| s.agent_meta.parent.clone()),
+                    group: agent_meta.group.or_else(|| s.agent_meta.group.clone()),
+                    role: agent_meta.role.or_else(|| s.agent_meta.role.clone()),
+                    status: s.agent_meta.status,
+                    restart_policy: if agent_meta.restart_policy != AgentRestartPolicy::Never {
+                        agent_meta.restart_policy
+                    } else {
+                        s.agent_meta.restart_policy
+                    },
+                    resume_id: agent_meta
+                        .resume_id
+                        .or_else(|| s.agent_meta.resume_id.clone()),
+                    restart_count: s.agent_meta.restart_count,
+                };
+                let current_gen = s.screen_generation();
+                (
+                    snap_rx,
+                    text,
+                    cols,
+                    rows,
+                    s.cwd.clone(),
+                    s.argv.clone(),
+                    s.env.clone(),
+                    merged_meta,
+                    st.checkpoints.clone(),
+                    current_gen,
+                )
+            };
+            let snap = tokio::time::timeout(Duration::from_secs(5), snap_rx)
+                .await
+                .map_err(|_| AibError::msg("snapshot timeout"))?
+                .map_err(|_| AibError::msg("session worker dead"))?
+                .ok_or_else(|| AibError::msg("snapshot failed"))?;
+            let info = run_blocking(move || {
+                checkpoints
                     .create(
                         session_id,
                         label,
-                        agent_meta,
-                        s.cwd.clone(),
-                        s.argv.clone(),
-                        s.env.clone(),
+                        merged_meta,
+                        cwd,
+                        argv,
+                        env,
                         cols,
                         rows,
                         text,
                         snap,
                     )
-                    .map_err(|e| AibError::msg(e.to_string()))?;
-                CommandResult::Checkpoint(info)
+                    .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            if let Some(s) = state.lock().await.sessions.get_mut(&session_id) {
+                s.last_checkpoint_gen = current_gen;
             }
-            Command::CheckpointList { session_id } => {
-                let checkpoints = self
-                    .checkpoints
+            CommandResult::Checkpoint(info)
+        }
+        Command::CheckpointList { session_id } => {
+            let checkpoints = state.lock().await.checkpoints.clone();
+            let list = run_blocking(move || {
+                checkpoints
                     .list(session_id)
-                    .map_err(|e| AibError::msg(e.to_string()))?;
-                CommandResult::CheckpointList { checkpoints }
-            }
-            Command::CheckpointRestore { checkpoint_id } => {
-                let rec = self
-                    .checkpoints
-                    .load(checkpoint_id)
-                    .map_err(|_| AibError::CheckpointNotFound(checkpoint_id.to_string()))?;
-                let _vt_bytes = base64_decode(&rec.vt_snapshot_b64)
-                    .map_err(|e| AibError::msg(e.to_string()))?;
-                // Relaunch process; VT snapshot is retained on disk for future
-                // cold-attach viewers. Fresh PTY gets a banner with screen dump.
-                let program = rec
-                    .argv
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "/bin/zsh".into());
-                let args: Vec<&str> = rec.argv.iter().skip(1).map(|s| s.as_str()).collect();
-                let sess = Session::spawn(
-                    PathBuf::from(&rec.cwd).as_path(),
-                    &program,
-                    &args,
-                    rec.cols,
-                    rec.rows,
-                    &rec.env,
-                    rec.info.agent_meta.harness.clone(),
-                )
-                .map_err(|e| AibError::msg(e.to_string()))?;
-                let banner = format!(
-                    "\r\n# aibterm restored checkpoint {}\r\n# label: {}\r\n",
-                    rec.info.id, rec.info.label
+                    .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            CommandResult::CheckpointList { checkpoints: list }
+        }
+        Command::CheckpointGc {
+            max_per_session,
+            max_age_secs,
+        } => {
+            let checkpoints = state.lock().await.checkpoints.clone();
+            let res = run_blocking(move || {
+                checkpoints
+                    .gc(max_per_session, max_age_secs)
+                    .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            CommandResult::CheckpointGc(res)
+        }
+        Command::CheckpointRestore { checkpoint_id } => {
+            let checkpoints = state.lock().await.checkpoints.clone();
+            let rec = run_blocking(move || checkpoints.load(checkpoint_id)).await?;
+            let sess = run_blocking(move || {
+                let plan = aibterm_harness::Registry::new().resolve_resume(
+                    rec.info.agent_meta.harness.as_ref(),
+                    &rec.argv,
+                    rec.info.agent_meta.resume_id.as_deref(),
                 );
-                let _ = sess.write_bytes(banner.as_bytes());
-                // Echo prior screen as comment-ish context for the agent.
-                for line in rec.screen_text.lines().take(40) {
-                    let _ = sess.write_bytes(format!("# | {line}\r\n").as_bytes());
+                if let Some(ref warning) = plan.warning {
+                    tracing::warn!(
+                        checkpoint_id = %checkpoint_id,
+                        strategy = %plan.strategy,
+                        "{warning}"
+                    );
                 }
-                let info = sess.info();
-                let id = sess.id;
-                self.sessions.insert(id, sess);
-                self.layout = LayoutSpec::single_pane(id);
-                CommandResult::Session(info)
-            }
-            Command::MailboxSend { to, msg } => {
-                let env = self
-                    .mailbox
-                    .send(to, msg)
+                let vt_bytes = base64_decode(&rec.vt_snapshot_b64)
                     .map_err(|e| AibError::msg(e.to_string()))?;
-                CommandResult::Mail(env)
+                let args: Vec<&str> = plan.args.iter().map(|s| s.as_str()).collect();
+                let mut agent_meta = rec.info.agent_meta;
+                agent_meta.status = AgentStatus::Running;
+                Session::spawn_spec(SpawnSpec {
+                    id: SessionId::new(),
+                    cwd: PathBuf::from(&rec.cwd).as_path(),
+                    program: &plan.program,
+                    args: &args,
+                    cols: rec.cols,
+                    rows: rec.rows,
+                    env: &rec.env,
+                    agent_meta,
+                    created_at: None,
+                    vt_snapshot: (!vt_bytes.is_empty()).then_some(vt_bytes),
+                })
+                .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            let info = sess.info();
+            let id = sess.id;
+            {
+                let mut st = state.lock().await;
+                st.sessions.insert(id, sess);
+                st.layout.add_session(id);
             }
-            Command::MailboxRecv { agent, wait_ms } => {
-                if let Some(msg) = self.mailbox.recv(&agent) {
+            persist_journal(state).await;
+            CommandResult::Session(info)
+        }
+        Command::MailboxSend { to, msg } => {
+            let dir = state.lock().await.mailbox.dir().to_path_buf();
+            let env = Mailbox::make_envelope(to, msg);
+            let env_fs = env.clone();
+            run_blocking(move || {
+                Mailbox::persist_envelope(&dir, &env_fs).map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            let mut st = state.lock().await;
+            st.mailbox.enqueue(env.clone());
+            st.mailbox_notify.notify_waiters();
+            CommandResult::Mail(env)
+        }
+        Command::MailboxRecv {
+            agent,
+            wait_ms,
+            lease_ms,
+        } => {
+            let notify = state.lock().await.mailbox_notify.clone();
+            let max_wait = wait_ms.unwrap_or(0).min(30_000);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait);
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                // Register interest before checking the queue so a send right after
+                // unlocking cannot be missed.
+                notified.as_mut().enable();
+                let (taken, ops, mail_dir, dl_dir, next_expiry) = {
+                    let mut st = state.lock().await;
+                    let (msg, ops) = st.mailbox.take_next_or_lease(&agent, lease_ms);
+                    let next_exp = st.mailbox.next_lease_expiry(&agent);
+                    (
+                        msg,
+                        ops,
+                        st.mailbox.dir().to_path_buf(),
+                        st.mailbox.dead_letter_dir().to_path_buf(),
+                        next_exp,
+                    )
+                };
+                if !ops.is_empty() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops);
+                    })
+                    .await;
+                }
+                if let Some(msg) = taken {
                     return Ok(CommandResult::Mail(msg));
                 }
-                if wait_ms.unwrap_or(0) > 0 {
-                    // Best-effort short poll (daemon is single-threaded per connection
-                    // but shared state is mutex'd at server layer).
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        wait_ms.unwrap_or(0).min(500),
-                    ));
-                    if let Some(msg) = self.mailbox.recv(&agent) {
-                        return Ok(CommandResult::Mail(msg));
-                    }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Ok(CommandResult::MailEmpty);
                 }
-                CommandResult::MailEmpty
+                let sleep_until = next_expiry
+                    .map(|dt| {
+                        let delta = dt.signed_duration_since(Utc::now()).num_milliseconds();
+                        if delta <= 0 {
+                            now
+                        } else {
+                            (now + Duration::from_millis(delta as u64)).min(deadline)
+                        }
+                    })
+                    .unwrap_or(deadline);
+                let _ = tokio::time::timeout_at(sleep_until, notified).await;
             }
-            Command::HarnessSpawn { kind, opts } => {
-                let (program, args, cwd) = self
-                    .harnesses
+        }
+        Command::MailboxAck { id, lease_token } => {
+            let (op, mail_dir, dl_dir) = {
+                let mut st = state.lock().await;
+                let op = st.mailbox.ack(&id, lease_token.as_deref())?;
+                (
+                    op,
+                    st.mailbox.dir().to_path_buf(),
+                    st.mailbox.dead_letter_dir().to_path_buf(),
+                )
+            };
+            run_blocking(move || {
+                Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]);
+                Ok(())
+            })
+            .await?;
+            CommandResult::Empty
+        }
+        Command::MailboxNack {
+            id,
+            lease_token,
+            requeue,
+        } => {
+            let (requeued, op, mail_dir, dl_dir, notify) = {
+                let mut st = state.lock().await;
+                let (requeued, op) = st.mailbox.nack(&id, lease_token.as_deref(), requeue)?;
+                (
+                    requeued,
+                    op,
+                    st.mailbox.dir().to_path_buf(),
+                    st.mailbox.dead_letter_dir().to_path_buf(),
+                    st.mailbox_notify.clone(),
+                )
+            };
+            run_blocking(move || {
+                Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]);
+                Ok(())
+            })
+            .await?;
+            if requeued {
+                notify.notify_waiters();
+            }
+            CommandResult::UiAck {
+                detail: if requeued {
+                    "requeued".into()
+                } else {
+                    "dead-lettered".into()
+                },
+            }
+        }
+        Command::MailboxDeadLetters { agent } => {
+            let (messages, ops, mail_dir, dl_dir) = {
+                let mut st = state.lock().await;
+                let (messages, ops) = st.mailbox.dead_letters(agent.as_ref());
+                (
+                    messages,
+                    ops,
+                    st.mailbox.dir().to_path_buf(),
+                    st.mailbox.dead_letter_dir().to_path_buf(),
+                )
+            };
+            if !ops.is_empty() {
+                run_blocking(move || {
+                    Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops);
+                    Ok(())
+                })
+                .await?;
+            }
+            CommandResult::MailList { messages }
+        }
+        Command::HarnessSpawn { kind, opts } => {
+            let (program, args, cwd) = {
+                let st = state.lock().await;
+                st.harnesses
                     .resolve_spawn(&kind, &opts)
-                    .map_err(AibError::HarnessUnavailable)?;
+                    .map_err(AibError::HarnessUnavailable)?
+            };
+            let cols = opts.cols.unwrap_or(80);
+            let rows = opts.rows.unwrap_or(24);
+            let env = opts.env;
+            let mut agent_meta = opts.agent_meta;
+            agent_meta.harness = Some(kind);
+            agent_meta.status = AgentStatus::Running;
+            let sess = run_blocking(move || {
                 let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                let cols = opts.cols.unwrap_or(80);
-                let rows = opts.rows.unwrap_or(24);
-                let sess = Session::spawn(
-                    &cwd,
-                    &program.display().to_string(),
-                    &arg_refs,
+                Session::spawn_spec(SpawnSpec {
+                    id: SessionId::new(),
+                    cwd: &cwd,
+                    program: &program.display().to_string(),
+                    args: &arg_refs,
                     cols,
                     rows,
-                    &opts.env,
-                    Some(kind),
-                )
-                .map_err(|e| AibError::msg(e.to_string()))?;
-                let info = sess.info();
-                let id = sess.id;
-                self.sessions.insert(id, sess);
-                CommandResult::Session(info)
+                    env: &env,
+                    agent_meta,
+                    created_at: None,
+                    vt_snapshot: None,
+                })
+                .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await?;
+            let info = sess.info();
+            let id = sess.id;
+            {
+                let mut st = state.lock().await;
+                st.sessions.insert(id, sess);
+                st.layout.add_session(id);
             }
-            Command::HarnessSignal { id, signal } => {
-                let s = self
+            persist_journal(state).await;
+            CommandResult::Session(info)
+        }
+        Command::AgentList { group } => {
+            let st = state.lock().await;
+            let mut sessions: Vec<_> = st
+                .sessions
+                .values()
+                .map(|s| s.info())
+                .filter(|s| match group.as_deref() {
+                    Some(g) => s.agent_meta.group.as_deref() == Some(g),
+                    None => true,
+                })
+                .collect();
+            sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            CommandResult::SessionList { sessions }
+        }
+        Command::AgentMetaUpdate { id, agent_meta } => {
+            let info = {
+                let mut st = state.lock().await;
+                let s = st
                     .sessions
                     .get_mut(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                match signal {
-                    HarnessSignal::Pause => {
-                        // Soft pause: stop accepting writes by marking — send Ctrl-Z
-                        let _ = s.write_bytes(&[0x1a]);
-                    }
-                    HarnessSignal::Resume => {
-                        let _ = s.write_bytes(b"fg\n");
-                    }
-                    HarnessSignal::Restart => {
-                        let harness = s.harness.clone().unwrap_or(HarnessKind::Shell);
-                        let cwd = s.cwd.clone();
-                        let cols = s.cols;
-                        let rows = s.rows;
-                        s.kill();
-                        self.sessions.remove(&id);
-                        let opts = HarnessOpts {
-                            cwd: Some(cwd),
-                            cols: Some(cols),
-                            rows: Some(rows),
-                            ..Default::default()
-                        };
-                        let (program, args, cwd) = self
-                            .harnesses
-                            .resolve_spawn(&harness, &opts)
-                            .map_err(AibError::HarnessUnavailable)?;
-                        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                        let sess = Session::spawn(
-                            &cwd,
-                            &program.display().to_string(),
-                            &arg_refs,
-                            cols,
-                            rows,
-                            &[],
-                            Some(harness),
-                        )
-                        .map_err(|e| AibError::msg(e.to_string()))?;
-                        let info = sess.info();
-                        let new_id = sess.id;
-                        self.sessions.insert(new_id, sess);
-                        return Ok(CommandResult::Session(info));
-                    }
+                if let Some(h) = agent_meta.harness {
+                    s.agent_meta.harness = Some(h);
                 }
+                if let Some(l) = agent_meta.label {
+                    s.agent_meta.label = Some(l);
+                }
+                if let Some(n) = agent_meta.notes {
+                    s.agent_meta.notes = Some(n);
+                }
+                if let Some(aid) = agent_meta.agent_id {
+                    s.agent_meta.agent_id = Some(aid);
+                }
+                if let Some(p) = agent_meta.parent {
+                    s.agent_meta.parent = Some(p);
+                }
+                if let Some(g) = agent_meta.group {
+                    s.agent_meta.group = Some(g);
+                }
+                if let Some(r) = agent_meta.role {
+                    s.agent_meta.role = Some(r);
+                }
+                if let Some(rid) = agent_meta.resume_id {
+                    s.agent_meta.resume_id = Some(rid);
+                }
+                s.agent_meta.restart_policy = agent_meta.restart_policy;
+                s.info()
+            };
+            persist_journal(state).await;
+            CommandResult::Session(info)
+        }
+        Command::SwarmLaunch { spec } => {
+            let expanded = spec.expand_agents()?;
+            let stagger = Duration::from_millis(spec.stagger_ms);
+            let mut spawned_ids = Vec::with_capacity(expanded.len());
+            let mut spawned_infos = Vec::with_capacity(expanded.len());
+
+            for (idx, agent) in expanded.into_iter().enumerate() {
+                if idx > 0 && !stagger.is_zero() {
+                    tokio::time::sleep(stagger).await;
+                }
+                let opts = HarnessOpts {
+                    cwd: agent.cwd,
+                    args: agent.args,
+                    env: agent.env.clone(),
+                    cols: agent.cols,
+                    rows: agent.rows,
+                    agent_meta: AgentMeta {
+                        harness: Some(agent.harness.clone()),
+                        label: Some(agent.id.clone()),
+                        notes: None,
+                        agent_id: Some(agent.id),
+                        parent: agent.parent,
+                        group: agent.group,
+                        role: agent.role,
+                        status: AgentStatus::Running,
+                        restart_policy: agent.restart_policy,
+                        resume_id: None,
+                        restart_count: 0,
+                    },
+                };
+                let (program, args, cwd) = {
+                    let st = state.lock().await;
+                    st.harnesses
+                        .resolve_spawn(&agent.harness, &opts)
+                        .map_err(AibError::HarnessUnavailable)?
+                };
+                let cols = opts.cols.unwrap_or(80);
+                let rows = opts.rows.unwrap_or(24);
+                let env = opts.env;
+                let agent_meta = opts.agent_meta;
+                let sess = run_blocking(move || {
+                    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                    Session::spawn_spec(SpawnSpec {
+                        id: SessionId::new(),
+                        cwd: &cwd,
+                        program: &program.display().to_string(),
+                        args: &arg_refs,
+                        cols,
+                        rows,
+                        env: &env,
+                        agent_meta,
+                        created_at: None,
+                        vt_snapshot: None,
+                    })
+                    .map_err(|e| AibError::msg(e.to_string()))
+                })
+                .await?;
+                let info = sess.info();
+                let id = sess.id;
+                {
+                    let mut st = state.lock().await;
+                    st.sessions.insert(id, sess);
+                    st.layout.add_session(id);
+                }
+                spawned_ids.push(id);
+                spawned_infos.push(info);
+            }
+
+            if let Some(mode) = spec.layout {
+                if !spawned_ids.is_empty() {
+                    let mut st = state.lock().await;
+                    st.layout = auto_layout(mode, &spawned_ids);
+                }
+            }
+            persist_journal(state).await;
+            CommandResult::SessionList {
+                sessions: spawned_infos,
+            }
+        }
+        Command::HarnessSignal { id, signal } => match signal {
+            HarnessSignal::Pause => {
+                let mut st = state.lock().await;
+                let s = st
+                    .sessions
+                    .get_mut(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                // Soft pause: send Ctrl-Z
+                let _ = s.write_bytes(&[0x1a]);
+                s.agent_meta.status = AgentStatus::Paused;
                 CommandResult::Empty
             }
-            Command::HarnessList => CommandResult::HarnessList {
-                harnesses: self.harnesses.list(),
+            HarnessSignal::Resume => {
+                let mut st = state.lock().await;
+                let s = st
+                    .sessions
+                    .get_mut(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                let _ = s.write_bytes(b"fg\r");
+                s.agent_meta.status = AgentStatus::Running;
+                CommandResult::Empty
+            }
+            HarnessSignal::Restart => {
+                let keep = state.lock().await.autocheckpoint_keep;
+                if keep > 0 {
+                    let _ =
+                        autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await;
+                }
+                let (mut old, agent_meta, cwd, cols, rows, argv, env) = {
+                    let mut st = state.lock().await;
+                    let s = st
+                        .sessions
+                        .remove(&id)
+                        .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                    let agent_meta = s.agent_meta.clone();
+                    let cwd = s.cwd.clone();
+                    let (cols, rows) = (s.cols, s.rows);
+                    let argv = s.argv.clone();
+                    let env = s.env.clone();
+                    (s, agent_meta, cwd, cols, rows, argv, env)
+                };
+                let res = run_blocking(move || {
+                    old.kill();
+                    let program = argv.first().cloned().unwrap_or_else(|| "/bin/zsh".into());
+                    let args: Vec<&str> = argv.iter().skip(1).map(|a| a.as_str()).collect();
+                    let mut meta = agent_meta;
+                    meta.status = AgentStatus::Running;
+                    Session::spawn_with_id(
+                        SessionId::new(),
+                        PathBuf::from(&cwd).as_path(),
+                        &program,
+                        &args,
+                        cols,
+                        rows,
+                        &env,
+                        meta,
+                        None,
+                    )
+                    .map_err(|e| AibError::msg(e.to_string()))
+                })
+                .await;
+                match res {
+                    Ok(sess) => {
+                        let info = sess.info();
+                        let new_id = sess.id;
+                        {
+                            let mut st = state.lock().await;
+                            st.sessions.insert(new_id, sess);
+                            if !st.layout.replace_session(id, new_id) {
+                                st.layout.add_session(new_id);
+                            }
+                        }
+                        persist_journal(state).await;
+                        return Ok(CommandResult::Session(info));
+                    }
+                    Err(e) => {
+                        state.lock().await.layout.remove_session(id);
+                        persist_journal(state).await;
+                        return Err(e);
+                    }
+                }
+            }
+        },
+        Command::HarnessList => CommandResult::HarnessList {
+            harnesses: state.lock().await.harnesses.list(),
+        },
+        Command::Ui { action } => match action {
+            UiAction::ShowHelp => CommandResult::Help { text: help_text() },
+            UiAction::ContextMenu { .. } => CommandResult::UiAck {
+                detail: context_menu_items().join("|"),
             },
-            Command::Ui { action } => match action {
-                UiAction::ShowHelp => CommandResult::Help {
-                    text: help_text(),
-                },
-                UiAction::ContextMenu { .. } => CommandResult::UiAck {
-                    detail: context_menu_items().join("|"),
-                },
-                UiAction::DragSession {
-                    session_id,
-                    target_index,
-                } => {
-                    // Reorder session list into a stack layout with focus.
-                    let mut ids: Vec<_> = self.sessions.keys().copied().collect();
+            UiAction::DragSession {
+                session_id,
+                target_index,
+            } => {
+                // Reorder session list into a stack layout with focus.
+                let layout = {
+                    let mut st = state.lock().await;
+                    let mut ids: Vec<_> = st.sessions.keys().copied().collect();
                     if let Some(pos) = ids.iter().position(|x| *x == session_id) {
                         let id = ids.remove(pos);
                         let idx = target_index.min(ids.len());
                         ids.insert(idx, id);
-                        self.layout = auto_layout(AutoLayoutMode::Stack, &ids);
-                        self.layout.focused = Some(session_id);
+                        st.layout = auto_layout(AutoLayoutMode::Stack, &ids);
+                        st.layout.focused = Some(session_id);
                     }
-                    CommandResult::Layout(self.layout.clone())
+                    st.layout.clone()
+                };
+                persist_journal(state).await;
+                CommandResult::Layout(layout)
+            }
+            UiAction::DropPaths { session_id, paths } => {
+                let st = state.lock().await;
+                let s = st
+                    .sessions
+                    .get(&session_id)
+                    .ok_or_else(|| AibError::SessionNotFound(session_id.to_string()))?;
+                let mut joined = paths
+                    .iter()
+                    .map(|p| shell_quote_path(p))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !joined.is_empty() {
+                    joined.push(' ');
                 }
-                UiAction::DropPaths { session_id, paths } => {
-                    let s = self
-                        .sessions
-                        .get(&session_id)
-                        .ok_or_else(|| AibError::SessionNotFound(session_id.to_string()))?;
-                    let joined = paths.join(" ");
-                    s.write_bytes(joined.as_bytes())
-                        .map_err(|e| AibError::msg(e.to_string()))?;
-                    CommandResult::UiAck {
-                        detail: format!("dropped {} path(s)", paths.len()),
-                    }
+                s.write_bytes(joined.as_bytes())
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                CommandResult::UiAck {
+                    detail: format!("dropped {} path(s)", paths.len()),
                 }
-            },
-        })
+            }
+        },
+    })
+}
+
+/// Constant-time byte comparison (length leak only).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn shell_quote_path(path: &str) -> String {
+    if !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+        })
+    {
+        return path.to_string();
+    }
+    let escaped = path.replace('\'', "'\\''");
+    format!("'{escaped}'")
 }

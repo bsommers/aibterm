@@ -38,19 +38,23 @@ flowchart LR
 
 ## IPC
 
-- **Framing:** newline-delimited JSON request/response (`aibterm-core` protocol).
-- **Unix:** `~/.aibterm/aibtermd.sock` (override `AIBTERM_SOCK` / `AIBTERM_HOME`).
-- **TCP:** `aibtermd --listen 127.0.0.1:7422`; token in `~/.aibterm/auth.token`.
+- **Framing:** newline-delimited JSON request/response (`aibterm-core` protocol), capped line lengths, protocol version check, and `Hello` handshake.
+- **Polling & load shedding:** `since_generation` → `ScreenUnchanged`, batched `ScreensRead`, and `Busy { retry_ms }` past the connection cap (`AIBTERM_MAX_CONNECTIONS`).
+- **Unix:** `~/.aibterm/aibtermd.sock` (override `AIBTERM_SOCK` / `AIBTERM_HOME`) inside a `0o700` data directory; single-instance `flock` with graceful SIGTERM/SIGINT cleanup.
+- **TCP:** `aibtermd --listen 127.0.0.1:7422`; `0o600` token in `~/.aibterm/auth.token` (constant-time compare).
 
 ## Layout IR
 
 Tree of Split | Pane | Stack persisted as JSON under `~/.aibterm/layouts/`. Auto modes: **Tile**, **Stack**, **Grid**.
 
-## Checkpoint & mailbox
+## Checkpoint, journal, logging, mailbox & supervision
 
-- Checkpoints store VT snapshot (base64), screen text, cwd/argv/env (scrubbed), cols/rows, agent meta.
-- Restore relaunches a process and injects a banner + prior screen context.
-- Mailbox is a durable per-agent FIFO under `~/.aibterm/mail/`.
+- **Session journal (`sessions.json`):** structural mutations (create, kill, layout changes, harness spawn/restart, checkpoint restore, drag) and graceful shutdown atomically persist active sessions (stable `SessionId`, `cwd`/`pwd`, `argv`, allowlisted env, `cols`×`rows`, `AgentMeta`) and `LayoutSpec` as `0o600` JSON under `~/.aibterm/sessions.json`. On startup (unless `--no-restore` / `AIBTERM_NO_RESTORE`), `aibtermd` restores all sessions with their original IDs and reconciles the layout. Corrupt or unsupported-schema journals warn and are skipped cleanly.
+- **Structured logging:** `aibtermd` writes rotating `0o600` structured logs (JSON lines by default, configurable via `--log-format text`) to `~/.aibterm/aibtermd.log` alongside stderr output. `aibterm health [--json]` (and MCP `daemon_health`) reports protocol, session liveness, restored count, connection usage, journal status, and log path.
+- **Checkpoints & resume:** checkpoints store `schema_version`, VT snapshot (base64), screen text, cwd/argv, allowlisted env (secrets excluded), cols/rows, `AgentMeta`, and best-effort `git_ref` (`HEAD`, branch, dirty flag) as atomic `0o600` JSON files under `~/.aibterm/checkpoints/` (`list` skips corrupt files and unsupported schema versions). `CheckpointRestore` replays the VT snapshot via `VtEmulator::restore_snapshot` (reconciling terminal dimensions) and resolves per-harness resume commands off-lock (`claude`, `opencode`, `cursor-agent` probe CLI `--help` before injecting `--resume`/`--continue` and fall back with a warning; `shell` is cwd-only). Autocheckpoint snapshots changed sessions periodically (`--autocheckpoint-secs`), before restart, and on graceful shutdown, enforcing retention via `CheckpointGc` (`--autocheckpoint-keep`).
+- **Mailbox v2:** durable per-agent queue under `~/.aibterm/mail/` supporting leases (`lease_ms`), `ack`/`nack` (with optional requeue), TTL expiry (`ttl_secs`), delivery caps (`max_deliveries`), a dead-letter queue under `~/.aibterm/mail/dead-letter/`, reload on startup (reclaiming expired leases), and real `wait_ms` wakeup via `Notify`.
+- **Agent supervision & swarm:** `AgentMeta` tracks `agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, and `restart_count`. A background supervisor restarts exited agents according to `restart_policy` and trips `AgentStatus::CrashLoop` when restarts exceed `AIBTERM_CRASH_LOOP_MAX` within `AIBTERM_CRASH_LOOP_WINDOW_SECS`. `swarm.toml` (zero-dep parser in `aibterm-core`) drives staggered group launch (`SwarmLaunch`).
+- **Scoped tokens:** `AuthScope` (`admin`, `agent`, `readonly`) enforces command-level permissions for `--scoped-token SCOPE:TOKEN` / `AIBTERM_SCOPED_TOKENS` alongside the primary admin token.
 
 ## Harnesses
 

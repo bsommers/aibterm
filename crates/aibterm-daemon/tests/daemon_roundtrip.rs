@@ -21,6 +21,10 @@ impl Drop for DaemonGuard {
 }
 
 fn start_daemon() -> DaemonGuard {
+    start_daemon_env(&[])
+}
+
+fn start_daemon_env(extra: &[(&str, &str)]) -> DaemonGuard {
     let home = tempfile::tempdir().expect("tmpdir");
     let sock = home.path().join("aibtermd.sock");
     let bin = env!("CARGO_BIN_EXE_aibtermd");
@@ -28,6 +32,7 @@ fn start_daemon() -> DaemonGuard {
         .env("AIBTERM_HOME", home.path())
         .env("AIBTERM_SOCK", &sock)
         .env("RUST_LOG", "error")
+        .envs(extra.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -88,7 +93,7 @@ async fn create_write_screen_kill() {
     client
         .call(Command::SessionWrite {
             id,
-            data: "printf 'aibterm-ok\\n'\n".into(),
+            data: "printf '\\033[32maibterm-ok\\033[0m\\n'\n".into(),
         })
         .await
         .unwrap();
@@ -98,19 +103,49 @@ async fn create_write_screen_kill() {
     let screen = client
         .call(Command::SessionReadScreen {
             id,
-            mode: ScreenMode::Plain,
+            mode: ScreenMode::Styled,
+            since_generation: None,
         })
         .await
         .unwrap();
     match screen {
-        CommandResult::Screen { text, .. } => {
+        CommandResult::Screen {
+            text,
+            styled,
+            generation,
+            ..
+        } => {
             assert!(
                 text.contains("aibterm-ok") || text.contains("printf"),
                 "screen was: {text:?}"
             );
+            let styled = styled.expect("styled screen expected");
+            assert!(!styled.rows.is_empty());
+            assert!(generation > 0);
+            let has_colored_span = styled
+                .rows
+                .iter()
+                .flat_map(|r| r.spans.iter())
+                .any(|s| s.fg.is_some());
+            assert!(has_colored_span, "expected at least one ANSI-colored span");
         }
         other => panic!("unexpected {other:?}"),
     }
+
+    client
+        .call(Command::SessionScroll {
+            id,
+            action: ScrollAction::Top,
+        })
+        .await
+        .unwrap();
+    client
+        .call(Command::SessionScroll {
+            id,
+            action: ScrollAction::Bottom,
+        })
+        .await
+        .unwrap();
 
     // mailbox
     client
@@ -120,6 +155,8 @@ async fn create_write_screen_kill() {
                 subject: "ping".into(),
                 body: "hello".into(),
                 from: None,
+                ttl_secs: None,
+                max_deliveries: None,
             },
         })
         .await
@@ -128,6 +165,7 @@ async fn create_write_screen_kill() {
         .call(Command::MailboxRecv {
             agent: AgentAddr::session(id),
             wait_ms: Some(100),
+            lease_ms: None,
         })
         .await
         .unwrap();
@@ -194,11 +232,1348 @@ async fn create_write_screen_kill() {
         .unwrap();
     assert!(matches!(harnessed, CommandResult::Session(_)));
 
-    client
-        .call(Command::SessionKill { id })
+    client.call(Command::SessionKill { id }).await.unwrap();
+    let _ = client.call(Command::SessionKill { id: restored_id }).await;
+}
+
+#[tokio::test]
+async fn vim_escape_and_exit() {
+    if !matches!(
+        ProcessCommand::new("vim").arg("--version").output(),
+        Ok(out) if out.status.success()
+    ) {
+        return;
+    }
+    let guard = start_daemon();
+    let mut client = Client::connect(ConnectOpts {
+        unix: Some(guard.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    })
+    .await
+    .expect("connect");
+
+    let cwd = std::env::temp_dir().display().to_string();
+    let created = client
+        .call(Command::SessionCreate {
+            cwd,
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".into()),
+        })
         .await
         .unwrap();
-    let _ = client
-        .call(Command::SessionKill { id: restored_id })
-        .await;
+    let id = match created {
+        CommandResult::Session(s) => s.id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    client
+        .call(Command::SessionWrite {
+            id,
+            data: "vim -Nu NONE\r".into(),
+        })
+        .await
+        .unwrap();
+
+    // Wait until vim enters alternate screen.
+    let mut in_alt = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let CommandResult::Screen {
+            styled: Some(s), ..
+        } = client
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Styled,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if s.alt_screen {
+                in_alt = true;
+                break;
+            }
+        }
+    }
+    assert!(in_alt, "vim did not enter alternate screen");
+
+    // Enter Insert mode (`i`), type text, press Escape via SessionKey, then `:q!` + Enter.
+    let send_key = |key: TermKey, utf8: Option<&str>| TerminalKeyEvent {
+        key,
+        action: KeyAction::Press,
+        mods: KeyMods::default(),
+        utf8: utf8.map(str::to_string),
+        unshifted_codepoint: utf8.and_then(|s| s.chars().next()),
+        option_as_alt: true,
+    };
+
+    client
+        .call(Command::SessionKey {
+            id,
+            event: send_key(TermKey::I, Some("i")),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client
+        .call(Command::SessionWrite {
+            id,
+            data: "hello-vim".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let screen = client
+        .call(Command::SessionReadScreen {
+            id,
+            mode: ScreenMode::Plain,
+            since_generation: None,
+        })
+        .await
+        .unwrap();
+    match screen {
+        CommandResult::Screen { text, .. } => {
+            assert!(text.contains("hello-vim"), "vim insert failed: {text:?}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    client
+        .call(Command::SessionKey {
+            id,
+            event: send_key(TermKey::Escape, None),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    client
+        .call(Command::SessionWrite {
+            id,
+            data: ":q!".into(),
+        })
+        .await
+        .unwrap();
+    client
+        .call(Command::SessionKey {
+            id,
+            event: send_key(TermKey::Enter, None),
+        })
+        .await
+        .unwrap();
+
+    // Wait until vim exits alternate screen back to /bin/sh.
+    let mut exited_alt = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let CommandResult::Screen {
+            styled: Some(s), ..
+        } = client
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Styled,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if !s.alt_screen {
+                exited_alt = true;
+                break;
+            }
+        }
+    }
+    assert!(exited_alt, "vim did not exit on Esc -> :q!");
+
+    client
+        .call(Command::SessionWrite {
+            id,
+            data: "echo VIM_EXITED_OK\r".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let final_screen = client
+        .call(Command::SessionReadScreen {
+            id,
+            mode: ScreenMode::Plain,
+            since_generation: None,
+        })
+        .await
+        .unwrap();
+    match final_screen {
+        CommandResult::Screen { text, .. } => {
+            assert!(
+                text.contains("VIM_EXITED_OK"),
+                "shell prompt did not receive echo after vim exit: {text:?}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let _ = client.call(Command::SessionKill { id }).await;
+}
+
+// ---- Phase 0 hardening tests ----
+
+async fn connect(g: &DaemonGuard) -> Client {
+    Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    })
+    .await
+    .expect("connect")
+}
+
+#[tokio::test]
+async fn layout_names_reject_traversal() {
+    let guard = start_daemon();
+    let mut client = connect(&guard).await;
+    for bad in ["../../evil", "/abs/path", "a/b", ".hidden", ""] {
+        let r = client
+            .call(Command::LayoutSave { name: bad.into() })
+            .await
+            .unwrap();
+        assert!(
+            matches!(r, CommandResult::Error { .. }),
+            "save {bad:?}: {r:?}"
+        );
+        let r = client
+            .call(Command::LayoutLoad { name: bad.into() })
+            .await
+            .unwrap();
+        assert!(
+            matches!(r, CommandResult::Error { .. }),
+            "load {bad:?}: {r:?}"
+        );
+    }
+    let r = client
+        .call(Command::LayoutSave {
+            name: "good-1".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, CommandResult::Layout(_)), "{r:?}");
+}
+
+#[tokio::test]
+async fn oversized_line_closes_connection_but_daemon_survives() {
+    use tokio::io::AsyncWriteExt;
+    let guard = start_daemon();
+    let mut raw = tokio::net::UnixStream::connect(&guard.sock).await.unwrap();
+    let chunk = vec![b'x'; 256 * 1024];
+    // 2 MiB with no newline: exceeds MAX_LINE_BYTES.
+    for _ in 0..8 {
+        if raw.write_all(&chunk).await.is_err() {
+            break;
+        }
+    }
+    drop(raw);
+    let mut client = connect(&guard).await;
+    let r = client.call(Command::DaemonStatus).await.unwrap();
+    assert!(matches!(r, CommandResult::DaemonStatus(_)));
+}
+
+#[test]
+fn second_daemon_on_same_socket_refuses_and_first_survives() {
+    let guard = start_daemon();
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let status = ProcessCommand::new(bin)
+        .env("AIBTERM_HOME", guard._home.path())
+        .env("AIBTERM_SOCK", &guard.sock)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run second daemon");
+    assert!(!status.success(), "second daemon must exit non-zero");
+    assert!(guard.sock.exists(), "first daemon's socket must remain");
+}
+
+#[tokio::test]
+async fn corrupt_checkpoint_does_not_break_listing() {
+    let guard = start_daemon();
+    let mut client = connect(&guard).await;
+    std::fs::write(
+        guard._home.path().join("checkpoints/junk.json"),
+        b"{truncated",
+    )
+    .unwrap();
+    let r = client
+        .call(Command::CheckpointList { session_id: None })
+        .await
+        .unwrap();
+    assert!(matches!(r, CommandResult::CheckpointList { .. }), "{r:?}");
+}
+
+#[tokio::test]
+async fn wrong_protocol_version_is_rejected() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let guard = start_daemon();
+    let raw = tokio::net::UnixStream::connect(&guard.sock).await.unwrap();
+    let (r, mut w) = raw.into_split();
+    let req = Request {
+        v: 999,
+        id: 7,
+        auth: None,
+        cmd: Command::DaemonStatus,
+    };
+    w.write_all(&encode_line(&req).unwrap()).await.unwrap();
+    let mut line = String::new();
+    BufReader::new(r).read_line(&mut line).await.unwrap();
+    assert!(line.contains("unsupported protocol version"), "{line}");
+}
+
+#[tokio::test]
+async fn sigterm_removes_socket() {
+    let mut guard = start_daemon();
+    let pid = guard.child.id() as i32;
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    for _ in 0..50 {
+        if !guard.sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!guard.sock.exists(), "socket should be removed on SIGTERM");
+    let _ = guard.child.wait();
+}
+
+#[tokio::test]
+async fn shutdown_command_stops_daemon_and_removes_socket() {
+    let mut guard = start_daemon();
+    let opts = ConnectOpts {
+        unix: Some(guard.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let before = aibterm_client::daemon::stop(&opts, Duration::from_secs(8))
+        .await
+        .expect("stop")
+        .expect("daemon was running");
+    assert_eq!(before.pid, guard.child.id());
+    assert!(!guard.sock.exists(), "socket removed after shutdown");
+    // Stopping again is a no-op.
+    assert!(aibterm_client::daemon::stop(&opts, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .is_none());
+    let _ = guard.child.wait();
+}
+
+fn opts(g: &DaemonGuard) -> ConnectOpts {
+    ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    }
+}
+
+async fn new_shell(c: &mut Client) -> SessionId {
+    match c
+        .call(Command::SessionCreate {
+            cwd: std::env::temp_dir().display().to_string(),
+            cols: 40,
+            rows: 10,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn hello_reports_protocol_and_ready() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let (proto, ver, pid) = c.hello("test").await.unwrap();
+    assert_eq!(proto, PROTOCOL_VERSION);
+    assert!(!ver.is_empty() && pid > 0);
+}
+
+#[tokio::test]
+async fn since_generation_returns_unchanged_and_batch_reports_gone() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let id = new_shell(&mut c).await;
+    c.call(Command::SessionWrite {
+        id,
+        data: "echo gen-test\n".into(),
+    })
+    .await
+    .unwrap();
+    // Wait for output to settle, then the same generation must come back as Unchanged.
+    let mut generation = 0;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let CommandResult::Screen {
+            generation: gn,
+            text,
+            ..
+        } = c
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if text.contains("gen-test") {
+                generation = gn;
+                break;
+            }
+        }
+    }
+    assert!(generation > 0, "output never appeared");
+    let mut unchanged = false;
+    for _ in 0..20 {
+        let r = c
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Styled,
+                since_generation: Some(generation),
+            })
+            .await
+            .unwrap();
+        match r {
+            CommandResult::ScreenUnchanged { generation: gn, .. } => {
+                assert_eq!(gn, generation);
+                unchanged = true;
+                break;
+            }
+            // trailing text flush may bump the generation once; follow it
+            CommandResult::Screen { generation: gn, .. } => generation = gn,
+            other => panic!("{other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(unchanged, "never reached a stable generation");
+
+    let ghost = SessionId::new();
+    let r = c
+        .call(Command::ScreensRead {
+            reads: vec![
+                ScreenRead {
+                    id,
+                    mode: ScreenMode::Plain,
+                    since_generation: Some(generation),
+                },
+                ScreenRead {
+                    id: ghost,
+                    mode: ScreenMode::Plain,
+                    since_generation: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    match r {
+        CommandResult::Screens { items } => {
+            assert!(matches!(items[0], ScreenSlot::Unchanged { .. }));
+            assert_eq!(items[1], ScreenSlot::Gone { id: ghost });
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn over_limit_connections_get_busy_not_silence() {
+    let g = start_daemon_env(&[("AIBTERM_MAX_CONNECTIONS", "3")]);
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let mut c = connect(&g).await;
+        c.hello("holder").await.unwrap();
+        held.push(c);
+    }
+    let mut extra = Client::connect(opts(&g)).await.unwrap();
+    let err = extra.hello("extra").await.unwrap_err();
+    assert!(
+        err.downcast_ref::<aibterm_client::Busy>().is_some(),
+        "{err:#}"
+    );
+    // Freeing a slot lets connect_retry succeed.
+    drop(held.pop());
+    let c = Client::connect_retry(opts(&g), Duration::from_secs(5)).await;
+    assert!(c.is_ok(), "{:?}", c.err());
+}
+
+#[tokio::test]
+async fn reconnect_storm_of_150_clients_all_succeed() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let _ = new_shell(&mut c).await;
+    let mut tasks = Vec::new();
+    for _ in 0..150 {
+        let o = opts(&g);
+        tasks.push(tokio::spawn(async move {
+            let mut c = Client::connect_retry(o, Duration::from_secs(10)).await?;
+            for _ in 0..5 {
+                c.call(Command::SessionList).await?;
+            }
+            anyhow::Ok(())
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    // Daemon still healthy afterwards.
+    assert!(matches!(
+        c.call(Command::DaemonStatus).await.unwrap(),
+        CommandResult::DaemonStatus(_)
+    ));
+}
+
+#[tokio::test]
+async fn connect_retry_waits_for_a_daemon_that_starts_late() {
+    let home = tempfile::tempdir().unwrap();
+    let sock = home.path().join("late.sock");
+    let o = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let waiter = tokio::spawn(Client::connect_retry(o, Duration::from_secs(10)));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let mut child = ProcessCommand::new(env!("CARGO_BIN_EXE_aibtermd"))
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let res = waiter.await.unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(res.is_ok(), "{:?}", res.err());
+}
+
+#[tokio::test]
+async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
+    let g = start_daemon_env(&[("AIBTERM_TOKEN", "secret-test-token")]);
+
+    let mut no_auth = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: None,
+    })
+    .await
+    .unwrap();
+    match no_auth.call(Command::DaemonStatus).await.unwrap() {
+        CommandResult::Error { message } => {
+            assert!(message.to_lowercase().contains("auth"), "{message}");
+        }
+        other => panic!("expected auth error, got {other:?}"),
+    }
+
+    let mut wrong_auth = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("wrong-token".into()),
+    })
+    .await
+    .unwrap();
+    match wrong_auth.call(Command::DaemonStatus).await.unwrap() {
+        CommandResult::Error { message } => {
+            assert!(message.to_lowercase().contains("auth"), "{message}");
+        }
+        other => panic!("expected auth error, got {other:?}"),
+    }
+
+    let mut valid_auth = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("secret-test-token".into()),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        valid_auth.call(Command::DaemonStatus).await.unwrap(),
+        CommandResult::DaemonStatus(_)
+    ));
+}
+
+#[tokio::test]
+async fn journal_restores_sessions_and_layout_after_sigkill() {
+    let home = tempfile::tempdir().expect("tmpdir");
+    let sock = home.path().join("aibtermd.sock");
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let spawn_daemon = |extra: &[&str]| {
+        let child = ProcessCommand::new(bin)
+            .env("AIBTERM_HOME", home.path())
+            .env("AIBTERM_SOCK", &sock)
+            .env("RUST_LOG", "error")
+            .args(extra)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn aibtermd");
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(sock.exists(), "daemon socket not created");
+        child
+    };
+
+    let mut child1 = spawn_daemon(&[]);
+    let opts = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let mut c1 = Client::connect_retry(opts.clone(), Duration::from_secs(5))
+        .await
+        .expect("connect first daemon");
+
+    let id1 = new_shell(&mut c1).await;
+    let id2 = new_shell(&mut c1).await;
+    c1.call(Command::LayoutAuto {
+        mode: AutoLayoutMode::Tile,
+    })
+    .await
+    .unwrap();
+    drop(c1);
+
+    let journal_path = home.path().join("sessions.json");
+    assert!(journal_path.is_file(), "sessions.json should be persisted");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&journal_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // Hard crash (SIGKILL) — daemon cannot run shutdown handlers.
+    unsafe { libc::kill(child1.id() as i32, libc::SIGKILL) };
+    let _ = child1.wait();
+
+    // Restart daemon in the same AIBTERM_HOME; it must restore both sessions with stable IDs.
+    let mut child2 = spawn_daemon(&[]);
+    let mut c2 = Client::connect_retry(opts, Duration::from_secs(5))
+        .await
+        .expect("connect restarted daemon");
+
+    let sessions = match c2.call(Command::SessionList).await.unwrap() {
+        CommandResult::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert_eq!(sessions.len(), 2, "expected 2 restored sessions");
+    assert!(sessions.iter().any(|s| s.id == id1), "missing id1 {id1}");
+    assert!(sessions.iter().any(|s| s.id == id2), "missing id2 {id2}");
+
+    let layout = match c2.call(Command::LayoutGet).await.unwrap() {
+        CommandResult::Layout(l) => l,
+        other => panic!("expected Layout, got {other:?}"),
+    };
+    assert!(
+        matches!(layout.root, LayoutNode::Split { .. }),
+        "expected restored Split layout, got {:?}",
+        layout.root
+    );
+    let layout_ids = layout.session_ids();
+    assert!(layout_ids.contains(&id1) && layout_ids.contains(&id2));
+
+    let health = match c2.call(Command::DaemonHealth).await.unwrap() {
+        CommandResult::DaemonHealth(h) => h,
+        other => panic!("expected DaemonHealth, got {other:?}"),
+    };
+    assert!(health.healthy, "health not ok: {health:?}");
+    assert_eq!(health.restored_sessions, 2);
+    assert_eq!(health.sessions_total, 2);
+    assert!(health.journal_ok);
+
+    // Restored session PTY must be interactive.
+    c2.call(Command::SessionWrite {
+        id: id1,
+        data: "echo RESTORED_OK\n".into(),
+    })
+    .await
+    .unwrap();
+    let mut saw_marker = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let CommandResult::Screen { text, .. } = c2
+            .call(Command::SessionReadScreen {
+                id: id1,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if text.contains("RESTORED_OK") {
+                saw_marker = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_marker, "restored session did not echo RESTORED_OK");
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn no_restore_flag_skips_journal_restore() {
+    let home = tempfile::tempdir().expect("tmpdir");
+    let sock = home.path().join("aibtermd.sock");
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let opts = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+
+    let mut child1 = ProcessCommand::new(bin)
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon 1");
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut c1 = Client::connect_retry(opts.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let _ = new_shell(&mut c1).await;
+    drop(c1);
+    aibterm_client::daemon::stop(&opts, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let _ = child1.wait();
+
+    assert!(home.path().join("sessions.json").is_file());
+
+    let mut child2 = ProcessCommand::new(bin)
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "error")
+        .arg("--no-restore")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon 2");
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut c2 = Client::connect_retry(opts, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let sessions = match c2.call(Command::SessionList).await.unwrap() {
+        CommandResult::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert!(sessions.is_empty(), "expected no restored sessions");
+    let health = match c2.call(Command::DaemonHealth).await.unwrap() {
+        CommandResult::DaemonHealth(h) => h,
+        other => panic!("expected DaemonHealth, got {other:?}"),
+    };
+    assert_eq!(health.restored_sessions, 0);
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn daemon_health_and_structured_json_log_file() {
+    let home = tempfile::tempdir().expect("tmpdir");
+    let sock = home.path().join("aibtermd.sock");
+    let log_path = home.path().join("aibtermd.log");
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let mut child = ProcessCommand::new(bin)
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "info")
+        .arg("--log-file")
+        .arg(&log_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn aibtermd");
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let opts = ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    };
+    let mut client = Client::connect_retry(opts, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let health = match client.call(Command::DaemonHealth).await.unwrap() {
+        CommandResult::DaemonHealth(h) => h,
+        other => panic!("expected DaemonHealth, got {other:?}"),
+    };
+    assert!(health.healthy);
+    assert_eq!(health.protocol, PROTOCOL_VERSION);
+    assert!(health.connections_active >= 1);
+    assert!(health.connections_limit >= 1);
+    assert_eq!(
+        health.log_file.as_deref(),
+        Some(log_path.to_string_lossy().as_ref())
+    );
+
+    assert!(log_path.is_file(), "expected log file to exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!content.trim().is_empty(), "log file should be non-empty");
+    for line in content.lines() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("bad json log {line:?}: {e}"));
+        assert!(parsed.get("ts").is_some(), "{line}");
+        assert!(parsed.get("level").is_some(), "{line}");
+        assert!(parsed.get("target").is_some(), "{line}");
+        assert!(parsed.get("message").is_some(), "{line}");
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn screens_read_rejects_over_cap_batch() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let reads = (0..=MAX_SCREENS_READ)
+        .map(|_| ScreenRead {
+            id: SessionId::new(),
+            mode: ScreenMode::Plain,
+            since_generation: None,
+        })
+        .collect();
+    match c.call(Command::ScreensRead { reads }).await.unwrap() {
+        CommandResult::Error { message } => {
+            assert!(message.contains("exceeds"), "{message}");
+        }
+        other => panic!("expected batch cap error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mailbox_recv_wakes_on_send_via_notify() {
+    let g = start_daemon();
+    let mut rx_client = connect(&g).await;
+    let mut tx_client = connect(&g).await;
+    let addr = AgentAddr::named("notify-target");
+
+    let recv_task = tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        let res = rx_client
+            .call(Command::MailboxRecv {
+                agent: AgentAddr::named("notify-target"),
+                wait_ms: Some(500),
+                lease_ms: None,
+            })
+            .await
+            .unwrap();
+        (start.elapsed(), res)
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx_client
+        .call(Command::MailboxSend {
+            to: addr,
+            msg: MailMessage {
+                from: None,
+                subject: "wake".into(),
+                body: "now".into(),
+                ttl_secs: None,
+                max_deliveries: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let (elapsed, res) = recv_task.await.unwrap();
+    match res {
+        CommandResult::Mail(env) => assert_eq!(env.subject, "wake"),
+        other => panic!("expected mail, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "mailbox_recv took {elapsed:?}, expected Notify wakeup well before 500 ms"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_restore_replays_vt_snapshot_and_records_git_ref() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let cwd = env!("CARGO_MANIFEST_DIR").to_string();
+    let id = match c
+        .call(Command::SessionCreate {
+            cwd,
+            cols: 60,
+            rows: 20,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected session, got {other:?}"),
+    };
+
+    let sentinel = "VT_REPLAY_SENTINEL_7741";
+    c.call(Command::SessionWrite {
+        id,
+        data: format!("echo {sentinel}\n"),
+    })
+    .await
+    .unwrap();
+
+    let mut saw = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let CommandResult::Screen { text, .. } = c
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if text.contains(sentinel) {
+                saw = true;
+                break;
+            }
+        }
+    }
+    assert!(saw, "original session did not echo {sentinel}");
+
+    let cp1 = match c
+        .call(Command::CheckpointCreate {
+            session_id: id,
+            label: "cp-1".into(),
+            agent_meta: AgentMeta::default(),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Checkpoint(info) => info,
+        other => panic!("expected checkpoint, got {other:?}"),
+    };
+    assert!(cp1.git_ref.is_some(), "expected git_ref inside repo");
+
+    // Second checkpoint so GC has something to trim.
+    let _cp2 = match c
+        .call(Command::CheckpointCreate {
+            session_id: id,
+            label: "cp-2".into(),
+            agent_meta: AgentMeta::default(),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Checkpoint(info) => info,
+        other => panic!("expected checkpoint 2, got {other:?}"),
+    };
+
+    let restored_id = match c
+        .call(Command::CheckpointRestore {
+            checkpoint_id: cp1.id,
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected restored session, got {other:?}"),
+    };
+
+    // Immediately verify VT snapshot replay without writing to the restored shell.
+    let mut replayed = false;
+    for _ in 0..20 {
+        if let CommandResult::Screen { text, .. } = c
+            .call(Command::SessionReadScreen {
+                id: restored_id,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap()
+        {
+            if text.contains(sentinel) {
+                replayed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(replayed, "restored session did not replay VT snapshot");
+
+    match c
+        .call(Command::CheckpointGc {
+            max_per_session: 1,
+            max_age_secs: None,
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::CheckpointGc(res) => {
+            assert_eq!(res.kept, 1);
+            assert_eq!(res.removed, 1);
+        }
+        other => panic!("expected CheckpointGc, got {other:?}"),
+    }
+
+    let _ = c.call(Command::SessionKill { id }).await;
+    let _ = c.call(Command::SessionKill { id: restored_id }).await;
+}
+
+#[tokio::test]
+async fn mailbox_v2_lease_expiry_redelivery_ack_and_dead_letter() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let agent = AgentAddr::named("lease-worker");
+
+    c.call(Command::MailboxSend {
+        to: agent.clone(),
+        msg: MailMessage {
+            subject: "retry-job".into(),
+            body: "payload".into(),
+            from: None,
+            ttl_secs: None,
+            max_deliveries: Some(2),
+        },
+    })
+    .await
+    .unwrap();
+
+    let first = match c
+        .call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(100),
+            lease_ms: Some(120),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Mail(m) => m,
+        other => panic!("expected first leased mail, got {other:?}"),
+    };
+    assert_eq!(first.delivery_count, 1);
+    assert!(first.lease_token.is_some());
+
+    // Wait for lease to expire and confirm redelivery via long-poll expiry wakeup.
+    let second = match c
+        .call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(1000),
+            lease_ms: Some(5000),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Mail(m) => m,
+        other => panic!("expected redelivered mail, got {other:?}"),
+    };
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.delivery_count, 2);
+
+    c.call(Command::MailboxAck {
+        id: second.id,
+        lease_token: second.lease_token,
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        c.call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(50),
+            lease_ms: Some(1000),
+        })
+        .await
+        .unwrap(),
+        CommandResult::MailEmpty
+    ));
+
+    // Poison message with max_deliveries=1 moves to dead-letter on lease expiry.
+    let poison = match c
+        .call(Command::MailboxSend {
+            to: agent.clone(),
+            msg: MailMessage {
+                subject: "poison".into(),
+                body: "boom".into(),
+                from: None,
+                ttl_secs: None,
+                max_deliveries: Some(1),
+            },
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Mail(m) => m,
+        other => panic!("expected Mail, got {other:?}"),
+    };
+    assert!(matches!(
+        c.call(Command::MailboxRecv {
+            agent: agent.clone(),
+            wait_ms: Some(100),
+            lease_ms: Some(80),
+        })
+        .await
+        .unwrap(),
+        CommandResult::Mail(_)
+    ));
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    match c
+        .call(Command::MailboxDeadLetters { agent: Some(agent) })
+        .await
+        .unwrap()
+    {
+        CommandResult::MailList { messages } => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].id, poison.id);
+            assert_eq!(
+                messages[0].dead_letter_reason.as_deref(),
+                Some("max_deliveries_exceeded")
+            );
+        }
+        other => panic!("expected MailList, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn swarm_launch_staggers_group_and_agent_list_filters() {
+    let g = start_daemon();
+    let mut c = connect(&g).await;
+    let toml = r#"
+[swarm]
+name = "beta"
+stagger_ms = 20
+layout = "tile"
+
+[[agents]]
+id = "coord"
+harness = "shell"
+role = "coordinator"
+
+[[agents]]
+id = "worker"
+harness = "shell"
+role = "worker"
+parent = "coord"
+count = 2
+"#;
+    let spec = SwarmSpec::from_toml_str(toml).expect("valid swarm.toml");
+    let launched = match c.call(Command::SwarmLaunch { spec }).await.unwrap() {
+        CommandResult::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert_eq!(launched.len(), 3);
+
+    let filtered = match c
+        .call(Command::AgentList {
+            group: Some("beta".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert_eq!(filtered.len(), 3);
+    let ids: Vec<_> = filtered
+        .iter()
+        .filter_map(|s| s.agent_meta.agent_id.as_deref())
+        .collect();
+    assert!(ids.contains(&"coord"));
+    assert!(ids.contains(&"worker-1"));
+    assert!(ids.contains(&"worker-2"));
+
+    match c.call(Command::LayoutGet).await.unwrap() {
+        CommandResult::Layout(l) => assert!(matches!(l.root, LayoutNode::Split { .. })),
+        other => panic!("expected Split layout, got {other:?}"),
+    }
+
+    for s in filtered {
+        let _ = c.call(Command::SessionKill { id: s.id }).await;
+    }
+}
+
+#[tokio::test]
+async fn agent_crash_loop_breaker_restarts_then_trips() {
+    let g = start_daemon_env(&[
+        ("AIBTERM_CRASH_LOOP_MAX", "2"),
+        ("AIBTERM_CRASH_LOOP_WINDOW_SECS", "60"),
+    ]);
+    let mut c = connect(&g).await;
+    let sid = match c
+        .call(Command::HarnessSpawn {
+            kind: HarnessKind::Custom("/bin/sh".into()),
+            opts: HarnessOpts {
+                cwd: Some(std::env::temp_dir().display().to_string()),
+                args: vec!["-c".into(), "exit 1".into()],
+                env: vec![],
+                cols: Some(40),
+                rows: Some(12),
+                agent_meta: AgentMeta {
+                    agent_id: Some("crashy".into()),
+                    restart_policy: AgentRestartPolicy::Always,
+                    ..Default::default()
+                },
+            },
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected session, got {other:?}"),
+    };
+
+    let mut tripped = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let CommandResult::SessionList { sessions } = c.call(Command::SessionList).await.unwrap()
+        {
+            if let Some(s) = sessions.iter().find(|s| s.id == sid) {
+                if s.agent_meta.status == AgentStatus::CrashLoop {
+                    assert_eq!(s.agent_meta.restart_count, 2);
+                    tripped = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(tripped, "agent did not trip crash-loop breaker");
+}
+
+#[tokio::test]
+async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
+    let g = start_daemon_env(&[
+        ("AIBTERM_TOKEN", "admin-tok"),
+        ("AIBTERM_SCOPED_TOKENS", "readonly:ro-tok,agent:ag-tok"),
+    ]);
+
+    let mut ro = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("ro-tok".into()),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        ro.call(Command::DaemonHealth).await.unwrap(),
+        CommandResult::DaemonHealth(_)
+    ));
+    assert!(matches!(
+        ro.call(Command::SessionList).await.unwrap(),
+        CommandResult::SessionList { .. }
+    ));
+    match ro
+        .call(Command::SessionCreate {
+            cwd: std::env::temp_dir().display().to_string(),
+            cols: 40,
+            rows: 10,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Error { message } => assert!(message.contains("scope"), "{message}"),
+        other => panic!("expected scope error for readonly create, got {other:?}"),
+    }
+    match ro.call(Command::DaemonShutdown).await.unwrap() {
+        CommandResult::Error { message } => assert!(message.contains("scope"), "{message}"),
+        other => panic!("expected scope error for readonly shutdown, got {other:?}"),
+    }
+
+    let mut ag = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("ag-tok".into()),
+    })
+    .await
+    .unwrap();
+    let ag_sid = match ag
+        .call(Command::SessionCreate {
+            cwd: std::env::temp_dir().display().to_string(),
+            cols: 40,
+            rows: 10,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected agent SessionCreate to succeed, got {other:?}"),
+    };
+    assert!(matches!(
+        ag.call(Command::MailboxSend {
+            to: AgentAddr::named("coord"),
+            msg: MailMessage {
+                subject: "hi".into(),
+                body: "ok".into(),
+                from: None,
+                ttl_secs: None,
+                max_deliveries: None,
+            },
+        })
+        .await
+        .unwrap(),
+        CommandResult::Mail(_)
+    ));
+    match ag.call(Command::DaemonShutdown).await.unwrap() {
+        CommandResult::Error { message } => assert!(message.contains("scope"), "{message}"),
+        other => panic!("expected scope error for agent shutdown, got {other:?}"),
+    }
+
+    let mut admin = Client::connect(ConnectOpts {
+        unix: Some(g.sock.clone()),
+        tcp: None,
+        auth_token: Some("admin-tok".into()),
+    })
+    .await
+    .unwrap();
+    admin
+        .call(Command::SessionKill { id: ag_sid })
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin.call(Command::DaemonHealth).await.unwrap(),
+        CommandResult::DaemonHealth(_)
+    ));
 }

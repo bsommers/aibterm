@@ -56,3 +56,15 @@ def test_core_docs_exist() -> None:
         "usermanual/07-troubleshooting-and-faq.md",
     ):
         assert (DOCS / name).exists(), name
+
+
+def test_community_and_changelog_files_exist() -> None:
+    for name in (
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CODE_OF_CONDUCT.md",
+    ):
+        path = ROOT / name
+        assert path.exists(), path
+        assert path.read_text(encoding="utf-8").strip(), f"{name} is empty"

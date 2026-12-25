@@ -6,7 +6,7 @@ SURFACES
   aibtermd          Session daemon (Unix socket; optional TCP for SSH)
   aibterm           CLI client
   aibterm tui       Terminal UI
-  aibterm gui       GUI egui+wgpu (menus, DnD, write bar)
+  aibterm gui       GUI egui+wgpu (styled VT grid, tabs, splits, palette)
   aibterm mcp       MCP stdio server for coding agents
 
 ONBOARDING
@@ -14,25 +14,36 @@ ONBOARDING
   aibterm init | doctor | guide
 
 KEYS (TUI)
-  ? / F1            Help overlay
-  q / Ctrl-c        Quit client (daemon keeps running)
-  Tab               Focus next pane
-  Shift-Tab         Focus previous pane
+  Ctrl-b then : / p Command palette (type to filter, Enter runs)
+  Ctrl-b then ?     Help overlay
+  Ctrl-b then q     Quit client (daemon keeps running)
+  Ctrl-b then n     New shell session
+  Ctrl-b then Tab   Focus next / previous pane
   Ctrl-b then %     Split vertical (layout tile)
   Ctrl-b then "     Split horizontal
   Ctrl-b then s     Auto-stack sessions
   Ctrl-b then g     Auto-grid sessions
   Ctrl-b then w     Save layout as "default"
   Ctrl-b then c     Checkpoint focused session
+  Ctrl-b then R     Restart daemon (asks to confirm; sessions end)
+  Ctrl-b then X     Stop daemon (asks to confirm; sessions end)
   Right-click       Context menu (when mouse enabled)
 
 KEYS (GUI)
-  ? / F1            Help window
-  ⌘N / Ctrl-N       New shell
-  Enter             Send write-bar line to focused session
-  Drag chips        Reorder panes
-  Drop files        Paste paths into focused session
-  Right-click       Context menu
+  Click + type      Direct PTY keyboard input (VT100+/xterm/Kitty + mouse)
+  ⌘N / ⌘T           New shell tab
+  ⌘W                Close / kill focused session
+  ⌘D / ⌘⇧D          Split right / Split down
+  ⌘1–⌘9 / ⌘[ ⌘]     Switch tab / previous-next tab
+  ⌘K / ⌘⇧P          Command Palette
+  ⌘C / ⌘V           Copy selection (or screen) / Paste
+  ⌘+ / ⌘- / ⌘0      Zoom font in / out / reset
+  ⌘⇧K               Clear terminal screen
+  Scroll / ⇧PgUp    Scrollback history (Shift+drag selects when mouse tracked)
+  Drop files        Paste shell-quoted paths into focused session
+  Right-click       Context menu (Copy, Paste, Split, Checkpoint, Kill)
+  ⌘/                Help window (F1 reaches terminal apps like vim)
+  View → Input      Switch between Terminal (direct) and Command line + output
 
 REMOTE / SSH
   Local socket:     $AIBTERM_SOCK or ~/.aibterm/aibtermd.sock
@@ -43,14 +54,22 @@ REMOTE / SSH
 
 CLI EXAMPLES
   aibterm init && aibterm doctor
-  aibterm daemon start
+  aibterm health [--json]
+  aibterm daemon start | stop | restart | status   (stop/restart end running sessions; -y skips the prompt)
+  aibterm daemon service print | install | uninstall | status
+  GUI: Daemon menu → Restart / Stop
   aibterm session create
   aibterm session list
   aibterm session screen <id>
   aibterm session write <id> "echo hi\n"
   aibterm layout auto tile
   aibterm checkpoint create <id> --label before-refactor
-  aibterm mail send session:<id> --subject ping --body hello
+  aibterm checkpoint gc [--keep 20] [--max-age-secs N]
+  aibterm mail send session:<id> --subject ping --body hello [--ttl-secs N]
+  aibterm mail recv session:<id> [--wait-ms 200] [--lease-ms 5000]
+  aibterm mail ack <msg-id> [--token <lease>] | nack <msg-id> | dead-letters
+  aibterm agent list [--group G]
+  aibterm swarm launch swarm.toml | list [--group G]
   aibterm harness spawn claude
   aibterm help
 

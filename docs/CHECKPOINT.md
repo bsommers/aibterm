@@ -1,70 +1,60 @@
-# Checkpoint — aibterm Phase 1 — 2026-11-28 00:41
-**Status:** COMPLETE
-
-> Historical session handoff — living docs are [README.md](../README.md), [docs/README.md](README.md), and [docs/index.html](index.html).
-
-## Goal (user's words)
-> build a modern terminal to run on macos, linux, windows… libghostty… manage ai coding agents, checkpoint, restart, coordinate… MCP server… AGENTS.md… prioritize mac and linux… GUI and TUI… auto layouts… save layouts… support cursor-agent, grok, opencode, claude, agy, pi, devin… Rust
->
-> go with your rec (1A daemon-first + 2A egui GUI / ratatui TUI)
->
-> add a help screen, too. and ability to connect to it remotely over ssh. also right-click menus, drag, and drop, etc.
->
-> Implement the plan as specified… Do NOT edit the plan file… Don't stop until you have completed all the to-dos.
-
-## Decisions and corrections (verbatim)
-- **"go with your rec"** — Phase 1 = daemon-first; GUI = egui+wgpu later/alongside; TUI = ratatui
-- **VT:** `ghostty-vt` 0.9.0 (libghostty-vt 1.0.x prebuilt) — no Zig required on this machine
-- **IPC:** NDJSON over Unix socket; optional TCP + auth token for SSH tunnels
-- **Do NOT edit the plan file** at `~/.cursor/plans/aibterm daemon MVP-572446f9.plan.md`
-- Added after plan: help screen, SSH remote, right-click menus, drag/drop (GUI + TUI mouse)
+---
+status: COMPLETE — Milestone 5 done (Phase 3 & Phase 4 shipped; Phase 5 shim pending ADR)
+next: `./scripts/verify.sh --quick`
+---
+# Checkpoint — aibterm Milestones 1–5 complete (Phase 5 shim pending ADR) — 2026-12-23
+**Status:** COMPLETE — Milestone 5 done (Phase 3 & Phase 4 shipped; Phase 5 shim pending ADR)
 
 ## Done (with evidence)
-- Cargo workspace under `/Users/bill/src/terminals/aibterm` (not a git repo yet)
-- Crates: core, pty, vt, harness, client, daemon (`aibtermd`), cli (`aibterm`), tui, mcp, gui
-- `cargo build -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui` → **success**
-- `cargo clippy --workspace --all-targets -- -D warnings` → **PASS**
-- `./scripts/verify.sh --quick` → **PASS** (lint + smoke:smoke_core + unit)
-- `cargo test -p aibterm-daemon --test daemon_roundtrip` → **PASS** (create/write/screen/mail/checkpoint create+restore/layout save+load/harness shell spawn)
-- CLI smoke against temp daemon: status → session create → write → screen shows `cli-ok` → kill
-- GUI E0502 fixed (collect session ids before context_menu)
-- CLI clap duplicate `help` fixed (`disable_help_subcommand = true`)
-- Detect-only harness stubs (grok/agy/pi/devin) reject spawn
-- Docs: `README.md`, `AGENTS.md`, `docs/intent/…`, `docs/adr/001-daemon-ipc-vt.md`
-- Plan todos (scaffold → verify-docs): implemented in tree; plan file intentionally **not** edited
+- **Milestone 5 (Phase 3 — Real Checkpoint/Restore & Phase 4 — Multi-Agent)** implemented and verified on `main`:
+  - `crates/aibterm-core`: added zero-dep `swarm.rs` (`SwarmSpec`, `SwarmAgentSpec`, `from_toml_str`, `expand_agents`), extended `AgentMeta`/`AgentStatus`/`AgentRestartPolicy`, `GitRef`, `CheckpointGcResult`, `MailMessage` (`ttl_secs`, `max_deliveries`), `MailEnvelope` lease fields, new `Command`/`CommandResult` variants, and updated `help.rs`.
+  - `crates/aibterm-harness`: added per-harness `resolve_resume` / `resolve_resume_with_probe` (`claude`, `opencode`, `cursor-agent` probing `--help` before injecting `--resume`/`--continue` with fallback warning; `shell` cwd-only) + unit tests.
+  - `crates/aibterm-daemon`: wired `VtEmulator::restore_snapshot` in `session.rs` (`SpawnSpec`), moved `resolve_resume` off the daemon state mutex into `run_blocking` in `state.rs`, added `capture_git_ref` and `CheckpointStore::gc`, periodic/pre-restart/shutdown `autocheckpoint_*`, durable Mailbox v2 (`mailbox.rs`: leases, `ack`/`nack`, TTL expiry, dead-letter queue, startup reclaim, real `wait_ms`), `supervise_agents` with crash-loop breaker, `SwarmLaunch` staggered spawn, and `AuthScope` scoped tokens (`server.rs`, `main.rs`).
+  - `crates/aibterm-cli` & `crates/aibterm-mcp`: added `checkpoint gc`, `mail ack|nack|dead-letters`, `agent list`, `swarm launch|list`, and 6 new MCP tools (**26** total typed JSON-Schema tools).
+  - `crates/aibterm-daemon/tests/daemon_roundtrip.rs`: added 5 integration tests (`checkpoint_restore_replays_vt_snapshot_and_records_git_ref`, `mailbox_v2_lease_expiry_redelivery_ack_and_dead_letter`, `swarm_launch_staggers_group_and_agent_list_filters`, `agent_crash_loop_breaker_restarts_then_trips`, `scoped_tokens_enforce_readonly_and_agent_boundaries`).
+  - Docs synced: `AGENTS.md`, `README.md`, `CHANGELOG.md`, `HANDOFF.md`, `docs/PLAN-resilience.md`, `docs/architecture.md`, `docs/running.md`, `docs/usermanual/04-checkpoints-and-mailbox.md`, `docs/usermanual/05-harnesses-and-agents.md`, `docs/index.html`, `docs/CHECKPOINT.md`.
+- Verification run on Milestone 5:
+  - `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release ./scripts/verify.sh --quick` → `PASS 5/5 81s` (`fmt`, `lint` clippy `-D warnings`, `smoke:smoke_core` **3/3**, `unit` **89/89** workspace lib+bins, `unit:test_docs_assets` **4/4**)
+  - `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release cargo test -p aibterm-daemon --test daemon_roundtrip` (unsandboxed) → **25/25 passed** (`2.07s`)
+  - `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release cargo build -q --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui` → **PASS** (`1m22s`)
+- **Milestone 4 (Phase 2 — Persistence & Ops)** implemented and verified on `main`:
+  - `crates/aibterm-core`: added `sessions_journal_path()`, `daemon_log_path()`, monotonic `TMP_SEQ` suffix in `atomic_write`, `DaemonHealth` (`healthy` field), `Command::DaemonHealth`, `CommandResult::DaemonHealth`, updated `help.rs`, and added tagged serde roundtrip test.
+  - `crates/aibterm-daemon`: added zero-dep `journal.rs` (`sessions.json` with `schema_version`, `0o600`, allowlisted env via `checkpoint::scrub_env`) and `logging.rs` (rotating `0o600` JSON/text log file, 10 MiB `.1` rotation); updated `session.rs` (`agent_meta`, `spawn_with_id`, `is_alive`, `to_journal_record`), `server.rs` (`new_conns() -> (Conns, usize)`), `state.rs` (serialized `persist_journal`, startup `restore_from_journal`, `DaemonHealth`, `AgentMeta` merge/preserve), and `main.rs` (`--log-file`, `--no-log-file`, `--log-format`, `--no-restore`, startup restore, shutdown flush).
+  - `crates/aibterm-cli`: added `service.rs` (`launchd` / `systemd --user` unit template, install, uninstall, status + unit tests) and CLI commands `aibterm health [--json]` and `aibterm daemon service print|install|uninstall|status`.
+  - `crates/aibterm-mcp`: added idempotent `daemon_health` tool (**20** tools total) and updated unit tests.
+  - `crates/aibterm-daemon/tests/daemon_roundtrip.rs`: added `journal_restores_sessions_and_layout_after_sigkill`, `no_restore_flag_skips_journal_restore`, and `daemon_health_and_structured_json_log_file`.
+  - Docs synced: `README.md`, `AGENTS.md`, `CHANGELOG.md`, `HANDOFF.md`, `docs/PLAN-resilience.md`, `docs/architecture.md`, `docs/running.md`, `docs/usermanual/02-daemon-and-sessions.md`.
+- Prior completed milestones on `main`:
+  - `12abb42` / `b8f4bc6` — Milestone 3: fmt/bins verify, unit tests, doc sync, macOS CI, release workflow, community files
+  - `73fe73f` — Milestone 2: 19 JSON-Schema-typed MCP tools with lazy connect & `layout_get`, `Arc<PaneScreen>`, viewport text, TUI `SessionResize`/`Busy`/refresh
+  - `a6278a8` — Milestone 1: off-lock spawn/kill & FS I/O, bounded `WorkerMsg`, eliminated `umask` race, client `read_line` cap, `ScreensRead` batch cap, allowlist `scrub_env`, `0o700` subdirs, `schema_version` validation, mailbox `Notify`, auth-failure test
+  - `2549787` — Phase 0b: client input/selection/exit-code fixes & strict enum parsing
+  - `c92d28a` — 2026-12-14 code & repo health review (`docs/reviews/2026-12-14/REVIEW.md`)
+  - `1c2c1aa` — Phase 1 storm control (`Hello`, `since_generation`, `ScreensRead`, `Busy`, `Backoff`, auto-reconnect)
+  - `9cb39af` — Phase 0 hardening (`flock`, atomic writes, constant-time auth, caps, name validation, SIGTERM/SIGINT cleanup)
+- Verification run on Milestone 4:
+  - `./scripts/verify.sh --quick` → `PASS 6/6 16s` (`fmt`, `lint` clippy `-D warnings`, `smoke:smoke_core`, `unit` **77/77** workspace lib+bins, `unit:test_docs_assets`)
+  - `cargo test -p aibterm-daemon --test daemon_roundtrip` (unsandboxed) → **20/20 passed** (`1.28s`)
+  - `cargo build -q --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui` → **PASS** (`12s`)
+  - `./target/release/aibterm daemon service print --platform launchd` and `--platform systemd` → clean unit output verified
 
-## Dead ends (don't retry)
-- System Zig/`pkg-config` libghostty — not installed; use crates.io `ghostty-vt` / `ghostty-vt-sys` prebuilts instead
-- Blocking PTY read on control thread — fixed with dedicated reader thread → worker channel
-- egui `MenuBar` / `frame_nr` — replaced with `egui::menu::bar` + `frame_count` (already in file)
-- Holding `self.sessions.iter()` across `context_menu` closure — collect `SessionId`s first
-- `std::process::Command` vs `aibterm_core::Command` in daemon_roundtrip — alias process Command
-- `cargo test --lib --bins` without `--workspace` fails on bin-only crates — verify.sh uses `--workspace --lib`
+## Locked decisions & dead ends (do not regress)
+- **Daemon owns PTYs (`aibtermd`)**; clients never hold shell processes.
+- **Prebuilt `ghostty-vt`** — no system Zig required.
+- **`DaemonHealth.healthy` naming constraint:** `CommandResult` uses `#[serde(tag = "ok", rename_all = "snake_case")]`, so struct fields inside `CommandResult` newtype variants cannot be named `ok` (serde fails with `duplicate field "ok"`).
+- **Zero extra logging deps:** `crates/aibterm-daemon/src/logging.rs` implements a custom `tracing_subscriber::Layer` because `tracing-serde` is not in `Cargo.lock`.
+- **Windows crash survival** is deferred to a later scope (`docs/PLAN-resilience.md`).
+- **Conserve hosted GitHub Actions minutes** — run `./scripts/ci-local.sh` locally before pushing; do not push unprompted.
+- **`integration:daemon_roundtrip`** spawns real Unix sockets and PTYs, which fail with `Operation not permitted` (`EPERM`) inside restricted sandboxes — re-run only that stage unsandboxed when needed.
 
 ## Working-tree state
-- Branch: n/a (not a git repo)
-- Uncommitted: entire project tree under `/Users/bill/src/terminals/aibterm`
-- Stashes: none · Background jobs/agents: none · Ports: none assumed
+- **Branch:** `main` (tracking `origin/main`, ahead locally; do not push unless asked)
+- **Background tasks / daemons:** none assumed
 
-## Authorizations and scope (RE-CONFIRM after reset)
-- May implement full Phase 1 plan in-tree
-- Do not edit the plan file
-- Do not commit unless user asks
-- No push/remote publish authorized
+## Next steps (exact commands, in order)
+1. `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release ./scripts/verify.sh --quick` → expect `PASS 5/5`.
+2. Draft an ADR amending "daemon owns PTYs" before starting **Phase 5 (`aibterm-shim`)** live PTY survival across `kill -9`.
+3. Optional (only if the user asks): run `./scripts/ci-local.sh` and `git push origin main`.
 
-## Baseline check
-- `./scripts/verify.sh --quick` → PASS
-- `cargo build -p aibterm-gui` → OK
-- `cargo test -p aibterm-daemon --test daemon_roundtrip` → OK
-- CLI help / session roundtrip → OK
-
-## Exact next command
-```bash
-# Phase 1 complete. Optional next:
-# - git init + first commit (only if user asks)
-# - Phase 1.5 GUI polish / Windows stubs
-cd /Users/bill/src/terminals/aibterm && ./scripts/verify.sh --quick
-```
-
-## Resume focus (for /compact keep)
-Keep: Phase 1 COMPLETE, do-not-edit-plan, no-commit-unless-asked, verify green, checkpoint path `docs/CHECKPOINT.md`.
+## Open questions
+- Phase 5 `aibterm-shim` live PTY survival still requires an ADR before starting.

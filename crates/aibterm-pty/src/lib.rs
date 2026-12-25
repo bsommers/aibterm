@@ -49,8 +49,24 @@ impl PtySession {
         for a in args {
             cmd.arg(a);
         }
+        // The daemon outlives whoever started it. Drop per-session identity variables it
+        // inherited (e.g. started from inside Claude Code) so child agents don't think
+        // they are nested in someone else's session. Explicit `env` below still wins.
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(is_inherited_session_marker) {
+                cmd.env_remove(&k);
+            }
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "aibterm");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        let has_locale = std::env::var_os("LANG").is_some()
+            || std::env::var_os("LC_ALL").is_some()
+            || env.iter().any(|(k, _)| k == "LANG" || k == "LC_ALL");
+        if !has_locale {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -119,12 +135,22 @@ impl PtySession {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> PtyResult<()> {
+        self.resize_px(cols, rows, 0, 0)
+    }
+
+    pub fn resize_px(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> PtyResult<()> {
         self.master
             .resize(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|e| PtyError::Message(e.to_string()))?;
         self.cols = cols;
@@ -140,5 +166,50 @@ impl PtySession {
         self.child
             .kill()
             .map_err(|e| PtyError::Message(e.to_string()))
+    }
+}
+
+/// Environment variables that identify the *launching* agent/terminal session and must not
+/// leak into shells the daemon spawns. Config variables (e.g. `CLAUDE_CONFIG_DIR`) are kept.
+pub fn is_inherited_session_marker(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "CLAUDECODE",
+        "CLAUDE_PID",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_EXECPATH",
+        "CURSOR_TRACE_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "GHOSTTY_BIN_DIR",
+        "GHOSTTY_SHELL_FEATURES",
+        "ITERM_SESSION_ID",
+        "TERM_SESSION_ID",
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "WINDOWID",
+    ];
+    const PREFIX: &[&str] = &[
+        "CLAUDE_CODE_CHILD_",
+        "CLAUDE_CODE_SESSION_",
+        "CLAUDE_CODE_MESSAGING_",
+    ];
+    EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
+}
+
+#[cfg(test)]
+mod env_marker_tests {
+    use super::is_inherited_session_marker as m;
+
+    #[test]
+    fn strips_session_identity_keeps_config() {
+        assert!(m("CLAUDECODE"));
+        assert!(m("CLAUDE_CODE_MESSAGING_TOKEN"));
+        assert!(m("CLAUDE_CODE_SESSION_ID"));
+        assert!(m("CLAUDE_CODE_CHILD_SESSION"));
+        assert!(m("TMUX"));
+        assert!(!m("CLAUDE_CONFIG_DIR"));
+        assert!(!m("CLAUDE_CODE_USE_BEDROCK"));
+        assert!(!m("ANTHROPIC_API_KEY"));
+        assert!(!m("PATH"));
     }
 }

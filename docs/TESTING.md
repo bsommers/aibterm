@@ -8,7 +8,7 @@
 ./scripts/verify.sh --quick
 ```
 
-Runs: `lint` (clippy `-D warnings`), `smoke:smoke_core`, `unit` (`cargo test --workspace --lib`).
+Runs: `fmt` (`cargo fmt --check`), `lint` (`clippy -D warnings`), `smoke:smoke_core`, `unit` (`cargo test --workspace --lib --bins`), and `unit:test_docs_assets`.
 
 ## Integration
 

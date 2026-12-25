@@ -67,9 +67,11 @@ version = "0.1.0"
 dependencies = [
  "aibterm-core",
  "anyhow",
+ "libc",
  "serde_json",
  "tokio",
  "tracing",
+ "which",
 ]
 
 [[package]]
@@ -98,6 +100,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -116,8 +119,10 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui",
+ "serde",
  "serde_json",
  "tokio",
+ "which",
 ]
 
 [[package]]
@@ -168,6 +173,7 @@ dependencies = [
 name = "aibterm-vt"
 version = "0.1.0"
 dependencies = [
+ "aibterm-core",
  "ghostty-vt",
  "thiserror 2.0.21",
  "tracing",

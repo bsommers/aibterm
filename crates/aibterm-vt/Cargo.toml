@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "libghostty-vt wrapper for aibterm screen state and snapshots"
 
 [dependencies]
+aibterm-core = { workspace = true }
 ghostty-vt = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

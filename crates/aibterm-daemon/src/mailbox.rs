@@ -1,54 +1,534 @@
-use aibterm_core::{mail_dir, AgentAddr, MailEnvelope, MailMessage};
-use chrono::Utc;
+//! Durable Mailbox v2: leases, ack/nack, TTL expiry, and dead-letter queue.
+
+use aibterm_core::{ensure_private_dir, mail_dir, AgentAddr, AibError, MailEnvelope, MailMessage};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+pub const DEFAULT_MAX_DELIVERIES: u32 = 3;
+
+#[derive(Debug, Clone)]
+pub enum MailDiskOp {
+    Persist(MailEnvelope),
+    Delete(PathBuf),
+    MoveToDeadLetter {
+        env: MailEnvelope,
+        old_path: PathBuf,
+    },
+}
 
 pub struct Mailbox {
     queues: HashMap<String, VecDeque<MailEnvelope>>,
+    leased: HashMap<String, MailEnvelope>,
+    dead_letters: Vec<MailEnvelope>,
     dir: PathBuf,
+    dead_letter_dir: PathBuf,
 }
 
 impl Mailbox {
     pub fn new() -> anyhow::Result<Self> {
-        let dir = mail_dir();
-        fs::create_dir_all(&dir)?;
-        Ok(Self {
-            queues: HashMap::new(),
-            dir,
-        })
+        Self::new_in(mail_dir())
     }
 
-    pub fn send(&mut self, to: AgentAddr, msg: MailMessage) -> anyhow::Result<MailEnvelope> {
-        let env = MailEnvelope {
-            id: Uuid::new_v4().to_string(),
-            to: to.clone(),
-            from: msg.from.clone(),
-            subject: msg.subject.clone(),
-            body: msg.body.clone(),
-            created_at: Utc::now().to_rfc3339(),
+    pub fn new_in(dir: PathBuf) -> anyhow::Result<Self> {
+        ensure_private_dir(&dir)?;
+        let dead_letter_dir = dir.join("dead-letter");
+        ensure_private_dir(&dead_letter_dir)?;
+
+        let mut pending: Vec<MailEnvelope> = Vec::new();
+        let mut leased: HashMap<String, MailEnvelope> = HashMap::new();
+        for entry in fs::read_dir(&dir)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            match fs::read(&path).map_err(anyhow::Error::from).and_then(|d| {
+                serde_json::from_slice::<MailEnvelope>(&d).map_err(anyhow::Error::from)
+            }) {
+                Ok(env) => {
+                    if env.lease_token.is_some() {
+                        leased.insert(env.id.clone(), env);
+                    } else {
+                        pending.push(env);
+                    }
+                }
+                Err(e) => tracing::warn!("skipping corrupt mail {}: {e}", path.display()),
+            }
+        }
+        pending.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        let mut queues: HashMap<String, VecDeque<MailEnvelope>> = HashMap::new();
+        for env in pending {
+            queues.entry(env.to.0.clone()).or_default().push_back(env);
+        }
+
+        let mut dead_letters: Vec<MailEnvelope> = Vec::new();
+        for entry in fs::read_dir(&dead_letter_dir)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            match fs::read(&path).map_err(anyhow::Error::from).and_then(|d| {
+                serde_json::from_slice::<MailEnvelope>(&d).map_err(anyhow::Error::from)
+            }) {
+                Ok(env) => dead_letters.push(env),
+                Err(e) => tracing::warn!("skipping corrupt dead-letter {}: {e}", path.display()),
+            }
+        }
+        dead_letters.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+
+        let mut mb = Self {
+            queues,
+            leased,
+            dead_letters,
+            dir,
+            dead_letter_dir,
         };
-        self.persist(&env)?;
+        let ops = mb.reclaim_expired();
+        Self::apply_disk_ops_in(&mb.dir, &mb.dead_letter_dir, ops);
+        Ok(mb)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn dead_letter_dir(&self) -> &Path {
+        &self.dead_letter_dir
+    }
+
+    pub fn make_envelope(to: AgentAddr, msg: MailMessage) -> MailEnvelope {
+        let now = Utc::now();
+        let expires_at = msg
+            .ttl_secs
+            .map(|secs| (now + ChronoDuration::seconds(secs as i64)).to_rfc3339());
+        MailEnvelope {
+            id: Uuid::new_v4().to_string(),
+            to,
+            from: msg.from,
+            subject: msg.subject,
+            body: msg.body,
+            created_at: now.to_rfc3339(),
+            lease_token: None,
+            lease_expires_at: None,
+            delivery_count: 0,
+            max_deliveries: msg.max_deliveries.or(Some(DEFAULT_MAX_DELIVERIES)),
+            expires_at,
+            dead_letter_reason: None,
+        }
+    }
+
+    pub fn persist_envelope(dir: &Path, env: &MailEnvelope) -> anyhow::Result<()> {
+        let path = dir.join(format!("{}.json", env.id));
+        let data = serde_json::to_vec_pretty(env)?;
+        aibterm_core::atomic_write(&path, &data)?;
+        Ok(())
+    }
+
+    pub fn apply_disk_ops_in(dir: &Path, dead_letter_dir: &Path, ops: Vec<MailDiskOp>) {
+        for op in ops {
+            match op {
+                MailDiskOp::Persist(env) => {
+                    if let Err(e) = Self::persist_envelope(dir, &env) {
+                        tracing::warn!(mail_id = %env.id, error = %e, "failed to persist mail");
+                    }
+                }
+                MailDiskOp::Delete(path) => {
+                    let _ = fs::remove_file(path);
+                }
+                MailDiskOp::MoveToDeadLetter { env, old_path } => {
+                    if let Err(e) = Self::persist_envelope(dead_letter_dir, &env) {
+                        tracing::warn!(
+                            mail_id = %env.id,
+                            error = %e,
+                            "failed to persist dead-letter mail"
+                        );
+                    }
+                    let _ = fs::remove_file(old_path);
+                }
+            }
+        }
+    }
+
+    pub fn enqueue(&mut self, env: MailEnvelope) {
         self.queues
-            .entry(to.0.clone())
+            .entry(env.to.0.clone())
             .or_default()
-            .push_back(env.clone());
+            .push_back(env);
+    }
+
+    #[allow(dead_code)]
+    pub fn send(&mut self, to: AgentAddr, msg: MailMessage) -> anyhow::Result<MailEnvelope> {
+        let env = Self::make_envelope(to, msg);
+        Self::persist_envelope(&self.dir, &env)?;
+        self.enqueue(env.clone());
         Ok(env)
     }
 
-    pub fn recv(&mut self, agent: &AgentAddr) -> Option<MailEnvelope> {
+    fn is_expired(env: &MailEnvelope, now: DateTime<Utc>) -> bool {
+        env.expires_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc) <= now)
+            .unwrap_or(false)
+    }
+
+    fn lease_expired(env: &MailEnvelope, now: DateTime<Utc>) -> bool {
+        env.lease_expires_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc) <= now)
+            .unwrap_or(true)
+    }
+
+    /// Reclaim expired leases back to the front of their agent queues, and move
+    /// TTL-expired or over-delivery-limit messages into `dead_letters`.
+    pub fn reclaim_expired(&mut self) -> Vec<MailDiskOp> {
+        let now = Utc::now();
+        let mut ops = Vec::new();
+
+        // 1. Check queued messages for TTL expiry.
+        for queue in self.queues.values_mut() {
+            let mut keep = VecDeque::with_capacity(queue.len());
+            while let Some(mut env) = queue.pop_front() {
+                if Self::is_expired(&env, now) {
+                    let old_path = self.dir.join(format!("{}.json", env.id));
+                    env.dead_letter_reason = Some("ttl_expired".into());
+                    env.lease_token = None;
+                    env.lease_expires_at = None;
+                    self.dead_letters.push(env.clone());
+                    ops.push(MailDiskOp::MoveToDeadLetter { env, old_path });
+                } else {
+                    keep.push_back(env);
+                }
+            }
+            *queue = keep;
+        }
+
+        // 2. Check leased messages for TTL or lease expiry.
+        let expired_ids: Vec<String> = self
+            .leased
+            .iter()
+            .filter(|(_, env)| Self::is_expired(env, now) || Self::lease_expired(env, now))
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        for id in expired_ids {
+            let Some(mut env) = self.leased.remove(&id) else {
+                continue;
+            };
+            let old_path = self.dir.join(format!("{}.json", env.id));
+            if Self::is_expired(&env, now) {
+                env.dead_letter_reason = Some("ttl_expired".into());
+                env.lease_token = None;
+                env.lease_expires_at = None;
+                self.dead_letters.push(env.clone());
+                ops.push(MailDiskOp::MoveToDeadLetter { env, old_path });
+            } else {
+                let max_d = env.max_deliveries.unwrap_or(DEFAULT_MAX_DELIVERIES);
+                if env.delivery_count >= max_d {
+                    env.dead_letter_reason = Some("max_deliveries_exceeded".into());
+                    env.lease_token = None;
+                    env.lease_expires_at = None;
+                    self.dead_letters.push(env.clone());
+                    ops.push(MailDiskOp::MoveToDeadLetter { env, old_path });
+                } else {
+                    env.lease_token = None;
+                    env.lease_expires_at = None;
+                    self.queues
+                        .entry(env.to.0.clone())
+                        .or_default()
+                        .push_front(env.clone());
+                    ops.push(MailDiskOp::Persist(env));
+                }
+            }
+        }
+
+        ops
+    }
+
+    /// Earliest lease expiration timestamp for messages addressed to `agent`.
+    pub fn next_lease_expiry(&self, agent: &AgentAddr) -> Option<DateTime<Utc>> {
+        self.leased
+            .values()
+            .filter(|env| env.to == *agent)
+            .filter_map(|env| {
+                env.lease_expires_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+            })
+            .min()
+    }
+
+    /// Take the next message for `agent`. When `lease_ms` is `None`, the message
+    /// is removed on delivery (v1 compatibility). When `Some(ms)`, the message is
+    /// leased until `now + ms` and must be acknowledged via `ack`/`nack`.
+    pub fn take_next_or_lease(
+        &mut self,
+        agent: &AgentAddr,
+        lease_ms: Option<u64>,
+    ) -> (Option<MailEnvelope>, Vec<MailDiskOp>) {
+        let mut ops = self.reclaim_expired();
+        let Some(mut msg) = self.queues.entry(agent.0.clone()).or_default().pop_front() else {
+            return (None, ops);
+        };
+        match lease_ms {
+            None => {
+                let path = self.dir.join(format!("{}.json", msg.id));
+                ops.push(MailDiskOp::Delete(path));
+                (Some(msg), ops)
+            }
+            Some(ms) => {
+                msg.delivery_count = msg.delivery_count.saturating_add(1);
+                msg.lease_token = Some(Uuid::new_v4().to_string());
+                msg.lease_expires_at =
+                    Some((Utc::now() + ChronoDuration::milliseconds(ms as i64)).to_rfc3339());
+                self.leased.insert(msg.id.clone(), msg.clone());
+                ops.push(MailDiskOp::Persist(msg.clone()));
+                (Some(msg), ops)
+            }
+        }
+    }
+
+    pub fn ack(&mut self, id: &str, lease_token: Option<&str>) -> Result<MailDiskOp, AibError> {
+        let Some(env) = self.leased.get(id) else {
+            return Err(AibError::msg(format!("no leased message with id `{id}`")));
+        };
+        if let Some(tok) = lease_token {
+            if env.lease_token.as_deref() != Some(tok) {
+                return Err(AibError::msg("lease token mismatch"));
+            }
+        }
+        self.leased.remove(id);
+        Ok(MailDiskOp::Delete(self.dir.join(format!("{id}.json"))))
+    }
+
+    /// Reject a leased message. Returns `(requeued, disk_op)`.
+    pub fn nack(
+        &mut self,
+        id: &str,
+        lease_token: Option<&str>,
+        requeue: bool,
+    ) -> Result<(bool, MailDiskOp), AibError> {
+        let Some(env_ref) = self.leased.get(id) else {
+            return Err(AibError::msg(format!("no leased message with id `{id}`")));
+        };
+        if let Some(tok) = lease_token {
+            if env_ref.lease_token.as_deref() != Some(tok) {
+                return Err(AibError::msg("lease token mismatch"));
+            }
+        }
+        let mut env = self.leased.remove(id).unwrap();
+        let old_path = self.dir.join(format!("{}.json", env.id));
+        let max_d = env.max_deliveries.unwrap_or(DEFAULT_MAX_DELIVERIES);
+        if requeue && env.delivery_count < max_d {
+            env.lease_token = None;
+            env.lease_expires_at = None;
+            self.queues
+                .entry(env.to.0.clone())
+                .or_default()
+                .push_front(env.clone());
+            Ok((true, MailDiskOp::Persist(env)))
+        } else {
+            env.dead_letter_reason = Some(if !requeue {
+                "nacked".into()
+            } else {
+                "max_deliveries_exceeded".into()
+            });
+            env.lease_token = None;
+            env.lease_expires_at = None;
+            self.dead_letters.push(env.clone());
+            Ok((false, MailDiskOp::MoveToDeadLetter { env, old_path }))
+        }
+    }
+
+    pub fn dead_letters(
+        &mut self,
+        agent: Option<&AgentAddr>,
+    ) -> (Vec<MailEnvelope>, Vec<MailDiskOp>) {
+        let ops = self.reclaim_expired();
+        let list = self
+            .dead_letters
+            .iter()
+            .filter(|env| match agent {
+                Some(a) => env.to == *a,
+                None => true,
+            })
+            .cloned()
+            .collect();
+        (list, ops)
+    }
+
+    #[allow(dead_code)]
+    pub fn take_next(&mut self, agent: &AgentAddr) -> Option<(MailEnvelope, PathBuf)> {
         let q = self.queues.entry(agent.0.clone()).or_default();
         let msg = q.pop_front()?;
         let path = self.dir.join(format!("{}.json", msg.id));
+        Some((msg, path))
+    }
+
+    #[allow(dead_code)]
+    pub fn recv(&mut self, agent: &AgentAddr) -> Option<MailEnvelope> {
+        let (msg, path) = self.take_next(agent)?;
         let _ = fs::remove_file(path);
         Some(msg)
     }
+}
 
-    fn persist(&self, env: &MailEnvelope) -> anyhow::Result<()> {
-        let path = self.dir.join(format!("{}.json", env.id));
-        let data = serde_json::to_vec_pretty(env)?;
-        fs::write(path, data)?;
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(subject: &str) -> MailMessage {
+        MailMessage {
+            from: Some(AgentAddr::named("coord")),
+            subject: subject.into(),
+            body: "body".into(),
+            ttl_secs: None,
+            max_deliveries: None,
+        }
+    }
+
+    #[test]
+    fn send_reload_recv_and_skip_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentAddr::named("worker-1");
+        let mut mb = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+        let env = mb.send(agent.clone(), msg("task")).unwrap();
+        fs::write(dir.path().join("bad.json"), b"{corrupt").unwrap();
+
+        let mut reloaded = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+        let got = reloaded.recv(&agent).expect("reloaded mail");
+        assert_eq!(got.id, env.id);
+        assert_eq!(got.subject, "task");
+        assert!(reloaded.recv(&agent).is_none());
+        assert!(!dir.path().join(format!("{}.json", env.id)).exists());
+    }
+
+    #[test]
+    fn fifo_ordering_agent_isolation_and_take_next_preserves_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_a = AgentAddr::named("agent-a");
+        let agent_b = AgentAddr::named("agent-b");
+        let mut mb = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+
+        mb.send(agent_a.clone(), msg("first")).unwrap();
+        mb.send(agent_a.clone(), msg("second")).unwrap();
+        mb.send(agent_b.clone(), msg("other")).unwrap();
+
+        let first = mb.recv(&agent_a).expect("first message");
+        assert_eq!(first.subject, "first");
+
+        let (second, second_path) = mb.take_next(&agent_a).expect("second message");
+        assert_eq!(second.subject, "second");
+        assert!(
+            second_path.exists(),
+            "take_next must leave file on disk until caller removes it"
+        );
+
+        let other = mb.recv(&agent_b).expect("agent-b message");
+        assert_eq!(other.subject, "other");
+        assert!(mb.recv(&agent_a).is_none());
+        assert!(mb.recv(&agent_b).is_none());
+    }
+
+    #[test]
+    fn leased_delivery_ack_and_token_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentAddr::named("w");
+        let mut mb = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+        mb.send(agent.clone(), msg("job")).unwrap();
+
+        let (got, ops) = mb.take_next_or_lease(&agent, Some(5_000));
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops);
+        let got = got.expect("leased message");
+        assert_eq!(got.delivery_count, 1);
+        let tok = got.lease_token.clone().expect("lease token");
+
+        assert!(mb.ack(&got.id, Some("wrong-token")).is_err());
+        let ack_op = mb.ack(&got.id, Some(&tok)).unwrap();
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), vec![ack_op]);
+        assert!(!dir.path().join(format!("{}.json", got.id)).exists());
+        assert!(mb.ack(&got.id, Some(&tok)).is_err());
+    }
+
+    #[test]
+    fn lease_expiry_redelivers_then_dead_letters_and_survives_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentAddr::named("w");
+        let mut mb = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+        let mut m = msg("flaky");
+        m.max_deliveries = Some(2);
+        mb.send(agent.clone(), m).unwrap();
+
+        // First lease (expires immediately after sleep)
+        let (first, ops) = mb.take_next_or_lease(&agent, Some(40));
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops);
+        let first = first.unwrap();
+        assert_eq!(first.delivery_count, 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        // Reload from disk: expired lease is reclaimed into queue automatically.
+        let mut reloaded = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+        let (second, ops2) = reloaded.take_next_or_lease(&agent, Some(40));
+        Mailbox::apply_disk_ops_in(reloaded.dir(), reloaded.dead_letter_dir(), ops2);
+        let second = second.unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.delivery_count, 2);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        // Second lease expired at max_deliveries=2 -> dead-letter!
+        let (dead, ops3) = reloaded.dead_letters(Some(&agent));
+        Mailbox::apply_disk_ops_in(reloaded.dir(), reloaded.dead_letter_dir(), ops3);
+        assert_eq!(dead.len(), 1);
+        assert_eq!(
+            dead[0].dead_letter_reason.as_deref(),
+            Some("max_deliveries_exceeded")
+        );
+        assert!(reloaded.take_next_or_lease(&agent, Some(1000)).0.is_none());
+    }
+
+    #[test]
+    fn ttl_expiry_and_nack_requeue_vs_dead_letter() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentAddr::named("w");
+        let mut mb = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+
+        // Already-expired TTL
+        let mut expired = Mailbox::make_envelope(agent.clone(), msg("stale"));
+        expired.expires_at = Some((Utc::now() - ChronoDuration::seconds(5)).to_rfc3339());
+        Mailbox::persist_envelope(mb.dir(), &expired).unwrap();
+        mb.enqueue(expired);
+
+        let (dl, ops) = mb.dead_letters(Some(&agent));
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops);
+        assert_eq!(dl.len(), 1);
+        assert_eq!(dl[0].dead_letter_reason.as_deref(), Some("ttl_expired"));
+
+        // nack requeue=true then requeue=false
+        mb.send(agent.clone(), msg("retry-me")).unwrap();
+        let (l1, ops1) = mb.take_next_or_lease(&agent, Some(5_000));
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops1);
+        let l1 = l1.unwrap();
+        let (requeued, op) = mb.nack(&l1.id, l1.lease_token.as_deref(), true).unwrap();
+        assert!(requeued);
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), vec![op]);
+
+        let (l2, ops2) = mb.take_next_or_lease(&agent, Some(5_000));
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops2);
+        let l2 = l2.unwrap();
+        assert_eq!(l2.delivery_count, 2);
+        let (requeued2, op2) = mb.nack(&l2.id, l2.lease_token.as_deref(), false).unwrap();
+        assert!(!requeued2);
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), vec![op2]);
+
+        let (dl2, ops3) = mb.dead_letters(Some(&agent));
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops3);
+        assert_eq!(dl2.len(), 2);
+        assert_eq!(dl2[1].dead_letter_reason.as_deref(), Some("nacked"));
     }
 }

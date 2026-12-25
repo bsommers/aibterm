@@ -27,6 +27,9 @@ TIERS=(lint smoke unit integration system perf stress torture security)
 
 # Emit "stage<TAB>tier" pairs. Auto-discovers tests/<tier>/* and top-level tests/*.
 all_stages() {
+  if [ -f Cargo.toml ]; then
+    echo -e "fmt\tlint"
+  fi
   echo -e "lint\tlint"
   if [ -f Cargo.toml ]; then
     echo -e "unit\tunit"
@@ -52,7 +55,7 @@ all_stages() {
 }
 
 stage_tier() {
-  all_stages | awk -F'\t' -v s="$1" '$1==s{print $2; exit}'
+  all_stages | awk -F'\t' -v s="$1" '$1==s{print $2}'
 }
 
 cmd_for() {
@@ -62,7 +65,7 @@ cmd_for() {
     case "$s" in
       fmt)    echo "cargo fmt --check" ;;
       lint)   echo "cargo clippy -q --workspace --all-targets -- -D warnings" ;;
-      unit)   echo "cargo test -q --workspace --lib ${m:+-- $m} --no-fail-fast" ;;
+      unit)   echo "cargo test -q --workspace --lib --bins ${m:+-- $m} --no-fail-fast" ;;
       smoke:smoke_core) echo "cargo test -q -p aibterm-core --test smoke_core ${m:+-- $m} --no-fail-fast" ;;
       integration:daemon_roundtrip) echo "cargo test -q -p aibterm-daemon --test daemon_roundtrip ${m:+-- $m} --no-fail-fast" ;;
       unit:test_docs_assets) echo "$PYTHON_BIN -m pytest -q tests/unit/test_docs_assets.py ${m:+-k $m}" ;;
@@ -176,6 +179,10 @@ for s in "${stages[@]}"; do
   if [ "$st" = FAIL ]; then
     { grep -E '^(error|warning|FAIL|FAILED|E   )(\[|:| )|panicked at|^test .* FAILED|^failures:|^--- FAIL:|^AssertionError' "$d/log" || tail -n 25 "$d/log"; } \
       | awk '!seen[$0]++' | head -40 >"$d/fail.txt"
+  fi
+  if [ "$st" = FAIL ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+    echo "Failed stage $s" >&2
+    tail -n 60 "$d/log" >&2
   fi
   printf '%s\t%s\t%s\t%s\n' "$s" "$tr" "$st" $((SECONDS-t0)) >>"$new"
 done

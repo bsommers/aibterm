@@ -10,9 +10,6 @@ echo "==> ci-local: verify --quick"
 echo "==> ci-local: integration daemon_roundtrip"
 ./scripts/verify.sh --only integration:daemon_roundtrip
 
-echo "==> ci-local: docs asset integrity"
-./scripts/verify.sh --only unit:test_docs_assets
-
 echo "==> ci-local: release build (bins)"
 cargo build -q --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui
 

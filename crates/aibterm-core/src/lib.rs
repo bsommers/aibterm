@@ -7,6 +7,7 @@ mod ids;
 mod layout;
 mod paths;
 mod protocol;
+mod swarm;
 
 pub use command::*;
 pub use error::*;
@@ -15,3 +16,4 @@ pub use ids::*;
 pub use layout::*;
 pub use paths::*;
 pub use protocol::*;
+pub use swarm::*;

@@ -1,82 +1,254 @@
 use crate::state::DaemonState;
-use aibterm_core::{decode_line, encode_line, Request, Response};
-use anyhow::Result;
+use aibterm_core::{
+    decode_line, encode_line, AibError, Command, CommandResult, Request, Response, MAX_LINE_BYTES,
+    PROTOCOL_VERSION,
+};
+use anyhow::{bail, Result};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
-pub async fn serve_unix(path: &std::path::Path, state: Arc<Mutex<DaemonState>>) -> Result<()> {
+/// Authorization scope attached to a daemon auth token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthScope {
+    Admin,
+    Agent,
+    Readonly,
+}
+
+impl AuthScope {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "admin" => Ok(Self::Admin),
+            "agent" => Ok(Self::Agent),
+            "readonly" | "read-only" | "ro" => Ok(Self::Readonly),
+            other => bail!("unknown auth scope `{other}` (expected admin, agent, or readonly)"),
+        }
+    }
+
+    pub fn allows(&self, cmd: &Command) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Readonly => matches!(
+                cmd,
+                Command::DaemonStatus
+                    | Command::DaemonHealth
+                    | Command::Hello { .. }
+                    | Command::Help
+                    | Command::SessionList
+                    | Command::SessionReadScreen { .. }
+                    | Command::ScreensRead { .. }
+                    | Command::LayoutGet
+                    | Command::CheckpointList { .. }
+                    | Command::HarnessList
+                    | Command::AgentList { .. }
+                    | Command::MailboxDeadLetters { .. }
+            ),
+            Self::Agent => {
+                Self::Readonly.allows(cmd)
+                    || matches!(
+                        cmd,
+                        Command::SessionCreate { .. }
+                            | Command::SessionAttach { .. }
+                            | Command::SessionWrite { .. }
+                            | Command::SessionWriteBytes { .. }
+                            | Command::SessionResize { .. }
+                            | Command::SessionScroll { .. }
+                            | Command::SessionKey { .. }
+                            | Command::SessionMouse { .. }
+                            | Command::SessionPaste { .. }
+                            | Command::SessionFocus { .. }
+                            | Command::CheckpointCreate { .. }
+                            | Command::MailboxSend { .. }
+                            | Command::MailboxRecv { .. }
+                            | Command::MailboxAck { .. }
+                            | Command::MailboxNack { .. }
+                            | Command::AgentMetaUpdate { .. }
+                            | Command::Ui { .. }
+                    )
+            }
+        }
+    }
+}
+
+pub fn parse_scoped_token_entry(raw: &str) -> Result<(AuthScope, String)> {
+    let Some((scope_s, token)) = raw.split_once(':') else {
+        bail!("invalid scoped token `{raw}` (expected SCOPE:TOKEN)");
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("scoped token for `{scope_s}` must not be empty");
+    }
+    Ok((AuthScope::parse(scope_s.trim())?, token.to_string()))
+}
+
+/// Maximum simultaneous client connections (unix + tcp combined).
+pub const MAX_CONNECTIONS: usize = 256;
+
+pub type Conns = Arc<Semaphore>;
+
+pub fn new_conns() -> (Conns, usize) {
+    // Overridable for tests / constrained hosts.
+    let max = std::env::var("AIBTERM_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_CONNECTIONS);
+    (Arc::new(Semaphore::new(max)), max)
+}
+
+/// Take an exclusive advisory lock next to the socket so only one daemon runs
+/// per socket path. The returned file must be kept alive for the process life.
+#[cfg(unix)]
+pub fn acquire_singleton(sock: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(parent) = sock.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut name = sock.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(std::path::PathBuf::from(name))?;
+    // SAFETY: flock on a valid, owned fd.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        bail!(
+            "another aibtermd already holds the lock for {} (refusing to steal its socket)",
+            sock.display()
+        );
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub fn acquire_singleton(_sock: &std::path::Path) -> Result<std::fs::File> {
+    bail!("unix sockets are not supported on this platform")
+}
+
+/// Bind the Unix socket synchronously under a restrictive `umask(0o177)`.
+/// Must be called before spawning any worker threads (process-global umask).
+#[cfg(unix)]
+pub fn bind_unix_sync(path: &std::path::Path) -> Result<std::os::unix::net::UnixListener> {
+    // Caller holds the singleton lock, so any existing socket file is stale.
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let listener = UnixListener::bind(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    let old_umask = unsafe { libc::umask(0o177) };
+    let bound = std::os::unix::net::UnixListener::bind(path);
+    unsafe {
+        libc::umask(old_umask);
     }
+    let listener = bound?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+pub async fn serve_unix(
+    listener: UnixListener,
+    path: &std::path::Path,
+    state: Arc<Mutex<DaemonState>>,
+    conns: Conns,
+) -> Result<()> {
     tracing::info!("listening on unix {}", path.display());
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _) = listener.accept().await?;
+        let Ok(permit) = conns.clone().try_acquire_owned() else {
+            tracing::warn!("connection limit reached; shedding unix client");
+            tokio::spawn(async move { shed_busy(&mut stream).await });
+            continue;
+        };
         let state = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_unix(stream, state).await {
+            let (r, w) = stream.into_split();
+            if let Err(e) = serve_conn(r, w, state).await {
                 tracing::debug!("client ended: {e:#}");
             }
+            drop(permit);
         });
     }
 }
 
-pub async fn serve_tcp(addr: &str, state: Arc<Mutex<DaemonState>>) -> Result<()> {
+pub async fn serve_tcp(addr: &str, state: Arc<Mutex<DaemonState>>, conns: Conns) -> Result<()> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!("listening on tcp {addr}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (mut stream, peer) = listener.accept().await?;
+        let Ok(permit) = conns.clone().try_acquire_owned() else {
+            tracing::warn!("connection limit reached; shedding tcp client {peer}");
+            tokio::spawn(async move { shed_busy(&mut stream).await });
+            continue;
+        };
         tracing::info!("tcp accept from {peer}");
         let state = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_tcp(stream, state).await {
+            let (r, w) = stream.into_split();
+            if let Err(e) = serve_conn(r, w, state).await {
                 tracing::debug!("tcp client ended: {e:#}");
             }
+            drop(permit);
         });
     }
 }
 
-async fn handle_unix(
-    stream: tokio::net::UnixStream,
-    state: Arc<Mutex<DaemonState>>,
-) -> Result<()> {
-    let (r, mut w) = stream.into_split();
-    let mut reader = BufReader::new(r);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break;
-        }
-        let resp = process_line(line.trim_end().as_bytes(), &state).await;
-        let bytes = encode_line(&resp).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        w.write_all(&bytes).await?;
+/// Tell an over-limit client to come back later (jittered) instead of hanging up silently.
+async fn shed_busy<W: AsyncWrite + Unpin>(w: &mut W) {
+    let jitter = u64::from(
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)),
+    ) % 500;
+    let resp = Response::ok(
+        0,
+        CommandResult::Busy {
+            retry_ms: 500 + jitter,
+        },
+    );
+    if let Ok(bytes) = encode_line(&resp) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), w.write_all(&bytes)).await;
     }
-    Ok(())
 }
 
-async fn handle_tcp(stream: tokio::net::TcpStream, state: Arc<Mutex<DaemonState>>) -> Result<()> {
-    let (r, mut w) = stream.into_split();
+/// Read one NDJSON line of at most `MAX_LINE_BYTES`. `Ok(false)` = clean EOF.
+async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<bool> {
+    buf.clear();
+    let n = (&mut *reader)
+        .take(MAX_LINE_BYTES as u64 + 1)
+        .read_until(b'\n', buf)
+        .await?;
+    if n == 0 {
+        return Ok(false);
+    }
+    if buf.len() > MAX_LINE_BYTES && buf.last() != Some(&b'\n') {
+        bail!("request line exceeds {MAX_LINE_BYTES} bytes");
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(true)
+}
+
+async fn serve_conn<R, W>(r: R, mut w: W, state: Arc<Mutex<DaemonState>>) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut reader = BufReader::new(r);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break;
-        }
-        let resp = process_line(line.trim_end().as_bytes(), &state).await;
+    let mut line = Vec::new();
+    while read_capped_line(&mut reader, &mut line).await? {
+        let resp = process_line(&line, &state).await;
         let bytes = encode_line(&resp).map_err(|e| anyhow::anyhow!(e.to_string()))?;
         w.write_all(&bytes).await?;
     }
@@ -90,10 +262,87 @@ async fn process_line(line: &[u8], state: &Arc<Mutex<DaemonState>>) -> Response 
             return Response::err(0, e);
         }
     };
-    let mut st = state.lock().await;
-    if let Err(e) = st.check_auth(&req.auth) {
-        return Response::err(req.id, e);
+    if req.v != PROTOCOL_VERSION {
+        return Response::err(
+            req.id,
+            AibError::msg(format!(
+                "unsupported protocol version {} (daemon speaks {PROTOCOL_VERSION})",
+                req.v
+            )),
+        );
     }
-    let result = st.dispatch(req.cmd);
+    {
+        let st = state.lock().await;
+        let scope = match st.check_auth(&req.auth) {
+            Ok(s) => s,
+            Err(e) => {
+                drop(st);
+                return auth_failure(req.id, e).await;
+            }
+        };
+        if !scope.allows(&req.cmd) {
+            drop(st);
+            return Response::err(
+                req.id,
+                AibError::msg(format!(
+                    "auth scope `{scope:?}` is not permitted to run this command"
+                )),
+            );
+        }
+    }
+    let result = crate::state::dispatch(state, req.cmd).await;
     Response::ok(req.id, result)
+}
+
+/// Slow down credential guessing without holding the state lock.
+async fn auth_failure(id: u64, e: AibError) -> Response {
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    Response::err(id, e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aibterm_core::{AgentAddr, MailMessage, SessionId};
+
+    #[test]
+    fn auth_scope_permissions_match_tiers() {
+        let sid = SessionId::new();
+        assert!(AuthScope::Admin.allows(&Command::DaemonShutdown));
+        assert!(AuthScope::Readonly.allows(&Command::DaemonHealth));
+        assert!(AuthScope::Readonly.allows(&Command::SessionList));
+        assert!(AuthScope::Readonly.allows(&Command::AgentList { group: None }));
+        assert!(!AuthScope::Readonly.allows(&Command::SessionCreate {
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+        }));
+        assert!(!AuthScope::Readonly.allows(&Command::DaemonShutdown));
+
+        assert!(AuthScope::Agent.allows(&Command::SessionCreate {
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+        }));
+        assert!(AuthScope::Agent.allows(&Command::MailboxSend {
+            to: AgentAddr::session(sid),
+            msg: MailMessage {
+                subject: "s".into(),
+                body: "b".into(),
+                from: None,
+                ttl_secs: None,
+                max_deliveries: None,
+            },
+        }));
+        assert!(!AuthScope::Agent.allows(&Command::SessionKill { id: sid }));
+        assert!(!AuthScope::Agent.allows(&Command::DaemonShutdown));
+
+        let (sc, tok) = parse_scoped_token_entry("readonly:abc-123").unwrap();
+        assert_eq!(sc, AuthScope::Readonly);
+        assert_eq!(tok, "abc-123");
+        assert!(parse_scoped_token_entry("badentry").is_err());
+        assert!(parse_scoped_token_entry("agent:").is_err());
+    }
 }
