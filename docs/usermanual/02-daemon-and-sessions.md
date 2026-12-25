@@ -4,6 +4,8 @@
 
 `aibtermd` owns every PTY. Clients never hold the terminal process directly.
 
+New PTYs drop the launcher's `CODEX_THREAD_ID`, `HERDR_ENV`, `HERDR_PANE_ID` and `HERDR_SOCKET_PATH`. This prevents a nested Codex session from reporting its session ID to the launcher's Herdr pane. Configuration such as `CODEX_HOME` is preserved. Explicit environment overrides still take precedence.
+
 ## Start / stop / restart
 
 ```bash

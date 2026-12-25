@@ -1577,3 +1577,56 @@ async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
         CommandResult::DaemonHealth(_)
     ));
 }
+
+#[tokio::test]
+async fn child_shell_drops_launching_hook_identity_but_keeps_config() {
+    let guard = start_daemon_env(&[
+        ("HERDR_ENV", "1"),
+        ("HERDR_SOCKET_PATH", "/tmp/example.sock"),
+        ("HERDR_PANE_ID", "parent-pane"),
+        ("CODEX_THREAD_ID", "parent-thread"),
+        ("CODEX_HOME", "/tmp/example-config"),
+    ]);
+    let mut client = connect(&guard).await;
+    let id = match client
+        .call(Command::SessionCreate {
+            cwd: guard._home.path().display().to_string(),
+            cols: 100,
+            rows: 10,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(session) => session.id,
+        other => panic!("unexpected {other:?}"),
+    };
+    // The expected line cannot match the echoed command.
+    client.call(Command::SessionWrite {
+        id,
+        data: concat!(
+            "printf 'markers=%s%s%s%s,config=%s!\\n' ",
+            r#""${HERDR_ENV+x}" "${HERDR_SOCKET_PATH+x}" "${HERDR_PANE_ID+x}" "${CODEX_THREAD_ID+x}" "$CODEX_HOME""#, "\n"
+        ).into(),
+    }).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let result = client
+            .call(Command::SessionReadScreen {
+                id,
+                mode: ScreenMode::Plain,
+                since_generation: None,
+            })
+            .await
+            .unwrap();
+        let CommandResult::Screen { text, .. } = result else {
+            panic!("unexpected screen result");
+        };
+        if text.contains("markers=,config=/tmp/example-config!") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "screen: {text:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.call(Command::SessionKill { id }).await.unwrap();
+}
