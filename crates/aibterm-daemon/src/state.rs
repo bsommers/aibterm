@@ -970,7 +970,7 @@ async fn dispatch_inner(
         }
         Command::MailboxSend { to, msg } => {
             let dir = state.lock().await.mailbox.dir().to_path_buf();
-            let env = Mailbox::make_envelope(to, msg);
+            let env = Mailbox::make_envelope(to, msg)?;
             let env_fs = env.clone();
             run_blocking(move || {
                 Mailbox::persist_envelope(&dir, &env_fs).map_err(|e| AibError::msg(e.to_string()))
@@ -997,7 +997,7 @@ async fn dispatch_inner(
                 notified.as_mut().enable();
                 let (taken, ops, mail_dir, dl_dir, next_expiry) = {
                     let mut st = state.lock().await;
-                    let (msg, ops) = st.mailbox.take_next_or_lease(&agent, lease_ms);
+                    let (msg, ops) = st.mailbox.take_next_or_lease(&agent, lease_ms)?;
                     let next_exp = st.mailbox.next_lease_expiry(&agent);
                     (
                         msg,

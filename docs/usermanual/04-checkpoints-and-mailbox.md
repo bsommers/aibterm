@@ -30,3 +30,5 @@ aibterm mail dead-letters [--agent session:<id>]
 ```
 
 Prefer mailbox over relying on shared chat alone ([AGENTS.md](../../AGENTS.md)).
+
+The daemon rejects TTLs and leases that would exceed the four-digit year range of persisted timestamps. An invalid lease leaves the message available. If a dead-letter write fails, the daemon logs a warning and retains the original file for recovery. A restart can redeliver that original, so consumers should handle repeated message IDs.

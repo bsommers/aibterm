@@ -20,6 +20,23 @@ impl Drop for DaemonGuard {
     }
 }
 
+// A freshly linked binary can take several seconds to start when the
+// entire suite launches daemons concurrently. Fail fast on process exit.
+fn wait_for_socket(child: &mut Child, sock: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        if let Some(status) = child.try_wait().expect("check daemon startup") {
+            panic!("daemon exited before creating {}: {status}", sock.display());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("daemon startup timed out waiting for {}", sock.display());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn start_daemon() -> DaemonGuard {
     start_daemon_env(&[])
 }
@@ -28,7 +45,7 @@ fn start_daemon_env(extra: &[(&str, &str)]) -> DaemonGuard {
     let home = tempfile::tempdir().expect("tmpdir");
     let sock = home.path().join("aibtermd.sock");
     let bin = env!("CARGO_BIN_EXE_aibtermd");
-    let child = ProcessCommand::new(bin)
+    let mut child = ProcessCommand::new(bin)
         .env("AIBTERM_HOME", home.path())
         .env("AIBTERM_SOCK", &sock)
         .env("RUST_LOG", "error")
@@ -39,13 +56,7 @@ fn start_daemon_env(extra: &[(&str, &str)]) -> DaemonGuard {
         .expect("spawn aibtermd");
 
     // Wait for socket
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(sock.exists(), "daemon socket not created");
+    wait_for_socket(&mut child, &sock);
 
     DaemonGuard {
         child,
@@ -57,13 +68,7 @@ fn start_daemon_env(extra: &[(&str, &str)]) -> DaemonGuard {
 #[tokio::test]
 async fn create_write_screen_kill() {
     let guard = start_daemon();
-    let mut client = Client::connect(ConnectOpts {
-        unix: Some(guard.sock.clone()),
-        tcp: None,
-        auth_token: None,
-    })
-    .await
-    .expect("connect");
+    let mut client = connect(&guard).await;
 
     let status = client.call(Command::DaemonStatus).await.unwrap();
     assert!(matches!(status, CommandResult::DaemonStatus(_)));
@@ -245,13 +250,7 @@ async fn vim_escape_and_exit() {
         return;
     }
     let guard = start_daemon();
-    let mut client = Client::connect(ConnectOpts {
-        unix: Some(guard.sock.clone()),
-        tcp: None,
-        auth_token: None,
-    })
-    .await
-    .expect("connect");
+    let mut client = connect(&guard).await;
 
     let cwd = std::env::temp_dir().display().to_string();
     let created = client
@@ -419,14 +418,27 @@ async fn vim_escape_and_exit() {
 
 // ---- Phase 0 hardening tests ----
 
+// The socket path can appear between bind and listen. Retry only this
+// transport race, without sending Hello before auth and overload tests.
+async fn connect_raw(options: ConnectOpts) -> anyhow::Result<Client> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match Client::connect(options.clone()).await {
+            Err(err)
+                if tokio::time::Instant::now() < deadline
+                    && err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn connect(g: &DaemonGuard) -> Client {
-    Client::connect(ConnectOpts {
-        unix: Some(g.sock.clone()),
-        tcp: None,
-        auth_token: None,
-    })
-    .await
-    .expect("connect")
+    connect_raw(opts(g)).await.expect("connect")
 }
 
 #[tokio::test]
@@ -760,7 +772,7 @@ async fn connect_retry_waits_for_a_daemon_that_starts_late() {
 async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
     let g = start_daemon_env(&[("AIBTERM_TOKEN", "secret-test-token")]);
 
-    let mut no_auth = Client::connect(ConnectOpts {
+    let mut no_auth = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: None,
@@ -774,7 +786,7 @@ async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
         other => panic!("expected auth error, got {other:?}"),
     }
 
-    let mut wrong_auth = Client::connect(ConnectOpts {
+    let mut wrong_auth = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("wrong-token".into()),
@@ -788,7 +800,7 @@ async fn auth_token_rejects_missing_or_wrong_and_accepts_valid() {
         other => panic!("expected auth error, got {other:?}"),
     }
 
-    let mut valid_auth = Client::connect(ConnectOpts {
+    let mut valid_auth = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("secret-test-token".into()),
@@ -807,7 +819,7 @@ async fn journal_restores_sessions_and_layout_after_sigkill() {
     let sock = home.path().join("aibtermd.sock");
     let bin = env!("CARGO_BIN_EXE_aibtermd");
     let spawn_daemon = |extra: &[&str]| {
-        let child = ProcessCommand::new(bin)
+        let mut child = ProcessCommand::new(bin)
             .env("AIBTERM_HOME", home.path())
             .env("AIBTERM_SOCK", &sock)
             .env("RUST_LOG", "error")
@@ -816,13 +828,7 @@ async fn journal_restores_sessions_and_layout_after_sigkill() {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn aibtermd");
-        for _ in 0..50 {
-            if sock.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(sock.exists(), "daemon socket not created");
+        wait_for_socket(&mut child, &sock);
         child
     };
 
@@ -950,12 +956,7 @@ async fn no_restore_flag_skips_journal_restore() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn daemon 1");
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_socket(&mut child1, &sock);
     let mut c1 = Client::connect_retry(opts.clone(), Duration::from_secs(5))
         .await
         .unwrap();
@@ -977,12 +978,7 @@ async fn no_restore_flag_skips_journal_restore() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn daemon 2");
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_socket(&mut child2, &sock);
     let mut c2 = Client::connect_retry(opts, Duration::from_secs(5))
         .await
         .unwrap();
@@ -1018,12 +1014,7 @@ async fn daemon_health_and_structured_json_log_file() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn aibtermd");
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_socket(&mut child, &sock);
     let opts = ConnectOpts {
         unix: Some(sock.clone()),
         tcp: None,
@@ -1488,7 +1479,7 @@ async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
         ("AIBTERM_SCOPED_TOKENS", "readonly:ro-tok,agent:ag-tok"),
     ]);
 
-    let mut ro = Client::connect(ConnectOpts {
+    let mut ro = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("ro-tok".into()),
@@ -1521,7 +1512,7 @@ async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
         other => panic!("expected scope error for readonly shutdown, got {other:?}"),
     }
 
-    let mut ag = Client::connect(ConnectOpts {
+    let mut ag = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("ag-tok".into()),
@@ -1561,7 +1552,7 @@ async fn scoped_tokens_enforce_readonly_and_agent_boundaries() {
         other => panic!("expected scope error for agent shutdown, got {other:?}"),
     }
 
-    let mut admin = Client::connect(ConnectOpts {
+    let mut admin = connect_raw(ConnectOpts {
         unix: Some(g.sock.clone()),
         tcp: None,
         auth_token: Some("admin-tok".into()),

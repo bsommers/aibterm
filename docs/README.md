@@ -10,6 +10,7 @@
 4. [How-to recipes](how-to.md) — copy-paste operational workflows
 5. [User manual](usermanual/README.md) — chapter guide
 6. [TESTING](TESTING.md) · [EVIDENCE](EVIDENCE.md) · [ADR 001](adr/001-daemon-ipc-vt.md)
+7. [Repository review and improvement plan](reviews/2026-12-24/REVIEW.md) (2026-12-24)
 
 ## Visual showcase
 
