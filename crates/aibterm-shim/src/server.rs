@@ -307,8 +307,13 @@ mod unix_impl {
         )))
     }
 
-    fn build_envp(overrides: &[(String, String)]) -> Result<Vec<CString>, ShimError> {
-        let mut vars: Vec<(String, String)> = std::env::vars().collect();
+    fn build_envp(
+        overrides: &[(String, String)],
+        strip_env: &[String],
+    ) -> Result<Vec<CString>, ShimError> {
+        let mut vars: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| !strip_env.iter().any(|s| s == k))
+            .collect();
         let set_var = |vars: &mut Vec<(String, String)>, k: &str, v: &str| {
             if let Some(existing) = vars.iter_mut().find(|(ek, _)| ek == k) {
                 existing.1 = v.to_string();
@@ -388,7 +393,7 @@ mod unix_impl {
         let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
 
-        let envp_c = build_envp(&cfg.env)?;
+        let envp_c = build_envp(&cfg.env, &cfg.strip_env)?;
         let mut envp_ptrs: Vec<*const libc::c_char> = envp_c.iter().map(|s| s.as_ptr()).collect();
         envp_ptrs.push(std::ptr::null());
 

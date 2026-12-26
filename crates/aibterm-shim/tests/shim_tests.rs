@@ -63,6 +63,7 @@ mod unix_tests {
             args: args.into_iter().map(str::to_string).collect(),
             cwd: PathBuf::from("/tmp"),
             env: Vec::new(),
+            strip_env: Vec::new(),
             cols: 80,
             rows: 24,
             ring_bytes: 64 * 1024,

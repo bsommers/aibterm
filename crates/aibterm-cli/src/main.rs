@@ -626,6 +626,39 @@ fn cmd_init(force: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn inspect_shim_sockets(shims_dir: &std::path::Path) -> (usize, usize) {
+    use std::os::unix::io::AsRawFd;
+    let Ok(entries) = std::fs::read_dir(shims_dir) else {
+        return (0, 0);
+    };
+    let mut live = 0usize;
+    let mut stale = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("sock") {
+            continue;
+        }
+        let lock_path = path.with_extension("lock");
+        let is_live = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok()
+            .map(|f| {
+                let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                rc != 0
+            })
+            .unwrap_or(false);
+        if is_live {
+            live += 1;
+        } else {
+            stale += 1;
+        }
+    }
+    (live, stale)
+}
+
 async fn cmd_doctor(opts: ConnectOpts) -> Result<()> {
     let mut ok = true;
     let check = |label: &str, good: bool, remedy: &str| {
@@ -643,6 +676,8 @@ async fn cmd_doctor(opts: ConnectOpts) -> Result<()> {
         "aibterm-tui",
         "aibterm-gui",
         "aibterm-mcp",
+        #[cfg(unix)]
+        "aibterm-shim",
     ] {
         let found = which::which(bin).is_ok();
         if !found {
@@ -664,6 +699,24 @@ async fn cmd_doctor(opts: ConnectOpts) -> Result<()> {
         dirs_ok,
         "aibterm init",
     );
+
+    #[cfg(unix)]
+    {
+        let shims = aibterm_core::shims_dir();
+        if shims.is_dir() {
+            let (live, stale) = inspect_shim_sockets(&shims);
+            println!(
+                "INFO shims: live={live} stale={stale} ({})",
+                shims.display()
+            );
+            if stale > 0 {
+                println!(
+                    "WARN {stale} stale shim socket(s) found under {}",
+                    shims.display()
+                );
+            }
+        }
+    }
 
     match Client::connect(opts).await {
         Ok(mut client) => match client.call(Command::DaemonHealth).await {

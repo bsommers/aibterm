@@ -14,6 +14,7 @@ path = "src/main.rs"
 aibterm-core = { workspace = true }
 aibterm-harness = { workspace = true }
 aibterm-pty = { workspace = true }
+aibterm-shim = { workspace = true }
 aibterm-vt = { workspace = true }
 anyhow = { workspace = true }
 base64 = "0.22"
@@ -26,6 +27,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
+which = { workspace = true }
 
 [dev-dependencies]
 aibterm-client = { workspace = true }

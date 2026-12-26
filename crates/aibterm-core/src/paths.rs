@@ -31,6 +31,10 @@ pub fn mail_dir() -> PathBuf {
     data_dir().join("mail")
 }
 
+pub fn shims_dir() -> PathBuf {
+    data_dir().join("shims")
+}
+
 pub fn auth_token_path() -> PathBuf {
     data_dir().join("auth.token")
 }
@@ -63,6 +67,7 @@ pub fn ensure_data_dirs() -> std::io::Result<()> {
     ensure_private_dir(&layouts_dir())?;
     ensure_private_dir(&checkpoints_dir())?;
     ensure_private_dir(&mail_dir())?;
+    ensure_private_dir(&shims_dir())?;
     Ok(())
 }
 

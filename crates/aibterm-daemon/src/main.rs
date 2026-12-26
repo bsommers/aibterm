@@ -59,6 +59,10 @@ struct Args {
     /// Number of checkpoints retained per session by autocheckpoint GC
     #[arg(long, default_value_t = 20, env = "AIBTERM_AUTOCHECKPOINT_KEEP")]
     autocheckpoint_keep: usize,
+
+    /// PTY ownership backend: direct (in-process) or shim (per-PTY aibterm-shim)
+    #[arg(long, value_enum, default_value_t = session::PtyBackendKind::Direct, env = "AIBTERM_PTY_BACKEND")]
+    pty_backend: session::PtyBackendKind,
 }
 
 fn main() -> Result<()> {
@@ -113,6 +117,7 @@ fn main() -> Result<()> {
             auth,
             scoped_tokens,
             args.autocheckpoint_keep,
+            args.pty_backend,
             conns.clone(),
             max_conns,
             active_log.map(|p| p.display().to_string()),
@@ -235,11 +240,25 @@ fn main() -> Result<()> {
             .await;
         }
         state::persist_journal(&state).await;
+        let kill_on_exit = state
+            .lock()
+            .await
+            .kill_on_exit
+            .load(std::sync::atomic::Ordering::SeqCst);
         let drained: Vec<_> = {
             let mut st = state.lock().await;
             st.sessions.drain().map(|(_, s)| s).collect()
         };
-        let _ = tokio::task::spawn_blocking(move || drop(drained)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if kill_on_exit {
+                drop(drained);
+            } else {
+                for mut s in drained {
+                    s.detach();
+                }
+            }
+        })
+        .await;
         let _ = std::fs::remove_file(&sock);
         result
     })

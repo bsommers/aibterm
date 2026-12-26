@@ -4,12 +4,13 @@ use crate::journal::{
 };
 use crate::mailbox::Mailbox;
 use crate::server::AuthScope;
-use crate::session::{Session, SpawnSpec};
+use crate::session::{cleanup_stale_shim_files, PtyBackendKind, Session, SpawnSpec};
 use aibterm_core::*;
 use aibterm_harness::Registry;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, Semaphore};
@@ -39,6 +40,7 @@ pub struct DaemonState {
     pub auth_token: Option<String>,
     pub scoped_tokens: Vec<(AuthScope, String)>,
     pub autocheckpoint_keep: usize,
+    pub pty_backend: PtyBackendKind,
     pub conns: Arc<Semaphore>,
     pub max_connections: usize,
     pub log_file: Option<String>,
@@ -46,6 +48,9 @@ pub struct DaemonState {
     pub scrubbed_env_markers: Vec<String>,
     /// Signalled by `DaemonShutdown`; `main` exits gracefully when notified.
     pub shutdown: Arc<Notify>,
+    /// True only on explicit `DaemonShutdown` (`aibterm daemon stop`).
+    /// On `SIGTERM`/`SIGINT`, stays false so shim-backed PTYs stay alive.
+    pub kill_on_exit: Arc<AtomicBool>,
 }
 
 impl DaemonState {
@@ -56,6 +61,7 @@ impl DaemonState {
         auth_token: Option<String>,
         scoped_tokens: Vec<(AuthScope, String)>,
         autocheckpoint_keep: usize,
+        pty_backend: PtyBackendKind,
         conns: Arc<Semaphore>,
         max_connections: usize,
         log_file: Option<String>,
@@ -83,11 +89,13 @@ impl DaemonState {
             auth_token,
             scoped_tokens,
             autocheckpoint_keep,
+            pty_backend,
             conns,
             max_connections,
             log_file,
             scrubbed_env_markers: aibterm_pty::scrubbed_inherited_marker_names(),
             shutdown: Arc::new(Notify::new()),
+            kill_on_exit: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -283,6 +291,7 @@ pub async fn supervise_agents(
         return;
     }
 
+    let backend = state.lock().await.pty_backend;
     for job in to_restart {
         let id = job.id;
         let timestamps = job.timestamps;
@@ -304,6 +313,7 @@ pub async fn supervise_agents(
                 agent_meta: job.agent_meta,
                 created_at: Some(job.created_at),
                 vt_snapshot: None,
+                backend,
             })
             .map_err(|e| AibError::msg(e.to_string()))
         })
@@ -410,7 +420,10 @@ pub async fn persist_journal(state: &Arc<Mutex<DaemonState>>) {
 /// Restore persisted sessions and layout from `sessions.json`, preserving
 /// `SessionId`s and `AgentMeta`. Returns the number of restored sessions.
 pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
-    let store = state.lock().await.journal.clone();
+    let (store, backend) = {
+        let st = state.lock().await;
+        (st.journal.clone(), st.pty_backend)
+    };
     let loaded =
         match run_blocking(move || store.load().map_err(|e| AibError::msg(e.to_string()))).await {
             Ok(JournalLoad::Restored(j)) => j,
@@ -462,6 +475,34 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         };
 
         let original = rec.clone();
+        let id = rec.id;
+
+        // If the journal record references a live aibterm-shim, re-adopt it first.
+        if rec.shim_sock.is_some() && rec.shim_pid.is_some() && rec.shim_nonce.is_some() {
+            let rec_for_adopt = rec.clone();
+            match run_blocking(move || {
+                Session::adopt_shim(&rec_for_adopt).map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await
+            {
+                Ok(sess) => {
+                    tracing::info!(session_id = %id, "re-adopted live shim session");
+                    restored.push((id, sess));
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        session_id = %id,
+                        error = %e,
+                        "failed to re-adopt shim; cleaning stale files if unheld and falling back to respawn"
+                    );
+                    if let Some(ref sock_s) = rec.shim_sock {
+                        cleanup_stale_shim_files(Path::new(sock_s));
+                    }
+                }
+            }
+        }
+
         let argv = if rec.argv.is_empty() {
             vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
         } else {
@@ -469,7 +510,6 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         };
         let cols = rec.cols.max(1);
         let rows = rec.rows.max(1);
-        let id = rec.id;
         let env = rec.env;
         let agent_meta = rec.agent_meta;
         let created_at = rec.created_at;
@@ -477,17 +517,19 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         match run_blocking(move || {
             let program = &argv[0];
             let args: Vec<&str> = argv.iter().skip(1).map(|s| s.as_str()).collect();
-            Session::spawn_with_id(
+            Session::spawn_spec(SpawnSpec {
                 id,
-                &dir,
+                cwd: &dir,
                 program,
-                &args,
+                args: &args,
                 cols,
                 rows,
-                &env,
+                env: &env,
                 agent_meta,
-                Some(created_at),
-            )
+                created_at: Some(created_at),
+                vt_snapshot: None,
+                backend,
+            })
             .map_err(|e| AibError::msg(e.to_string()))
         })
         .await
@@ -595,7 +637,9 @@ async fn dispatch_inner(
         }
         Command::DaemonShutdown => {
             tracing::info!("shutdown requested by client");
-            state.lock().await.shutdown.notify_one();
+            let st = state.lock().await;
+            st.kill_on_exit.store(true, Ordering::SeqCst);
+            st.shutdown.notify_one();
             CommandResult::UiAck {
                 detail: "daemon shutting down".into(),
             }
@@ -611,16 +655,24 @@ async fn dispatch_inner(
             let program = shell
                 .or_else(|| std::env::var("SHELL").ok())
                 .unwrap_or_else(|| "/bin/zsh".into());
+            let backend = state.lock().await.pty_backend;
             let sess = run_blocking(move || {
-                Session::spawn(
-                    &cwd_path,
-                    &program,
-                    &["-l"],
+                Session::spawn_spec(SpawnSpec {
+                    id: SessionId::new(),
+                    cwd: &cwd_path,
+                    program: &program,
+                    args: &["-l"],
                     cols,
                     rows,
-                    &[],
-                    Some(HarnessKind::Shell),
-                )
+                    env: &[],
+                    agent_meta: AgentMeta {
+                        harness: Some(HarnessKind::Shell),
+                        ..Default::default()
+                    },
+                    created_at: None,
+                    vt_snapshot: None,
+                    backend,
+                })
                 .map_err(|e| AibError::msg(e.to_string()))
             })
             .await?;
@@ -986,7 +1038,10 @@ async fn dispatch_inner(
             CommandResult::CheckpointGc(res)
         }
         Command::CheckpointRestore { checkpoint_id } => {
-            let checkpoints = state.lock().await.checkpoints.clone();
+            let (checkpoints, backend) = {
+                let st = state.lock().await;
+                (st.checkpoints.clone(), st.pty_backend)
+            };
             let rec = run_blocking(move || checkpoints.load(checkpoint_id)).await?;
             let sess = run_blocking(move || {
                 let plan = aibterm_harness::Registry::new().resolve_resume(
@@ -1017,6 +1072,7 @@ async fn dispatch_inner(
                     agent_meta,
                     created_at: None,
                     vt_snapshot: (!vt_bytes.is_empty()).then_some(vt_bytes),
+                    backend,
                 })
                 .map_err(|e| AibError::msg(e.to_string()))
             })
@@ -1299,11 +1355,13 @@ async fn dispatch_inner(
             CommandResult::MailReplay(prepared.result)
         }
         Command::HarnessSpawn { kind, opts } => {
-            let (program, args, cwd) = {
+            let ((program, args, cwd), backend) = {
                 let st = state.lock().await;
-                st.harnesses
+                let resolved = st
+                    .harnesses
                     .resolve_spawn(&kind, &opts)
-                    .map_err(AibError::HarnessUnavailable)?
+                    .map_err(AibError::HarnessUnavailable)?;
+                (resolved, st.pty_backend)
             };
             let cols = opts.cols.unwrap_or(80);
             let rows = opts.rows.unwrap_or(24);
@@ -1324,6 +1382,7 @@ async fn dispatch_inner(
                     agent_meta,
                     created_at: None,
                     vt_snapshot: None,
+                    backend,
                 })
                 .map_err(|e| AibError::msg(e.to_string()))
             })
@@ -1419,11 +1478,13 @@ async fn dispatch_inner(
                         restart_count: 0,
                     },
                 };
-                let (program, args, cwd) = {
+                let ((program, args, cwd), backend) = {
                     let st = state.lock().await;
-                    st.harnesses
+                    let resolved = st
+                        .harnesses
                         .resolve_spawn(&agent.harness, &opts)
-                        .map_err(AibError::HarnessUnavailable)?
+                        .map_err(AibError::HarnessUnavailable)?;
+                    (resolved, st.pty_backend)
                 };
                 let cols = opts.cols.unwrap_or(80);
                 let rows = opts.rows.unwrap_or(24);
@@ -1442,6 +1503,7 @@ async fn dispatch_inner(
                         agent_meta,
                         created_at: None,
                         vt_snapshot: None,
+                        backend,
                     })
                     .map_err(|e| AibError::msg(e.to_string()))
                 })
@@ -1496,7 +1558,7 @@ async fn dispatch_inner(
                     let _ =
                         autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await;
                 }
-                let (mut old, agent_meta, cwd, cols, rows, argv, env) = {
+                let (mut old, agent_meta, cwd, cols, rows, argv, env, backend) = {
                     let mut st = state.lock().await;
                     let s = st
                         .sessions
@@ -1507,7 +1569,8 @@ async fn dispatch_inner(
                     let (cols, rows) = (s.cols, s.rows);
                     let argv = s.argv.clone();
                     let env = s.env.clone();
-                    (s, agent_meta, cwd, cols, rows, argv, env)
+                    let backend = st.pty_backend;
+                    (s, agent_meta, cwd, cols, rows, argv, env, backend)
                 };
                 let res = run_blocking(move || {
                     old.kill();
@@ -1515,17 +1578,19 @@ async fn dispatch_inner(
                     let args: Vec<&str> = argv.iter().skip(1).map(|a| a.as_str()).collect();
                     let mut meta = agent_meta;
                     meta.status = AgentStatus::Running;
-                    Session::spawn_with_id(
-                        SessionId::new(),
-                        PathBuf::from(&cwd).as_path(),
-                        &program,
-                        &args,
+                    Session::spawn_spec(SpawnSpec {
+                        id: SessionId::new(),
+                        cwd: PathBuf::from(&cwd).as_path(),
+                        program: &program,
+                        args: &args,
                         cols,
                         rows,
-                        &env,
-                        meta,
-                        None,
-                    )
+                        env: &env,
+                        agent_meta: meta,
+                        created_at: None,
+                        vt_snapshot: None,
+                        backend,
+                    })
                     .map_err(|e| AibError::msg(e.to_string()))
                 })
                 .await;

@@ -28,6 +28,12 @@ pub struct SessionRecord {
     #[serde(default)]
     pub agent_meta: AgentMeta,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_sock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,6 +162,9 @@ mod tests {
                         ..Default::default()
                     },
                     created_at: Utc::now().to_rfc3339(),
+                    shim_sock: Some("/tmp/s1.sock".into()),
+                    shim_pid: Some(4242),
+                    shim_nonce: Some("0123456789abcdef0123456789abcdef".into()),
                 },
                 SessionRecord {
                     id: id2,
@@ -167,6 +176,9 @@ mod tests {
                     rows: 24,
                     agent_meta: AgentMeta::default(),
                     created_at: Utc::now().to_rfc3339(),
+                    shim_sock: None,
+                    shim_pid: None,
+                    shim_nonce: None,
                 },
             ],
             layout: auto_layout(AutoLayoutMode::Tile, &[id1, id2]),
@@ -205,7 +217,30 @@ mod tests {
             Some(HarnessKind::Claude)
         );
         assert!(loaded.sessions[1].env.is_empty());
+        assert_eq!(
+            loaded.sessions[0].shim_sock.as_deref(),
+            Some("/tmp/s1.sock")
+        );
+        assert_eq!(loaded.sessions[0].shim_pid, Some(4242));
+        assert_eq!(
+            loaded.sessions[0].shim_nonce.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert!(loaded.sessions[1].shim_sock.is_none());
         assert_eq!(loaded.layout.session_ids(), vec![id1, id2]);
+    }
+
+    #[test]
+    fn legacy_record_without_shim_fields_deserializes() {
+        let id = SessionId::new();
+        let raw = format!(
+            r#"{{"id":"{id}","cwd":"/tmp","argv":["/bin/sh"],"cols":80,"rows":24,"created_at":"2026-01-01T00:00:00Z"}}"#
+        );
+        let rec: SessionRecord = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rec.id, id);
+        assert!(rec.shim_sock.is_none());
+        assert!(rec.shim_pid.is_none());
+        assert!(rec.shim_nonce.is_none());
     }
 
     #[test]

@@ -124,6 +124,8 @@ pub struct ShimConfig {
     pub cwd: PathBuf,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub strip_env: Vec<String>,
     #[serde(default = "default_cols")]
     pub cols: u16,
     #[serde(default = "default_rows")]

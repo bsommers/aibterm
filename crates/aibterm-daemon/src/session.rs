@@ -5,10 +5,14 @@ use aibterm_core::{
     SessionId, SessionInfo, StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
 };
 use aibterm_pty::PtySession;
+use aibterm_shim::{
+    encode_nonce_hex, parse_nonce_hex, ShimClient, ShimConfig, ShimConn, ShimMsg,
+    DEFAULT_RING_BYTES,
+};
 use aibterm_vt::VtEmulator;
 use chrono::Utc;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,6 +21,83 @@ use std::time::Duration;
 
 const WORKER_QUEUE_CAP: usize = 512;
 const MAX_PTY_IN_FLIGHT: usize = 256;
+
+/// PTY ownership backend for newly spawned sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum PtyBackendKind {
+    #[default]
+    Direct,
+    Shim,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShimMeta {
+    pub sock_path: PathBuf,
+    pub shim_pid: u32,
+    pub nonce: [u8; 16],
+}
+
+enum PtyHandle {
+    Direct(PtySession),
+    Shim {
+        conn: ShimConn,
+        alive: Arc<AtomicBool>,
+    },
+}
+
+impl PtyHandle {
+    fn write_all(&mut self, data: &[u8]) {
+        match self {
+            Self::Direct(pty) => {
+                let _ = pty.write_all(data);
+            }
+            Self::Shim { conn, .. } => {
+                let _ = conn.send_input(data);
+            }
+        }
+    }
+
+    fn resize_px(&mut self, cols: u16, rows: u16, pw: u16, ph: u16) {
+        match self {
+            Self::Direct(pty) => {
+                let _ = pty.resize_px(cols, rows, pw, ph);
+            }
+            Self::Shim { conn, .. } => {
+                let _ = conn.resize(cols, rows);
+            }
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        match self {
+            Self::Direct(pty) => pty.alive(),
+            Self::Shim { alive, .. } => alive.load(Ordering::Relaxed),
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Self::Direct(pty) => {
+                let _ = pty.kill();
+            }
+            Self::Shim { conn, alive } => {
+                alive.store(false, Ordering::Relaxed);
+                let _ = conn.kill();
+            }
+        }
+    }
+
+    fn detach(self) {
+        match self {
+            Self::Direct(mut pty) => {
+                let _ = pty.kill();
+            }
+            Self::Shim { conn, .. } => {
+                conn.detach();
+            }
+        }
+    }
+}
 
 pub struct SharedScreen {
     pub text: String,
@@ -50,6 +131,7 @@ enum WorkerMsg {
     Snapshot(tokio::sync::oneshot::Sender<Option<Vec<u8>>>),
     ChildExited,
     Kill,
+    Detach,
 }
 
 pub struct SpawnSpec<'a> {
@@ -63,6 +145,7 @@ pub struct SpawnSpec<'a> {
     pub agent_meta: AgentMeta,
     pub created_at: Option<String>,
     pub vt_snapshot: Option<Vec<u8>>,
+    pub backend: PtyBackendKind,
 }
 
 pub struct Session {
@@ -76,6 +159,7 @@ pub struct Session {
     pub env: Vec<(String, String)>,
     pub last_checkpoint_gen: u64,
     pub restart_timestamps: Vec<std::time::Instant>,
+    pub shim_meta: Option<ShimMeta>,
     screen: Arc<Mutex<SharedScreen>>,
     tx: SyncSender<WorkerMsg>,
     cancelled: Arc<AtomicBool>,
@@ -84,6 +168,7 @@ pub struct Session {
 }
 
 impl Session {
+    #[allow(dead_code)]
     pub fn spawn(
         cwd: &Path,
         program: &str,
@@ -109,7 +194,7 @@ impl Session {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn spawn_with_id(
         id: SessionId,
         cwd: &Path,
@@ -132,6 +217,7 @@ impl Session {
             agent_meta,
             created_at,
             vt_snapshot: None,
+            backend: PtyBackendKind::Direct,
         })
     }
 
@@ -147,7 +233,22 @@ impl Session {
             agent_meta,
             created_at,
             vt_snapshot,
+            backend,
         } = spec;
+        if backend == PtyBackendKind::Shim {
+            return Self::spawn_via_shim(
+                id,
+                cwd,
+                program,
+                args,
+                cols,
+                rows,
+                env,
+                agent_meta,
+                created_at,
+                vt_snapshot,
+            );
+        }
         let pty = PtySession::spawn(cwd, program, args, cols, rows, env)?;
         let argv = pty.argv.clone();
         let cwd_s = pty.cwd.clone();
@@ -225,7 +326,7 @@ impl Session {
             .name(format!("sess-{id}"))
             .spawn(move || {
                 worker_loop(
-                    pty,
+                    PtyHandle::Direct(pty),
                     rx,
                     screen_w,
                     cols,
@@ -233,6 +334,7 @@ impl Session {
                     cancelled_w,
                     pty_gate_w,
                     vt_snapshot,
+                    None,
                 )
             })?;
 
@@ -247,6 +349,275 @@ impl Session {
             env: env.to_vec(),
             last_checkpoint_gen: 0,
             restart_timestamps: Vec::new(),
+            shim_meta: None,
+            screen,
+            tx,
+            cancelled,
+            pty_gate,
+            join: Some(join),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_via_shim(
+        id: SessionId,
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        env: &[(String, String)],
+        agent_meta: AgentMeta,
+        created_at: Option<String>,
+        vt_snapshot: Option<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
+        let shim_bin = resolve_shim_bin()?;
+        let shims = aibterm_core::shims_dir();
+        aibterm_core::ensure_private_dir(&shims)?;
+        let short_id = short_session_stem(id);
+        let sock_path = shims.join(format!("{short_id}.sock"));
+        let lock_path = shims.join(format!("{short_id}.lock"));
+        let nonce: [u8; 16] = *uuid::Uuid::new_v4().as_bytes();
+        let ring_bytes = std::env::var("AIBTERM_SHIM_RING_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n >= 1024)
+            .unwrap_or(DEFAULT_RING_BYTES);
+
+        let mut shim_env = vec![
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+            ("TERM_PROGRAM".to_string(), "aibterm".to_string()),
+            (
+                "TERM_PROGRAM_VERSION".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+        ];
+        shim_env.extend(env.iter().cloned());
+
+        let cfg = ShimConfig {
+            session_id: id.to_string(),
+            sock_path: sock_path.clone(),
+            lock_path,
+            nonce,
+            program: program.to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            cwd: cwd.to_path_buf(),
+            env: shim_env,
+            strip_env: aibterm_pty::scrubbed_inherited_marker_names(),
+            cols,
+            rows,
+            ring_bytes,
+            startup_timeout_ms: aibterm_shim::DEFAULT_STARTUP_TIMEOUT_MS,
+            post_exit_grace_ms: aibterm_shim::DEFAULT_POST_EXIT_GRACE_MS,
+        };
+
+        let spawned = ShimClient::spawn_detached(&shim_bin, &cfg)
+            .map_err(|e| anyhow::anyhow!("spawn shim: {e}"))?;
+        let (info, conn) = match ShimClient::attach(&sock_path, nonce, 0) {
+            Ok(v) => v,
+            Err(e) => {
+                // Best-effort cleanup of a newly spawned shim if initial attach fails.
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(spawned.shim_pid as libc::pid_t, libc::SIGTERM);
+                }
+                return Err(anyhow::anyhow!("attach shim: {e}"));
+            }
+        };
+
+        let mut argv = vec![program.to_string()];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+        let shim_meta = ShimMeta {
+            sock_path,
+            shim_pid: spawned.shim_pid,
+            nonce,
+        };
+        Self::from_shim_conn(
+            id,
+            cwd.display().to_string(),
+            argv,
+            env.to_vec(),
+            agent_meta,
+            created_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
+            shim_meta,
+            info,
+            conn,
+            vt_snapshot,
+        )
+    }
+
+    /// Re-adopt a live `aibterm-shim` referenced by a journal `SessionRecord`.
+    pub fn adopt_shim(rec: &crate::journal::SessionRecord) -> anyhow::Result<Self> {
+        let sock_str = rec
+            .shim_sock
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("journal record missing shim_sock"))?;
+        let shim_pid = rec
+            .shim_pid
+            .ok_or_else(|| anyhow::anyhow!("journal record missing shim_pid"))?;
+        let nonce_hex = rec
+            .shim_nonce
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("journal record missing shim_nonce"))?;
+        let nonce = parse_nonce_hex(nonce_hex).map_err(|e| anyhow::anyhow!("shim nonce: {e}"))?;
+        let sock_path = PathBuf::from(sock_str);
+        let (info, conn) = ShimClient::attach(&sock_path, nonce, 0)
+            .map_err(|e| anyhow::anyhow!("attach shim {}: {e}", sock_path.display()))?;
+        let shim_meta = ShimMeta {
+            sock_path,
+            shim_pid,
+            nonce,
+        };
+        Self::from_shim_conn(
+            rec.id,
+            rec.cwd.clone(),
+            rec.argv.clone(),
+            rec.env.clone(),
+            rec.agent_meta.clone(),
+            rec.created_at.clone(),
+            shim_meta,
+            info,
+            conn,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_shim_conn(
+        id: SessionId,
+        cwd_s: String,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        agent_meta: AgentMeta,
+        created_at: String,
+        shim_meta: ShimMeta,
+        info: aibterm_shim::AttachedInfo,
+        conn: ShimConn,
+        vt_snapshot: Option<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
+        let cols = info.cols.max(1);
+        let rows = info.rows.max(1);
+        let reader_conn = conn
+            .try_clone()
+            .map_err(|e| anyhow::anyhow!("clone shim socket: {e}"))?;
+        let shim_alive = Arc::new(AtomicBool::new(info.alive));
+        let screen = Arc::new(Mutex::new(SharedScreen {
+            text: String::new(),
+            styled: StyledScreen::default(),
+            generation: 0,
+            cols,
+            rows,
+            title: format!("session-{id}"),
+            pwd: None,
+            alive: info.alive,
+            last_snapshot: None,
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_visible: true,
+        }));
+        let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(WORKER_QUEUE_CAP);
+        let screen_w = screen.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pty_gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let tx_r = tx.clone();
+        let cancelled_r = cancelled.clone();
+        let pty_gate_r = pty_gate.clone();
+        let alive_r = shim_alive.clone();
+        thread::Builder::new()
+            .name(format!("sess-sr-{id}"))
+            .spawn(move || {
+                let mut reader = reader_conn;
+                loop {
+                    match reader.recv_msg() {
+                        Ok(ShimMsg::Output { data, .. }) => {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            {
+                                let mut in_flight =
+                                    pty_gate_r.0.lock().unwrap_or_else(|e| e.into_inner());
+                                while *in_flight >= MAX_PTY_IN_FLIGHT
+                                    && !cancelled_r.load(Ordering::Relaxed)
+                                {
+                                    in_flight = pty_gate_r
+                                        .1
+                                        .wait(in_flight)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                }
+                                if cancelled_r.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                *in_flight += 1;
+                            }
+                            if tx_r.send(WorkerMsg::PtyData(data)).is_err() {
+                                release_pty_slot(&pty_gate_r);
+                                break;
+                            }
+                        }
+                        Ok(ShimMsg::Exited { .. }) => {
+                            alive_r.store(false, Ordering::Relaxed);
+                            let _ = tx_r.try_send(WorkerMsg::ChildExited);
+                            break;
+                        }
+                        Ok(ShimMsg::Error(e)) => {
+                            tracing::warn!(session_id = %id, error = %e, "shim error");
+                        }
+                        Ok(ShimMsg::Attached { .. }) => {}
+                        Err(_) => {
+                            if !cancelled_r.load(Ordering::Relaxed) {
+                                alive_r.store(false, Ordering::Relaxed);
+                                let _ = tx_r.try_send(WorkerMsg::ChildExited);
+                            }
+                            break;
+                        }
+                    }
+                }
+            })?;
+
+        let gap_notice = (info.dropped_bytes > 0).then(|| {
+            format!(
+                "\r\n[aibterm: {} bytes of output truncated while daemon was offline]\r\n",
+                info.dropped_bytes
+            )
+            .into_bytes()
+        });
+
+        let cancelled_w = cancelled.clone();
+        let pty_gate_w = pty_gate.clone();
+        let handle = PtyHandle::Shim {
+            conn,
+            alive: shim_alive,
+        };
+        let join = thread::Builder::new()
+            .name(format!("sess-{id}"))
+            .spawn(move || {
+                worker_loop(
+                    handle,
+                    rx,
+                    screen_w,
+                    cols,
+                    rows,
+                    cancelled_w,
+                    pty_gate_w,
+                    vt_snapshot,
+                    gap_notice,
+                )
+            })?;
+
+        Ok(Self {
+            id,
+            cwd: cwd_s,
+            cols,
+            rows,
+            agent_meta,
+            created_at,
+            argv,
+            env,
+            last_checkpoint_gen: 0,
+            restart_timestamps: Vec::new(),
+            shim_meta: Some(shim_meta),
             screen,
             tx,
             cancelled,
@@ -278,6 +649,12 @@ impl Session {
             rows: g.rows,
             agent_meta: self.agent_meta.clone(),
             created_at: self.created_at.clone(),
+            shim_sock: self
+                .shim_meta
+                .as_ref()
+                .map(|m| m.sock_path.display().to_string()),
+            shim_pid: self.shim_meta.as_ref().map(|m| m.shim_pid),
+            shim_nonce: self.shim_meta.as_ref().map(|m| encode_nonce_hex(&m.nonce)),
         }
     }
 
@@ -409,12 +786,92 @@ impl Session {
             g.alive = false;
         }
     }
+
+    /// Detach from a shim-backed session without killing the shim or its child.
+    /// For direct in-process PTYs, behaves like `kill()`.
+    pub fn detach(&mut self) {
+        if self.shim_meta.is_none() {
+            self.kill();
+            return;
+        }
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.pty_gate.1.notify_all();
+        let _ = self.tx.try_send(WorkerMsg::Detach);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.kill();
+        if self.join.is_some() {
+            self.kill();
+        }
     }
+}
+
+fn short_session_stem(id: SessionId) -> String {
+    let hex: String = id
+        .to_string()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(12)
+        .collect();
+    if hex.is_empty() {
+        "sess".into()
+    } else {
+        hex
+    }
+}
+
+fn resolve_shim_bin() -> anyhow::Result<PathBuf> {
+    if let Ok(explicit) = std::env::var("AIBTERM_SHIM_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Ok(p);
+        }
+        anyhow::bail!("AIBTERM_SHIM_BIN points to missing file: {}", p.display());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("aibterm-shim");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+    which::which("aibterm-shim")
+        .map_err(|e| anyhow::anyhow!("aibterm-shim binary not found (build or install it): {e}"))
+}
+
+/// Remove a stale shim socket and lock file ONLY if the `.lock` is unheld.
+pub fn cleanup_stale_shim_files(sock_path: &Path) {
+    let lock_path = sock_path.with_extension("lock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if lock_path.exists() {
+            let Ok(f) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            else {
+                return;
+            };
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                // Held by a live shim; leave untouched.
+                return;
+            }
+            let _ = std::fs::remove_file(sock_path);
+            let _ = std::fs::remove_file(&lock_path);
+            drop(f);
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(sock_path);
+    let _ = std::fs::remove_file(&lock_path);
 }
 
 fn release_pty_slot(pty_gate: &(Mutex<usize>, Condvar)) {
@@ -437,7 +894,7 @@ impl Drop for CancelOnExit {
 
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    mut pty: PtySession,
+    mut pty: PtyHandle,
     rx: Receiver<WorkerMsg>,
     screen: Arc<Mutex<SharedScreen>>,
     cols: u16,
@@ -445,6 +902,7 @@ fn worker_loop(
     cancelled: Arc<AtomicBool>,
     pty_gate: Arc<(Mutex<usize>, Condvar)>,
     vt_snapshot: Option<Vec<u8>>,
+    gap_notice: Option<Vec<u8>>,
 ) {
     let _exit_guard = CancelOnExit {
         cancelled: cancelled.clone(),
@@ -478,10 +936,24 @@ fn worker_loop(
             }
         },
     };
+    if let Some(notice) = gap_notice {
+        vt.feed(&notice);
+        refresh_screen(&mut vt, &screen);
+    }
 
     loop {
         if cancelled.load(Ordering::Relaxed) {
-            let _ = pty.kill();
+            let mut detach = false;
+            while let Ok(pending) = rx.try_recv() {
+                if matches!(pending, WorkerMsg::Detach) {
+                    detach = true;
+                }
+            }
+            if detach {
+                pty.detach();
+                return;
+            }
+            pty.kill();
             if let Ok(mut g) = screen.lock() {
                 g.alive = false;
             }
@@ -489,8 +961,13 @@ fn worker_loop(
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(msg) => {
-                if !handle_msg(msg, &mut pty, &mut vt, &rx, &screen, &cancelled, &pty_gate) {
-                    return;
+                match handle_msg(msg, &mut pty, &mut vt, &rx, &screen, &cancelled, &pty_gate) {
+                    WorkerFlow::Continue => {}
+                    WorkerFlow::Kill => return,
+                    WorkerFlow::Detach => {
+                        pty.detach();
+                        return;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -501,22 +978,28 @@ fn worker_loop(
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                let _ = pty.kill();
+                pty.detach();
                 return;
             }
         }
     }
 }
 
+enum WorkerFlow {
+    Continue,
+    Kill,
+    Detach,
+}
+
 fn handle_msg(
     msg: WorkerMsg,
-    pty: &mut PtySession,
+    pty: &mut PtyHandle,
     vt: &mut VtEmulator,
     rx: &Receiver<WorkerMsg>,
     screen: &Arc<Mutex<SharedScreen>>,
     cancelled: &AtomicBool,
     pty_gate: &(Mutex<usize>, Condvar),
-) -> bool {
+) -> WorkerFlow {
     match msg {
         WorkerMsg::PtyData(data) => {
             release_pty_slot(pty_gate);
@@ -524,11 +1007,8 @@ fn handle_msg(
             let mut deferred = None;
             for _ in 0..64 {
                 if cancelled.load(Ordering::Relaxed) {
-                    let _ = pty.kill();
-                    if let Ok(mut g) = screen.lock() {
-                        g.alive = false;
-                    }
-                    return false;
+                    // Leave final kill/detach decision to worker_loop so Detach is honored.
+                    return WorkerFlow::Continue;
                 }
                 match rx.try_recv() {
                     Ok(WorkerMsg::PtyData(more)) => {
@@ -544,21 +1024,21 @@ fn handle_msg(
             }
             let reply = vt.take_pty_write();
             if !reply.is_empty() {
-                let _ = pty.write_all(&reply);
+                pty.write_all(&reply);
             }
             refresh_screen(vt, screen);
             if let Some(next_msg) = deferred {
                 return handle_msg(next_msg, pty, vt, rx, screen, cancelled, pty_gate);
             }
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::Write(data) => {
             if !vt.is_viewport_active() {
                 vt.scroll_viewport(ScrollAction::Bottom);
                 refresh_screen(vt, screen);
             }
-            let _ = pty.write_all(&data);
-            true
+            pty.write_all(&data);
+            WorkerFlow::Continue
         }
         WorkerMsg::Key(ev) => {
             if ev.action != KeyAction::Release && !vt.is_viewport_active() {
@@ -567,18 +1047,18 @@ fn handle_msg(
             }
             if let Ok(bytes) = vt.encode_key(&ev) {
                 if !bytes.is_empty() {
-                    let _ = pty.write_all(&bytes);
+                    pty.write_all(&bytes);
                 }
             }
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::Mouse(ev) => {
             if let Ok(bytes) = vt.encode_mouse(&ev) {
                 if !bytes.is_empty() {
-                    let _ = pty.write_all(&bytes);
+                    pty.write_all(&bytes);
                 }
             }
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::Paste(text) => {
             if !vt.is_viewport_active() {
@@ -587,16 +1067,16 @@ fn handle_msg(
             }
             let bytes = vt.encode_paste(&text);
             if !bytes.is_empty() {
-                let _ = pty.write_all(&bytes);
+                pty.write_all(&bytes);
             }
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::Focus(focused) => {
             let bytes = vt.encode_focus(focused);
             if !bytes.is_empty() {
-                let _ = pty.write_all(&bytes);
+                pty.write_all(&bytes);
             }
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::Resize {
             cols,
@@ -606,19 +1086,19 @@ fn handle_msg(
         } => {
             let pw = (u32::from(cols) * cell_width_px).min(u32::from(u16::MAX)) as u16;
             let ph = (u32::from(rows) * cell_height_px).min(u32::from(u16::MAX)) as u16;
-            let _ = pty.resize_px(cols, rows, pw, ph);
+            pty.resize_px(cols, rows, pw, ph);
             let _ = vt.resize_px(cols, rows, cell_width_px, cell_height_px);
             let reply = vt.take_pty_write();
             if !reply.is_empty() {
-                let _ = pty.write_all(&reply);
+                pty.write_all(&reply);
             }
             refresh_screen(vt, screen);
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::Scroll(action) => {
             vt.scroll_viewport(action);
             refresh_screen(vt, screen);
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::Snapshot(resp) => {
             let snap = vt.snapshot().ok();
@@ -626,21 +1106,22 @@ fn handle_msg(
                 g.last_snapshot = snap.clone();
             }
             let _ = resp.send(snap);
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::ChildExited => {
             if let Ok(mut g) = screen.lock() {
                 g.alive = false;
             }
-            true
+            WorkerFlow::Continue
         }
         WorkerMsg::Kill => {
-            let _ = pty.kill();
+            pty.kill();
             if let Ok(mut g) = screen.lock() {
                 g.alive = false;
             }
-            false
+            WorkerFlow::Kill
         }
+        WorkerMsg::Detach => WorkerFlow::Detach,
     }
 }
 
