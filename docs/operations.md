@@ -36,11 +36,12 @@ Protect this directory and backups as private data. Terminal output, shell argum
 - **Lost the window.** Leave the daemon running. Reopen `aibterm gui` or `aibterm tui`. Use `aibterm session list` to locate the original shell.
 - **Daemon restarted.** The journal relaunches sessions with their IDs and reconstructs the layout. The new programs have new process state. Check for interrupted work before repeating a command.
 - **Need an earlier screen.** List checkpoints, then use `aibterm checkpoint restore CHECKPOINT_ID`. Inspect the new session ID. Screen replay does not rerun the commands shown. A recorded Git reference does not roll back files. Harness resume depends on the installed agent.
-- **Investigating a bad journal.** Preserve the data directory with the daemon stopped before trying `aibtermd --no-restore`. Starting empty and shutting down can replace the journal. Use a separate `AIBTERM_HOME` for experiments.
+- **Investigating a bad journal.** On normal startup, the daemon moves a malformed or unsupported journal to `sessions.json.rejected-<uuid>` and starts empty unless it can recover current-schema sessions by dropping only the invalid layout. If it cannot read or move the original, it disables journal writes to protect that copy. If only some processes fail to start, their records remain in the journal for another attempt on the next restart. Check `journal_error` for the cause. The warning remains for that daemon run even after successful saves.
+- **Recovering manually.** Preserve the data directory with the daemon stopped before trying `aibtermd --no-restore`. Starting empty and shutting down can replace the journal. Use a separate `AIBTERM_HOME` for experiments.
 
 ## Planned maintenance
 
-1. List sessions, save editor buffers and allow active jobs to finish. Create a labeled checkpoint for each important session. Checkpoint retention can remove older snapshots.
+1. List sessions, save editor buffers and allow active jobs to finish. Create a labeled checkpoint for each important session. Background retention preserves manual snapshots. Explicit `aibterm checkpoint gc` can remove them.
 2. Inspect `aibterm daemon service status`. Use a single launch method so a service and a manually launched daemon do not compete for the socket.
 3. For a manual instance, run `aibterm daemon stop` and read the confirmation. This ends running processes. Copy persistent data to a private backup location while the daemon is stopped. Exclude runtime sockets and lock files.
 4. Upgrade the binaries, start the daemon and check `aibterm health --json`. Verify the expected sessions and layout. If restoring a backup, inspect the saved launch commands first.

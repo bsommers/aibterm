@@ -13,7 +13,9 @@ aibterm checkpoint gc --keep 20 [--max-age-secs 86400]
 
 A checkpoint is stored atomically (`0o600`) with `schema_version`, VT snapshot, screen text, cwd/argv, allowlisted env (secrets and unknown vars excluded), size, `AgentMeta`, and best-effort `git_ref` (`HEAD`, branch, dirty flag). `list` skips corrupt files and unsupported schema versions with a warning; `load` validates `schema_version`. Restore replays the VT snapshot via `VtEmulator::restore_snapshot` (resizing if needed), resolves per-harness resume flags off-lock (`claude`, `opencode`, `cursor-agent` probe `--help` before injecting `--resume`/`--continue` and warn on fallback; `shell` is cwd-only), and adds the session to the active layout.
 
-`aibtermd` automatically checkpoints changed sessions periodically (`--autocheckpoint-secs`, default `300`, `0` disables), before harness restart, and on graceful shutdown, then runs retention GC (`--autocheckpoint-keep`, default `20`).
+`aibtermd` automatically checkpoints changed sessions periodically (`--autocheckpoint-secs`, default `300`, `0` disables), before harness restart, and on graceful shutdown, then runs retention GC (`--autocheckpoint-keep`, default `20`). Background cleanup counts only snapshots the daemon marked automatic. It preserves manual checkpoints even if you label one `auto`. Older snapshots without an origin field also remain until explicit cleanup.
+
+Running `aibterm checkpoint gc` yourself applies the count and age limits to **all supported checkpoints**, including manual ones. It can also remove malformed JSON. Both cleanup modes leave unsupported schema versions alone.
 
 TUI: `Ctrl-b` then `c` checkpoints the focused session. GUI: right-click → Checkpoint.
 

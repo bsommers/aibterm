@@ -38,7 +38,8 @@ pub enum LayoutNode {
     },
     Split {
         dir: SplitDir,
-        /// Ratio for the first child (0.0–1.0). Second takes the remainder.
+        /// Fraction for the first child, strictly between zero and one.
+        #[serde(deserialize_with = "deserialize_ratio")]
         ratio: f32,
         children: Box<(LayoutNode, LayoutNode)>,
     },
@@ -46,6 +47,49 @@ pub enum LayoutNode {
         panes: Vec<LayoutNode>,
         active: usize,
     },
+}
+
+// Each split or stack costs two JSON levels. Leave headroom under serde_json's
+// 128-level limit for requests, responses and journal envelopes.
+const MAX_LAYOUT_DEPTH: usize = 32;
+
+fn valid_ratio(ratio: f32) -> bool {
+    ratio > 0.0 && ratio < 1.0
+}
+
+fn deserialize_ratio<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let ratio = f32::deserialize(d)?;
+    if !valid_ratio(ratio) {
+        return Err(serde::de::Error::custom(
+            "split ratio must be strictly between 0 and 1",
+        ));
+    }
+    Ok(ratio)
+}
+
+impl LayoutNode {
+    fn validate(&self, depth: usize) -> crate::AibResult<()> {
+        if depth > MAX_LAYOUT_DEPTH {
+            return Err(crate::AibError::msg(format!(
+                "layout exceeds maximum depth {MAX_LAYOUT_DEPTH}"
+            )));
+        }
+        match self {
+            Self::Pane { .. } => Ok(()),
+            Self::Split {
+                ratio, children, ..
+            } => {
+                if !valid_ratio(*ratio) {
+                    return Err(crate::AibError::msg(
+                        "split ratio must be strictly between 0 and 1",
+                    ));
+                }
+                children.0.validate(depth + 1)?;
+                children.1.validate(depth + 1)
+            }
+            Self::Stack { panes, .. } => panes.iter().try_for_each(|p| p.validate(depth + 1)),
+        }
+    }
 }
 
 impl Default for LayoutNode {
@@ -62,6 +106,11 @@ pub struct LayoutSpec {
 }
 
 impl LayoutSpec {
+    /// Check geometry before installing a layout or persisting it in the journal.
+    pub fn validate(&self) -> crate::AibResult<()> {
+        self.root.validate(0)
+    }
+
     pub fn single_pane(session_id: SessionId) -> Self {
         Self {
             name: None,
@@ -81,7 +130,8 @@ impl LayoutSpec {
 
     /// Add a session to the layout, preserving existing splits or stacked tabs.
     pub fn add_session(&mut self, id: SessionId) {
-        if self.session_ids().is_empty() {
+        let mut ids = self.session_ids();
+        if ids.is_empty() {
             *self = Self::single_pane(id);
             return;
         }
@@ -94,6 +144,13 @@ impl LayoutSpec {
                 *active = panes.len() - 1;
             }
             _ => {
+                // A new enclosing stack would push a full-depth tree over the limit.
+                if self.root.validate(1).is_err() {
+                    ids.push(id);
+                    *self = auto_layout(AutoLayoutMode::Stack, &ids);
+                    self.focus_session(id);
+                    return;
+                }
                 let prev = std::mem::take(&mut self.root);
                 self.root = LayoutNode::Stack {
                     panes: vec![prev, new_pane],
@@ -106,7 +163,7 @@ impl LayoutSpec {
 
     /// Split the pane owning `target` along `dir`, placing `new_id` in the new sibling pane.
     pub fn split_session(&mut self, target: SessionId, dir: SplitDir, new_id: SessionId) -> bool {
-        if split_node(&mut self.root, target, dir, new_id) {
+        if split_node(&mut self.root, target, dir, new_id, 0) {
             self.focused = Some(new_id);
             true
         } else {
@@ -158,7 +215,16 @@ fn replace_in_node(node: &mut LayoutNode, old: SessionId, new: SessionId) -> boo
     }
 }
 
-fn split_node(node: &mut LayoutNode, target: SessionId, dir: SplitDir, new_id: SessionId) -> bool {
+fn split_node(
+    node: &mut LayoutNode,
+    target: SessionId,
+    dir: SplitDir,
+    new_id: SessionId,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return false;
+    }
     match node {
         LayoutNode::Pane { session_id } if *session_id == Some(target) => {
             *node = LayoutNode::Split {
@@ -177,12 +243,12 @@ fn split_node(node: &mut LayoutNode, target: SessionId, dir: SplitDir, new_id: S
         }
         LayoutNode::Pane { .. } => false,
         LayoutNode::Split { children, .. } => {
-            split_node(&mut children.0, target, dir, new_id)
-                || split_node(&mut children.1, target, dir, new_id)
+            split_node(&mut children.0, target, dir, new_id, depth + 1)
+                || split_node(&mut children.1, target, dir, new_id, depth + 1)
         }
         LayoutNode::Stack { panes, active } => {
             for (idx, pane) in panes.iter_mut().enumerate() {
-                if split_node(pane, target, dir, new_id) {
+                if split_node(pane, target, dir, new_id, depth + 1) {
                     *active = idx;
                     return true;
                 }
@@ -369,6 +435,51 @@ fn grid_tree(sessions: &[SessionId]) -> LayoutNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn roundtrip(layout: &LayoutSpec) -> LayoutSpec {
+        serde_json::from_slice(&serde_json::to_vec(layout).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn any_accepted_layout_can_be_saved_and_loaded() {
+        let pane = r#"{"type":"pane","session_id":null}"#;
+        for ratio in ["1e39", "-1e39", "-0.5", "0", "1", "1.1", "1e-50", "0.5"] {
+            let json = format!(
+                r#"{{"name":null,"focused":null,"root":{{"type":"split","dir":"vertical","ratio":{ratio},"children":[{pane},{pane}]}}}}"#
+            );
+            let decoded = serde_json::from_str::<LayoutSpec>(&json);
+            assert_eq!(decoded.is_ok(), ratio == "0.5", "{ratio}");
+            if let Ok(accepted) = decoded {
+                assert_eq!(roundtrip(&accepted), accepted);
+            }
+        }
+    }
+
+    #[test]
+    fn repeatedly_splitting_the_newest_pane_stays_loadable() {
+        let mut last = SessionId::new();
+        let mut layout = LayoutSpec::single_pane(last);
+        for depth in 0..70 {
+            let id = SessionId::new();
+            let before = layout.clone();
+            if layout.split_session(last, SplitDir::Vertical, id) {
+                assert!(depth < MAX_LAYOUT_DEPTH);
+                last = id;
+            } else {
+                assert!(depth >= MAX_LAYOUT_DEPTH);
+                assert_eq!(layout, before);
+            }
+        }
+        assert_eq!(roundtrip(&layout), layout);
+        let mut ids = layout.session_ids();
+        let extra = SessionId::new();
+        ids.push(extra);
+        layout.add_session(extra);
+        layout.validate().unwrap();
+        assert_eq!(layout.session_ids(), ids);
+        assert_eq!(layout.focused, Some(extra));
+        assert_eq!(roundtrip(&layout), layout);
+    }
 
     #[test]
     fn layout_mode_parse_rejects_unknown() {

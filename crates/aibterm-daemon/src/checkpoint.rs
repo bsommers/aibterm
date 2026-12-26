@@ -12,8 +12,19 @@ use std::process::Command as ProcessCommand;
 
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointOrigin {
+    // Legacy records have no reliable provenance. Labels are user-controlled.
+    #[default]
+    Manual,
+    Automatic,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRecord {
+    #[serde(default)]
+    pub origin: CheckpointOrigin,
     #[serde(default = "schema_v1")]
     pub schema_version: u32,
     pub info: CheckpointInfo,
@@ -49,6 +60,7 @@ impl CheckpointStore {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
+        origin: CheckpointOrigin,
         session_id: SessionId,
         label: String,
         agent_meta: AgentMeta,
@@ -72,7 +84,8 @@ impl CheckpointStore {
         };
         let scrubbed_env = scrub_env(env);
         let rec = CheckpointRecord {
-            schema_version: 1,
+            origin,
+            schema_version: SUPPORTED_SCHEMA_VERSION,
             info: info.clone(),
             cwd,
             argv,
@@ -143,12 +156,27 @@ impl CheckpointStore {
         Ok(rec)
     }
 
-    /// Garbage-collect corrupt, unsupported-schema, over-quota, and expired checkpoints.
+    /// Background retention applies only to checkpoints the daemon marked automatic.
+    pub fn gc_automatic(&self, keep: usize) -> anyhow::Result<CheckpointGcResult> {
+        self.gc_inner(keep, None, true)
+    }
+
+    /// Explicit GC applies quotas to all supported checkpoints.
     pub fn gc(
         &self,
         max_per_session: usize,
         max_age_secs: Option<u64>,
     ) -> anyhow::Result<CheckpointGcResult> {
+        self.gc_inner(max_per_session, max_age_secs, false)
+    }
+
+    fn gc_inner(
+        &self,
+        max_per_session: usize,
+        max_age_secs: Option<u64>,
+        automatic_only: bool,
+    ) -> anyhow::Result<CheckpointGcResult> {
+        let mut kept = 0usize;
         let mut by_session: HashMap<SessionId, Vec<(CheckpointInfo, PathBuf)>> = HashMap::new();
         let mut corrupt_removed = 0usize;
         let now = Utc::now();
@@ -159,25 +187,40 @@ impl CheckpointStore {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let parsed = fs::read(&path)
-                .map_err(anyhow::Error::from)
-                .and_then(|d| serde_json::from_slice::<CheckpointRecord>(&d).map_err(Into::into));
-            match parsed {
-                Ok(rec) if rec.schema_version == SUPPORTED_SCHEMA_VERSION => {
+            let data = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::warn!("skipping unreadable checkpoint {}: {e}", path.display());
+                    kept += 1;
+                    continue;
+                }
+            };
+            match serde_json::from_slice::<CheckpointRecord>(&data) {
+                Ok(rec)
+                    if rec.schema_version == SUPPORTED_SCHEMA_VERSION
+                        && (!automatic_only || rec.origin == CheckpointOrigin::Automatic) =>
+                {
                     by_session
                         .entry(rec.info.session_id)
                         .or_default()
                         .push((rec.info, path));
                 }
-                _ => {
+                // A future schema may not even deserialize as CheckpointRecord.
+                // Only explicit GC may remove syntactically broken JSON.
+                Err(_)
+                    if !automatic_only
+                        && serde_json::from_slice::<serde::de::IgnoredAny>(&data).is_err() =>
+                {
                     if fs::remove_file(&path).is_ok() {
                         corrupt_removed += 1;
+                    } else {
+                        kept += 1;
                     }
                 }
+                _ => kept += 1,
             }
         }
 
-        let mut kept = 0usize;
         let mut removed = 0usize;
 
         for (_sid, mut items) in by_session {
@@ -185,13 +228,14 @@ impl CheckpointStore {
             for (idx, (info, path)) in items.into_iter().enumerate() {
                 let over_count = max_per_session > 0 && idx >= max_per_session;
                 let too_old = max_age_secs
+                    .and_then(|secs| i64::try_from(secs).ok())
                     .and_then(|max_s| {
                         DateTime::parse_from_rfc3339(&info.created_at)
                             .ok()
                             .map(|dt| {
                                 now.signed_duration_since(dt.with_timezone(&Utc))
                                     .num_seconds()
-                                    > max_s as i64
+                                    > max_s
                             })
                     })
                     .unwrap_or(false);
@@ -332,6 +376,7 @@ mod tests {
         let sid = SessionId::new();
         let info = store
             .create(
+                CheckpointOrigin::Manual,
                 sid,
                 "v1".into(),
                 AgentMeta::default(),
@@ -348,6 +393,7 @@ mod tests {
         let make_bad = |ver: u32| -> CheckpointId {
             let id = CheckpointId::new();
             let rec = CheckpointRecord {
+                origin: CheckpointOrigin::Manual,
                 schema_version: ver,
                 info: CheckpointInfo {
                     id,
@@ -392,6 +438,15 @@ mod tests {
         let listed = store.list(None).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, info.id);
+
+        let result = store.gc(1, None).unwrap();
+        assert_eq!(
+            (result.kept, result.removed, result.corrupt_removed),
+            (3, 0, 1)
+        );
+        for id in [v0, v2] {
+            assert!(dir.path().join(format!("{id}.json")).exists());
+        }
     }
 
     #[test]
@@ -410,6 +465,7 @@ mod tests {
 
         let info1 = store
             .create(
+                CheckpointOrigin::Manual,
                 sid1,
                 "snap-one".into(),
                 meta1.clone(),
@@ -425,6 +481,7 @@ mod tests {
 
         let info2 = store
             .create(
+                CheckpointOrigin::Manual,
                 sid2,
                 "snap-two".into(),
                 AgentMeta::default(),
@@ -483,12 +540,13 @@ mod tests {
         for i in 0..3 {
             let id = CheckpointId::new();
             let rec = CheckpointRecord {
+                origin: CheckpointOrigin::Manual,
                 schema_version: SUPPORTED_SCHEMA_VERSION,
                 info: CheckpointInfo {
                     id,
                     session_id: sid,
                     label: format!("c{i}"),
-                    created_at: format!("2026-12-0{}T00:00:00Z", i + 1),
+                    created_at: (Utc::now() - chrono::Duration::days(3 - i)).to_rfc3339(),
                     agent_meta: AgentMeta::default(),
                     git_ref: None,
                 },
@@ -509,6 +567,7 @@ mod tests {
         // Very old checkpoint that fails max_age_secs even within keep quota
         let old_id = CheckpointId::new();
         let old_rec = CheckpointRecord {
+            origin: CheckpointOrigin::Manual,
             schema_version: SUPPORTED_SCHEMA_VERSION,
             info: CheckpointInfo {
                 id: old_id,
@@ -542,6 +601,66 @@ mod tests {
         assert_eq!(left.len(), 2);
         assert_eq!(left[0].label, "c2");
         assert_eq!(left[1].label, "c1");
+    }
+
+    #[test]
+    fn automatic_gc_protects_manual_legacy_and_unknown_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new_in(dir.path().to_owned()).unwrap();
+        let sid = SessionId::new();
+        let save = |origin, day| {
+            let info = store
+                .create(
+                    origin,
+                    sid,
+                    "auto".into(),
+                    AgentMeta::default(),
+                    dir.path().display().to_string(),
+                    vec![],
+                    vec![],
+                    80,
+                    24,
+                    String::new(),
+                    vec![],
+                )
+                .unwrap();
+            let mut rec = store.load(info.id).unwrap();
+            rec.info.created_at = format!("2020-01-0{day}T00:00:00Z");
+            let path = dir.path().join(format!("{}.json", info.id));
+            fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+            path
+        };
+        let oldest = save(CheckpointOrigin::Automatic, 1);
+        let newest = save(CheckpointOrigin::Automatic, 2);
+        let manual = save(CheckpointOrigin::Manual, 3);
+        let legacy = save(CheckpointOrigin::Manual, 4);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&legacy).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("origin");
+        fs::write(&legacy, serde_json::to_vec(&json).unwrap()).unwrap();
+        let future = dir.path().join("future.json");
+        let nested = format!("{}true{}", "[".repeat(256), "]".repeat(256));
+        fs::write(
+            &future,
+            format!(r#"{{"schema_version":99,"different":{nested}}}"#),
+        )
+        .unwrap();
+        let corrupt = dir.path().join("bad.json");
+        fs::write(&corrupt, b"{").unwrap();
+
+        let result = store.gc_automatic(1).unwrap();
+        assert_eq!(
+            (result.kept, result.removed, result.corrupt_removed),
+            (5, 1, 0)
+        );
+        assert!(!oldest.exists());
+        assert!(newest.exists() && manual.exists() && legacy.exists() && corrupt.exists());
+        let result = store.gc(0, Some(u64::MAX)).unwrap();
+        assert_eq!(
+            (result.kept, result.removed, result.corrupt_removed),
+            (4, 0, 1)
+        );
+        assert!(future.exists());
     }
 
     #[test]

@@ -1,5 +1,7 @@
-use crate::checkpoint::{base64_decode, CheckpointStore};
-use crate::journal::{JournalStore, SessionJournal, JOURNAL_SCHEMA_VERSION};
+use crate::checkpoint::{base64_decode, CheckpointOrigin, CheckpointStore};
+use crate::journal::{
+    JournalLoad, JournalStore, SessionJournal, SessionRecord, JOURNAL_SCHEMA_VERSION,
+};
 use crate::mailbox::Mailbox;
 use crate::server::AuthScope;
 use crate::session::{Session, SpawnSpec};
@@ -22,6 +24,10 @@ pub struct DaemonState {
     pub journal_seq: u64,
     pub journal_write_lock: Arc<Mutex<u64>>,
     pub last_journal_error: Option<String>,
+    // A successful write does not mean startup recovery succeeded.
+    journal_startup_error: Option<String>,
+    journal_writes_blocked: bool,
+    unrestored_sessions: Vec<SessionRecord>,
     pub restored_sessions: usize,
     pub harnesses: Registry,
     pub started: Instant,
@@ -60,6 +66,9 @@ impl DaemonState {
             journal_seq: 0,
             journal_write_lock: Arc::new(Mutex::new(0)),
             last_journal_error: None,
+            journal_startup_error: None,
+            journal_writes_blocked: false,
+            unrestored_sessions: Vec::new(),
             restored_sessions: 0,
             harnesses: Registry::new(),
             started: Instant::now(),
@@ -132,7 +141,17 @@ pub async fn autocheckpoint_one(
     let info = run_blocking(move || {
         checkpoints
             .create(
-                session_id, label_s, agent_meta, cwd, argv, env, cols, rows, text, snap,
+                CheckpointOrigin::Automatic,
+                session_id,
+                label_s,
+                agent_meta,
+                cwd,
+                argv,
+                env,
+                cols,
+                rows,
+                text,
+                snap,
             )
             .map_err(|e| AibError::msg(e.to_string()))
     })
@@ -173,7 +192,7 @@ pub async fn autocheckpoint_changed_sessions(
     if count > 0 && keep > 0 {
         let _ = run_blocking(move || {
             checkpoints
-                .gc(keep, None)
+                .gc_automatic(keep)
                 .map_err(|e| AibError::msg(e.to_string()))
         })
         .await;
@@ -327,6 +346,9 @@ where
 pub async fn persist_journal(state: &Arc<Mutex<DaemonState>>) {
     let (seq, journal, store, write_lock) = {
         let mut st = state.lock().await;
+        if st.journal_writes_blocked {
+            return;
+        }
         st.journal_seq = st.journal_seq.wrapping_add(1);
         let seq = st.journal_seq;
         let mut sessions: Vec<_> = st
@@ -334,6 +356,13 @@ pub async fn persist_journal(state: &Arc<Mutex<DaemonState>>) {
             .values()
             .map(|s| s.to_journal_record())
             .collect();
+        // Retry failed spawns on next startup, without exposing ghost sessions in the UI.
+        sessions.extend(
+            st.unrestored_sessions
+                .iter()
+                .filter(|rec| !st.sessions.contains_key(&rec.id))
+                .cloned(),
+        );
         sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         let journal = SessionJournal {
             schema_version: JOURNAL_SCHEMA_VERSION,
@@ -377,17 +406,27 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
     let store = state.lock().await.journal.clone();
     let loaded =
         match run_blocking(move || store.load().map_err(|e| AibError::msg(e.to_string()))).await {
-            Ok(Some(j)) => j,
-            Ok(None) => return 0,
+            Ok(JournalLoad::Restored(j)) => j,
+            Ok(JournalLoad::Missing) => return 0,
+            Ok(JournalLoad::Quarantined(reason, recovered)) => {
+                tracing::warn!(%reason, "rejected sessions journal");
+                state.lock().await.journal_startup_error = Some(reason);
+                let Some(journal) = recovered else { return 0 };
+                journal
+            }
             Err(e) => {
-                tracing::warn!(error = %e, "could not load sessions journal");
-                state.lock().await.last_journal_error = Some(e.to_string());
+                // Unreadable or unable to quarantine. Even the shutdown flush must
+                // leave the only copy alone.
+                tracing::warn!(error = %e, "could not load sessions journal, writes disabled");
+                let mut st = state.lock().await;
+                st.journal_writes_blocked = true;
+                st.journal_startup_error = Some(format!("journal writes disabled: {e}"));
                 return 0;
             }
         };
 
     let mut restored = Vec::new();
-    let mut any_failed = false;
+    let mut failed = Vec::new();
 
     for rec in loaded.sessions {
         let dir = if let Some(ref pwd) = rec.pwd {
@@ -415,6 +454,7 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
             data_dir()
         };
 
+        let original = rec.clone();
         let argv = if rec.argv.is_empty() {
             vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
         } else {
@@ -447,7 +487,7 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         {
             Ok(sess) => restored.push((id, sess)),
             Err(e) => {
-                any_failed = true;
+                failed.push(original);
                 tracing::warn!(session_id = %id, error = %e, "failed to restore session from journal");
             }
         }
@@ -460,6 +500,10 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
             st.sessions.insert(id, sess);
         }
         let mut layout = loaded.layout;
+        if let Err(error) = layout.validate() {
+            tracing::warn!(%error, "rebuilding invalid journal layout from restored sessions");
+            layout = LayoutSpec::default();
+        }
         let live_ids: HashSet<SessionId> = st.sessions.keys().copied().collect();
         for id in layout.session_ids() {
             if !live_ids.contains(&id) {
@@ -480,10 +524,13 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         }
         st.layout = layout;
         st.restored_sessions = restored_count;
-    }
-
-    if any_failed {
-        persist_journal(state).await;
+        if !failed.is_empty() {
+            st.journal_startup_error = Some(format!(
+                "{} session(s) failed to restore, retained for next startup",
+                failed.len()
+            ));
+            st.unrestored_sessions = failed;
+        }
     }
     restored_count
 }
@@ -512,7 +559,11 @@ async fn dispatch_inner(
             let connections_active = st
                 .max_connections
                 .saturating_sub(st.conns.available_permits());
-            let journal_ok = st.last_journal_error.is_none();
+            let journal_error = st
+                .last_journal_error
+                .clone()
+                .or_else(|| st.journal_startup_error.clone());
+            let journal_ok = journal_error.is_none();
             CommandResult::DaemonHealth(DaemonHealth {
                 healthy: journal_ok,
                 version: VERSION.to_string(),
@@ -529,7 +580,7 @@ async fn dispatch_inner(
                 connections_limit: st.max_connections,
                 journal_path: st.journal.path().display().to_string(),
                 journal_ok,
-                journal_error: st.last_journal_error.clone(),
+                journal_error,
                 log_file: st.log_file.clone(),
             })
         }
@@ -770,6 +821,7 @@ async fn dispatch_inner(
             CommandResult::Empty
         }
         Command::LayoutApply { layout } => {
+            layout.validate()?;
             state.lock().await.layout = layout.clone();
             persist_journal(state).await;
             CommandResult::Layout(layout)
@@ -806,6 +858,7 @@ async fn dispatch_inner(
                     .map_err(|e| AibError::msg(e.to_string()))
             })
             .await?;
+            layout.validate()?;
             state.lock().await.layout = layout.clone();
             persist_journal(state).await;
             CommandResult::Layout(layout)
@@ -880,6 +933,7 @@ async fn dispatch_inner(
             let info = run_blocking(move || {
                 checkpoints
                     .create(
+                        CheckpointOrigin::Manual,
                         session_id,
                         label,
                         merged_meta,
