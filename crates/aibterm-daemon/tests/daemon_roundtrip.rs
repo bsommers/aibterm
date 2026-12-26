@@ -270,7 +270,7 @@ async fn vim_escape_and_exit() {
     client
         .call(Command::SessionWrite {
             id,
-            data: "vim -Nu NONE\r".into(),
+            data: "vim -Nu NONE -i NONE\r".into(),
         })
         .await
         .unwrap();
@@ -1620,4 +1620,83 @@ async fn child_shell_drops_launching_hook_identity_but_keeps_config() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     client.call(Command::SessionKill { id }).await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_layouts_leave_journal_intact_and_legacy_sessions_recover_on_restart() {
+    for invalid_ratio in [false, true] {
+        restore_legacy_layout(invalid_ratio).await;
+    }
+}
+
+async fn restore_legacy_layout(invalid_ratio: bool) {
+    let mut guard = start_daemon();
+    let mut client = connect(&guard).await;
+    let id = new_shell(&mut client).await;
+    let home = guard._home.path();
+    let journal_path = home.join("sessions.json");
+    let original = std::fs::read(&journal_path).unwrap();
+    let mut deep = LayoutSpec::single_pane(id);
+    for _ in 0..33 {
+        deep.root = LayoutNode::Stack {
+            panes: vec![deep.root],
+            active: 0,
+        };
+    }
+    let result = client
+        .call(Command::LayoutApply {
+            layout: deep.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, CommandResult::Error { message } if message.contains("depth")));
+
+    let path = home.join("layouts/invalid.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for bytes in [
+        serde_json::to_vec(&deep).unwrap(),
+        br#"{"root":{"type":"split","dir":"vertical","ratio":1e39,"children":[{"type":"pane"},{"type":"pane"}]}}"#.to_vec(),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        let result = client
+            .call(Command::LayoutLoad {
+                name: "invalid".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(result, CommandResult::Error { .. }));
+    }
+    assert_eq!(std::fs::read(&journal_path).unwrap(), original);
+    assert!(matches!(client.call(Command::LayoutGet).await.unwrap(),
+        CommandResult::Layout(l) if l == LayoutSpec::single_pane(id)));
+    drop(client);
+    guard.child.kill().unwrap();
+    guard.child.wait().unwrap();
+
+    // Simulate a journal written before the daemon imposed a depth limit.
+    let mut journal: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    journal["layout"] = if invalid_ratio {
+        let pane = serde_json::json!({"type":"pane","session_id":id});
+        serde_json::json!({"root":{"type":"split","dir":"vertical","ratio":0.0,
+            "children":[pane,{"type":"pane","session_id":null}]}})
+    } else {
+        serde_json::to_value(deep).unwrap()
+    };
+    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    guard.child = ProcessCommand::new(env!("CARGO_BIN_EXE_aibtermd"))
+        .env("AIBTERM_HOME", home)
+        .env("AIBTERM_SOCK", &guard.sock)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut restarted = Client::connect_retry(opts(&guard), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(matches!(restarted.call(Command::LayoutGet).await.unwrap(),
+        CommandResult::Layout(l) if l == LayoutSpec::single_pane(id)));
+    assert!(
+        matches!(restarted.call(Command::SessionList).await.unwrap(),
+        CommandResult::SessionList { sessions } if sessions.len() == 1 && sessions[0].id == id)
+    );
 }

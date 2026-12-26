@@ -41,6 +41,12 @@ pub struct SessionJournal {
     pub layout: LayoutSpec,
 }
 
+pub enum JournalLoad {
+    Missing,
+    Restored(SessionJournal),
+    Quarantined(String, Option<SessionJournal>),
+}
+
 #[derive(Clone)]
 pub struct JournalStore {
     path: PathBuf,
@@ -76,33 +82,41 @@ impl JournalStore {
         Ok(())
     }
 
-    pub fn load(&self) -> anyhow::Result<Option<SessionJournal>> {
+    pub fn load(&self) -> anyhow::Result<JournalLoad> {
         let data = match fs::read(&self.path) {
             Ok(d) => d,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(JournalLoad::Missing),
             Err(e) => return Err(e.into()),
         };
-        let journal: SessionJournal = match serde_json::from_slice(&data) {
-            Ok(j) => j,
-            Err(e) => {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    error = %e,
-                    "ignoring corrupt sessions journal"
-                );
-                return Ok(None);
+        let reason = match serde_json::from_slice::<SessionJournal>(&data) {
+            Ok(j) if j.schema_version == JOURNAL_SCHEMA_VERSION => {
+                return Ok(JournalLoad::Restored(j));
             }
+            Ok(j) => format!("unsupported journal schema version {}", j.schema_version),
+            Err(e) => format!(
+                "invalid sessions journal at line {}, column {}",
+                e.line(),
+                e.column()
+            ),
         };
-        if journal.schema_version != JOURNAL_SCHEMA_VERSION {
-            tracing::warn!(
-                path = %self.path.display(),
-                schema_version = journal.schema_version,
-                expected = JOURNAL_SCHEMA_VERSION,
-                "ignoring sessions journal with unsupported schema_version"
-            );
-            return Ok(None);
-        }
-        Ok(Some(journal))
+        // Older layouts could contain ratios that are no longer valid. Salvage
+        // session records only if the rest of the current-schema file decodes.
+        let recovered = serde_json::from_slice::<serde_json::Value>(&data)
+            .ok()
+            .and_then(|mut value| {
+                value.as_object_mut()?.remove("layout")?;
+                serde_json::from_value::<SessionJournal>(value).ok()
+            })
+            .filter(|j| j.schema_version == JOURNAL_SCHEMA_VERSION);
+        // Preserve the original bytes, including fields this version cannot decode.
+        let backup = self
+            .path
+            .with_extension(format!("json.rejected-{}", uuid::Uuid::new_v4()));
+        fs::rename(&self.path, &backup)?;
+        Ok(JournalLoad::Quarantined(
+            format!("{reason}, preserved at {}", backup.display()),
+            recovered,
+        ))
     }
 }
 
@@ -167,7 +181,9 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        let loaded = store.load().unwrap().expect("journal should load");
+        let JournalLoad::Restored(loaded) = store.load().unwrap() else {
+            panic!("journal should load");
+        };
         assert_eq!(loaded.schema_version, JOURNAL_SCHEMA_VERSION);
         assert_eq!(loaded.sessions.len(), 2);
         assert_eq!(loaded.sessions[0].id, id1);
@@ -193,23 +209,28 @@ mod tests {
     }
 
     #[test]
-    fn missing_corrupt_and_bad_schema_return_none() {
+    fn unusable_journal_is_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
         let store = JournalStore::new_in(path.clone());
+        assert!(matches!(store.load().unwrap(), JournalLoad::Missing));
 
-        assert!(store.load().unwrap().is_none());
-
-        fs::write(&path, b"{not json").unwrap();
-        assert!(store.load().unwrap().is_none());
-
-        let bad = SessionJournal {
-            schema_version: 99,
-            saved_at: Utc::now().to_rfc3339(),
-            sessions: vec![],
-            layout: LayoutSpec::default(),
-        };
-        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
-        assert!(store.load().unwrap().is_none());
+        let inputs = ["{not json", r#"{"schema_version":99,"saved_at":"x"}"#];
+        for input in inputs {
+            fs::write(&path, input).unwrap();
+            assert!(matches!(
+                store.load().unwrap(),
+                JournalLoad::Quarantined(_, None)
+            ));
+            assert!(!path.exists());
+        }
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(backups.len(), inputs.len());
+        for input in inputs {
+            assert!(backups.iter().any(|bytes| bytes == input));
+        }
     }
 }

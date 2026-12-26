@@ -33,3 +33,7 @@ aibterm layout load default
 ## GUI
 
 Drag session chips to reorder (`UiAction::DragSession`). Layout menu applies auto modes and save.
+
+## Layout limits
+
+Split ratios must be greater than zero and less than one. Layouts can nest up to 32 levels below the root. The daemon rejects deeper layouts on apply or load and leaves the current layout in place. If a journal contains a decodable layout over this limit, the daemon rebuilds the layout from the sessions it successfully restores.
