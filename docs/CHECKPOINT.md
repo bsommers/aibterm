@@ -1,9 +1,9 @@
 ---
-status: COMPLETE — Milestone 5 done (Phase 3 & Phase 4 shipped; Phase 5 shim pending ADR)
-next: `./scripts/verify.sh --quick`
+status: COMPLETE — Milestone 5 done; ADR 002 drafted (Phase 5 shim Proposed)
+next: `./scripts/ci-local.sh`
 ---
-# Checkpoint — aibterm Milestones 1–5 complete (Phase 5 shim pending ADR) — 2026-12-23
-**Status:** COMPLETE — Milestone 5 done (Phase 3 & Phase 4 shipped; Phase 5 shim pending ADR)
+# Checkpoint — aibterm Milestones 1–5 complete (ADR 002 drafted) — 2026-12-26
+**Status:** COMPLETE — Milestone 5 done; ADR 002 drafted (Phase 5 shim Proposed)
 
 ## Done (with evidence)
 - **Milestone 5 (Phase 3 — Real Checkpoint/Restore & Phase 4 — Multi-Agent)** implemented and verified on `main`:
@@ -53,8 +53,8 @@ next: `./scripts/verify.sh --quick`
 
 ## Next steps (exact commands, in order)
 1. `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release ./scripts/verify.sh --quick` → expect `PASS 5/5`.
-2. Draft an ADR amending "daemon owns PTYs" before starting **Phase 5 (`aibterm-shim`)** live PTY survival across `kill -9`.
+2. Review and approve [ADR 002](adr/002-pty-shim-ownership.md) (Proposed) before starting **Phase 5 (`aibterm-shim`)** live PTY survival across `kill -9`.
 3. Optional (only if the user asks): run `./scripts/ci-local.sh` and `git push origin main`.
 
 ## Open questions
-- Phase 5 `aibterm-shim` live PTY survival still requires an ADR before starting.
+- Phase 5 `aibterm-shim` live PTY survival is specified in [ADR 002](adr/002-pty-shim-ownership.md) and awaits approval before implementation.

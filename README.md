@@ -59,6 +59,7 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 | [docs/usermanual/](docs/usermanual/README.md) | Seven-chapter user guide |
 | [docs/TESTING.md](docs/TESTING.md) / [EVIDENCE.md](docs/EVIDENCE.md) | Gates & evidence log |
 | [docs/adr/001-daemon-ipc-vt.md](docs/adr/001-daemon-ipc-vt.md) | Locked IPC/VT decisions |
+| [docs/adr/002-pty-shim-ownership.md](docs/adr/002-pty-shim-ownership.md) | Proposed Phase 5 per-PTY shim ownership |
 
 ## Layout
 

@@ -1,6 +1,6 @@
 ---
-status: COMPLETE — Milestone 5 done (Phase 3 & Phase 4 shipped; Phase 5 shim pending ADR)
-next: `./scripts/verify.sh --quick`
+status: COMPLETE — Milestone 5 done; ADR 002 drafted (Phase 5 shim Proposed)
+next: `./scripts/ci-local.sh`
 ---
 # HANDOFF — aibterm (2026-12-23)
 
@@ -63,7 +63,7 @@ Roadmap & audit records:
 
 From [docs/PLAN-resilience.md](docs/PLAN-resilience.md):
 
-1. **Phase 5 (`aibterm-shim`):** live PTY survival across `kill -9` requires an ADR amending "daemon owns PTYs" before starting; macOS/Linux only; Windows ConPTY deferred.
+1. **Phase 5 (`aibterm-shim`):** live PTY survival across `kill -9` is specified in [ADR 002](docs/adr/002-pty-shim-ownership.md) (Proposed — amends "daemon owns PTYs"); macOS/Linux only; Windows ConPTY deferred.
 2. **Continuous fault-injection / ops:** expand stress, torture, security, and soak tiers in `scripts/verify.sh` / `ci-local.sh` (see [docs/PLAN-resilience.md](docs/PLAN-resilience.md)).
 
 ---
