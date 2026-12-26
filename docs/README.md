@@ -2,6 +2,13 @@
 
 [← Back to Project README](../README.md) · [GitHub Pages showcase](index.html)
 
+## Start by task
+
+- [Install and try a terminal](usermanual/01-getting-started.md) or [find the installed binaries](running.md#build-and-install).
+- [Recover sessions and inspect state](operations.md) or [troubleshoot an error](usermanual/07-troubleshooting-and-faq.md).
+- [Connect an agent or build a client](interfaces.md).
+- [Find a crate, trace input or generate API docs](repository.md).
+
 ## Reading order
 
 1. [Purpose & threat model](purpose.md) — why aibterm exists

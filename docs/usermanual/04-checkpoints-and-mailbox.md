@@ -17,6 +17,8 @@ A checkpoint is stored atomically (`0o600`) with `schema_version`, VT snapshot, 
 
 TUI: `Ctrl-b` then `c` checkpoints the focused session. GUI: right-click → Checkpoint.
 
+See [recovery procedures](../operations.md) for the difference between restoring a screen and restarting a process.
+
 ## Mailbox v2
 
 Durable per-agent queue persisted under `~/.aibterm/mail/` (with dead-letter storage under `~/.aibterm/mail/dead-letter/`). Supports leases, `ack`/`nack`, TTL expiry, delivery caps, automatic reload/reclaim on daemon restart, and real `wait_ms` wakeup via `Notify`:

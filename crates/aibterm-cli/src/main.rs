@@ -599,8 +599,8 @@ fn cmd_init(force: bool) -> Result<()> {
     if !init_in_dir(&dir, force)? {
         println!("Already initialized: {}", dir.display());
         next_steps(&[
-            "aibterm doctor               # verify environment",
             "aibterm daemon start         # start aibtermd",
+            "aibterm doctor               # verify environment",
             "aibterm session create       # create first session",
         ]);
         return Ok(());
@@ -611,8 +611,8 @@ fn cmd_init(force: bool) -> Result<()> {
     println!("  mail:        {}", dir.join("mail").display());
     println!("  socket:      {}", socket_path().display());
     next_steps(&[
-        "aibterm doctor               # verify environment",
         "aibterm daemon start         # start aibtermd",
+        "aibterm doctor               # verify environment",
         "aibterm session create       # create first session",
     ]);
     Ok(())
@@ -718,12 +718,12 @@ fn print_guide() {
    ./scripts/install.sh --local
    export PATH="$HOME/.local/bin:$PATH"
 
-2. Initialize
+2. Initialize and check the daemon
    aibterm init
+   aibterm daemon start
    aibterm doctor
 
 3. Run
-   aibterm daemon start
    aibterm session create
    aibterm session write <id> "echo hi\n"
    aibterm session screen <id>

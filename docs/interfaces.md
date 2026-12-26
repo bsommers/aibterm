@@ -1,0 +1,76 @@
+# Agent and protocol reference
+
+[Docs hub](README.md) · [CLI and environment](running.md) · [Driver instructions](../AGENTS.md)
+
+## Connect an MCP client
+
+Configure a stdio server with `aibterm-mcp` as its executable and an empty argument list. If a desktop client does not inherit your shell PATH, use the absolute path printed by `command -v aibterm-mcp`. Configure the same `AIBTERM_HOME` or `AIBTERM_SOCK` as the daemon. Use the client's secret configuration for `AIBTERM_TOKEN` when required.
+
+The server exchanges one JSON-RPC object per line. Initialization and discovery work before the daemon starts. Actual operations require a reachable daemon. To inspect discovery and a read-only call from a shell, run the following with a local daemon running.
+
+```bash
+aibterm-mcp <<'JSON'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"daemon_health","arguments":{}}}
+JSON
+```
+
+Inspect `result.content` and `result.isError` as well as JSON-RPC errors. After a disconnect, check state before repeating a write, launch or restore. A missing reply can mean the daemon already performed the operation.
+
+## MCP tools
+
+The following inventory comes from `tools/list`. Check each tool's `inputSchema` for types and constraints. A dash means no fields in that category.
+
+| Tool | Required fields | Optional fields |
+|---|---|---|
+| `daemon_status` | — | — |
+| `daemon_health` | — | — |
+| `help` | — | — |
+| `session_create` | — | `cols`, `cwd`, `rows`, `shell` |
+| `session_list` | — | — |
+| `session_screen` | `id` | — |
+| `session_write` | `id`, `data` | — |
+| `session_kill` | `id` | — |
+| `layout_get` | — | — |
+| `layout_auto` | — | `mode` |
+| `layout_save` | — | `name` |
+| `layout_load` | — | `name` |
+| `checkpoint_create` | `session_id` | `label` |
+| `checkpoint_list` | — | `session_id` |
+| `checkpoint_restore` | `id` | — |
+| `checkpoint_gc` | — | `max_age_secs`, `max_per_session` |
+| `mailbox_send` | — | `body`, `max_deliveries`, `subject`, `to`, `ttl_secs` |
+| `mailbox_recv` | — | `agent`, `lease_ms`, `wait_ms` |
+| `mailbox_ack` | `id` | `lease_token` |
+| `mailbox_nack` | `id` | `lease_token`, `requeue` |
+| `mailbox_dead_letters` | — | `agent` |
+| `agent_list` | — | `group` |
+| `swarm_launch` | — | `spec`, `toml` |
+| `harness_spawn` | — | `agent_id`, `cwd`, `group`, `kind`, `parent`, `restart_policy`, `role` |
+| `harness_signal` | `id` | `signal` |
+| `harness_list` | — | — |
+
+For `swarm_launch` provide a structured `spec` or a `toml` string. For a new terminal, call `session_create`, store the returned ID, and use it for `session_write` and `session_screen`. Send an actual newline at the end of a command in the JSON string using `\n`. Poll for expected output with a deadline. A terminal echo alone does not prove a command completed.
+
+## Daemon wire format
+
+The [Rust client](../crates/aibterm-client/src/lib.rs) and daemon exchange newline-delimited JSON over a Unix socket or TCP. The daemon protocol is separate from the MCP stdio protocol. A minimal status request on an unauthenticated local socket is
+
+```json
+{"v":1,"id":1,"cmd":{"cmd":"daemon_status"}}
+```
+
+The response echoes `id` and includes `v` and `result`. The `result.ok` discriminator identifies a result variant such as `daemon_status` or `error`. Include `auth` at the request root when configured. Use the client's Hello handshake for long-lived connections. The [protocol constants](../crates/aibterm-core/src/protocol.rs) cap requests at 1 MiB, replies at 32 MiB and batch screen reads at 256 sessions. On `Busy`, back off using the suggested delay. On `ScreenUnchanged`, retain the last screen.
+
+## Access and data boundaries
+
+| Scope | Allowed operations |
+|---|---|
+| `readonly` | Hello, help, status, health, session and screen reads, current layout, checkpoint, harness, agent and dead-letter listings |
+| `agent` | Read operations plus session creation, attachment, input, resizing and scrolling, checkpoint creation, mailbox operations, metadata updates and UI requests |
+| `admin` | All commands, including shutdown, session kill, restore, garbage collection and swarm launch |
+
+See [the permission match](../crates/aibterm-daemon/src/server.rs). Scopes apply to commands across the daemon. They do not isolate individual sessions. Screen reads and dead-letter listings can expose sensitive content. Session input can execute shell commands as the daemon user. Use separate OS accounts for mutually untrusted operators.
+
+Without primary or scoped tokens, the local socket grants administrative access to callers that can reach it. With TCP enabled and no explicit primary token, the daemon generates one in `auth.token`. Keep TCP on loopback and use [SSH forwarding](how-to.md#ssh-remote).

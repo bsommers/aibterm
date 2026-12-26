@@ -2,6 +2,14 @@
 
 [← Docs hub](README.md)
 
+## Local installation and documentation check, 2026-12-24
+
+On Apple Silicon macOS, `./scripts/ci-local.sh` passed formatting, Clippy, 92 Rust unit tests, 3 smoke tests, 26 daemon integration tests, 6 Python checks and the release build. `cargo doc --locked --workspace --no-deps` generated documentation for ten crates.
+
+The installed commands matched their release binaries. `aibterm doctor` passed after daemon startup. The GUI connected to the daemon and a new session displayed a shell prompt. A separate temporary daemon exercised the documented session write and screen check, checkpoint creation and listing, two-worker swarm launch and MCP discovery and health call. These checks did not exercise an SSH host or interactive GUI gestures.
+
+## Historical snapshot
+
 Verification snapshot for **Milestone 3 (Docs, Tests & CI Hygiene)** — `2026-12-23` (v0.1.0 / Phase 1.5).
 
 ## Commands → results

@@ -4,46 +4,64 @@
 
 ## Prerequisites
 
-- Rust toolchain (see `rust-toolchain.toml`)
-- macOS or Linux
-- Optional: ImageMagick/`rsvg-convert` for `scripts/render-graphics.py`
-
-## Install
+Use Git, a native compiler and rustup with the repository's [pinned toolchain](../rust-toolchain.toml). On macOS install the Command Line Tools. On Linux install Zig 0.17.x for libghostty-vt and the GUI development libraries. On Ubuntu the library installation is
 
 ```bash
-./scripts/install.sh --local          # default: ~/.local/bin + ~/.local/share/aibterm
-./scripts/install.sh --prefix "$HOME/opt/aibterm"
-# sudo ./scripts/install.sh --global
-./scripts/install.sh --uninstall --local
+sudo apt-get install build-essential pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev
 ```
 
-Then:
+The first build downloads dependencies. Linux compiles the terminal library from source. macOS uses its prebuilt archive. Python 3 with pytest is needed for [local CI](TESTING.md). A desktop session is needed to display the GUI.
+
+## Build and install
+
+From the checkout, pick one scope. Preview with `--dry-run`. The default local workflow is
 
 ```bash
-export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
+cargo build --locked --release --bins
+./scripts/install.sh --local --skip-build
+export PATH="$HOME/.local/bin:$PATH"
 aibterm init
+aibterm daemon start
 aibterm doctor
-aibterm guide
+aibterm health --json
+aibterm session create
+aibterm gui
 ```
 
-## Build (from source)
+The shorter `./scripts/install.sh --local` builds and installs in one step. If `aibterm daemon status` reports a running daemon, skip start. `doctor` checks the connection as well as the files. See [first launch](usermanual/01-getting-started.md) for the GUI walkthrough.
+
+| Scope | Commands on PATH | Installed executable files |
+|---|---|---|
+| `--local` | `~/.local/bin` | `~/.local/share/aibterm/bin` |
+| `--prefix "$HOME/opt/aibterm"` | `~/opt/aibterm/bin` | `~/opt/aibterm/share/aibterm/bin` |
+| `--global` | `/usr/local/bin` | `/usr/local/share/aibterm/bin` |
+
+Each command is a symlink to an installed copy. `XDG_BIN_HOME` overrides the local command directory and `XDG_DATA_HOME` replaces `~/.local/share`. An exported `PREFIX` selects a custom prefix even with `--local`. For a system install, build as an ordinary user before running `sudo ./scripts/install.sh --global --skip-build`. Ensure the privileged process sees the same target directory.
+
+| Executable | Use |
+|---|---|
+| `aibterm` | CLI, including `gui` and `tui` launchers |
+| `aibtermd` | Session daemon, foreground when run directly |
+| `aibterm-gui` | Native desktop window |
+| `aibterm-tui` | Interactive terminal client |
+| `aibterm-mcp` | Agent server over standard input and output |
 
 ```bash
-cargo build --workspace
-cargo build -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui
+command -v aibterm-gui
+ls -l "$(command -v aibterm-gui)"
 ```
 
-Binaries land in `target/debug/` (or `target/release/` via the installer).
+Cargo builds under `target/debug` or `target/release` by default. Set `CARGO_TARGET_DIR` in the environment for both the build and installer when using a separate drive. If only Cargo configuration specifies the target directory, export that same path explicitly for installation.
 
-## Start the daemon
+## Upgrade or remove
 
-```bash
-cargo run -p aibterm-daemon
-# or
-./target/debug/aibtermd
-# TCP for SSH tunnels:
-./target/debug/aibtermd --listen 127.0.0.1:7422
-```
+Rerun the installer with the original scope to upgrade. Existing processes retain their loaded code. Save work in all shells before restarting the daemon. Launch new clients to pick up the updated files.
+
+To remove an installation, first check `aibterm daemon service status`. If you installed the user service, use `aibterm daemon service uninstall --unload`. Stop a manually started daemon with `aibterm daemon stop`. Then run `./scripts/install.sh --local --uninstall` or substitute the original scope. The installer removes the managed share directory and command links. Runtime data under `AIBTERM_HOME` remains separate.
+
+## Run without installing
+
+Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the checkout run `cargo run -p aibterm-cli -- session create` followed by `cargo run -p aibterm-gui`. Use an unused data directory for a second daemon and set `AIBTERM_HOME` consistently in both terminals.
 
 ## Environment
 
@@ -51,8 +69,10 @@ cargo run -p aibterm-daemon
 |----------|---------|
 | `AIBTERM_HOME` | Data root (default `~/.aibterm`) |
 | `AIBTERM_SOCK` | Unix socket path |
+| `AIBTERM_LISTEN` | Daemon TCP listen address, disabled by default |
+| `AIBTERM_MAX_CONNECTIONS` | Positive concurrent connection limit, default 256 |
 | `AIBTERM_TCP` | Client TCP address (`127.0.0.1:7422`) |
-| `AIBTERM_TOKEN` | TCP auth token |
+| `AIBTERM_TOKEN` | Primary auth token, also used by local clients when authentication is enabled |
 | `AIBTERM_LOG_FILE` | Daemon rotating log file path (default `~/.aibterm/aibtermd.log`) |
 | `AIBTERM_LOG_FORMAT` | Daemon log file format: `json` (default) or `text` |
 | `AIBTERM_NO_RESTORE` | Set to `true`/`1` to skip restoring `sessions.json` on startup |
@@ -64,6 +84,8 @@ cargo run -p aibterm-daemon
 | `RUST_LOG` | Tracing filter for daemon |
 
 ## CLI reference
+
+Place client connection flags before the command, for example `aibterm --socket "$HOME/.aibterm/aibtermd.sock" status`. Other connection flags are `--tcp` and `--token`. Use `aibtermd --help` for daemon-only options and `aibterm daemon service install --help` for service file, executable and load options. In this synopsis angle brackets indicate values to replace, square brackets indicate optional flags and vertical bars separate alternatives.
 
 ```text
 aibterm help | guide | init [--force] | doctor
@@ -93,8 +115,9 @@ aibterm harness list | spawn <kind> [--cwd PATH] | signal <id> <pause|resume|res
 aibterm agent list [--group GROUP]
 aibterm swarm launch <file>
 aibterm swarm list [--group GROUP]
-aibterm remote ssh user@host [--local-port N] [--remote-port N]
+aibterm remote ssh user@host [--local-port N] [--remote-port N] [--run-status]
 aibterm tui | gui
+aibterm-mcp
 ```
 
 ## Exit codes
@@ -116,9 +139,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## MCP
 
-```bash
-# daemon must be running
-cargo run -p aibterm-mcp
-```
-
-Tools mirror commands 1:1 (`daemon_status`, `daemon_health`, `session_*`, `layout_*`, `checkpoint_*`, `mailbox_*`, `harness_*`, `agent_list`, `swarm_launch`, `help` — **26** typed tools). See [AGENTS.md](../AGENTS.md).
+Run `aibterm-mcp` directly or `cargo run -p aibterm-mcp` from the checkout. See [all 26 tools, arguments and access scopes](interfaces.md).

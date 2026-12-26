@@ -68,3 +68,37 @@ def test_community_and_changelog_files_exist() -> None:
         path = ROOT / name
         assert path.exists(), path
         assert path.read_text(encoding="utf-8").strip(), f"{name} is empty"
+
+
+def test_markdown_links_resolve() -> None:
+    for page in [ROOT / "README.md", ROOT / "AGENTS.md", *DOCS.rglob("*.md")]:
+        for link in re.findall(r"\]\(([^)\s]+)\)", page.read_text(encoding="utf-8")):
+            path = link.split("#", 1)[0]
+            if path and not path.startswith(("http:", "https:", "mailto:")):
+                assert (page.parent / path).exists(), f"{page}: {link}"
+
+
+def test_installer_respects_cargo_target_directory(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    target = tmp_path / "custom target"
+    prefix = tmp_path / "installation"
+    release = target / "release"
+    release.mkdir(parents=True)
+    binaries = ["aibterm", "aibtermd", "aibterm-tui", "aibterm-gui", "aibterm-mcp"]
+    for name in binaries:
+        source = release / name
+        source.write_text(name)
+        source.chmod(0o755)
+    subprocess.run(
+        [ROOT / "scripts/install.sh", "--prefix", prefix, "--skip-build"],
+        env={**os.environ, "CARGO_TARGET_DIR": str(target)},
+        cwd=tmp_path,
+        check=True,
+    )
+    for name in binaries:
+        executable = prefix / "bin" / name
+        assert executable.resolve() == prefix / "share/aibterm/bin" / name
+        assert executable.read_text() == name
+        assert os.access(executable, os.X_OK)

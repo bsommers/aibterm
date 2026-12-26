@@ -49,4 +49,4 @@ GUI uses `Arc<PaneScreen>` snapshots with adaptive polling (`since_generation` /
 
 1. Remote: `aibtermd --listen 127.0.0.1:7422`
 2. Local: `aibterm remote ssh user@host` (or `--run-status`, or `ssh -L 7422:127.0.0.1:7422 user@host`)
-3. Local: `AIBTERM_TCP=127.0.0.1:7422 AIBTERM_TOKEN=<token> aibterm status`
+3. In a second local terminal, supply the remote token through `AIBTERM_TOKEN` and run `AIBTERM_TCP=127.0.0.1:7422 aibterm status`.

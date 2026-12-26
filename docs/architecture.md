@@ -18,6 +18,8 @@
 | Client lib | `aibterm-client` | NDJSON client + SSH tunnel helper |
 | Surfaces | `aibterm-cli`, `aibterm-tui`, `aibterm-gui`, `aibterm-mcp` | Human and agent frontends |
 
+See [the repository guide](repository.md) for entry points, [the wire and tool reference](interfaces.md) for external clients and [operations](operations.md) for restart behavior.
+
 ## Data flow
 
 ```mermaid

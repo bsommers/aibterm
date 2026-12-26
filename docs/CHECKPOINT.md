@@ -40,7 +40,7 @@ next: `./scripts/verify.sh --quick`
 
 ## Locked decisions & dead ends (do not regress)
 - **Daemon owns PTYs (`aibtermd`)**; clients never hold shell processes.
-- **Prebuilt `ghostty-vt`** — no system Zig required.
+- **Historical build note.** macOS uses prebuilt `ghostty-vt`. See [current Linux prerequisites](running.md#prerequisites).
 - **`DaemonHealth.healthy` naming constraint:** `CommandResult` uses `#[serde(tag = "ok", rename_all = "snake_case")]`, so struct fields inside `CommandResult` newtype variants cannot be named `ok` (serde fails with `duplicate field "ok"`).
 - **Zero extra logging deps:** `crates/aibterm-daemon/src/logging.rs` implements a custom `tracing_subscriber::Layer` because `tracing-serde` is not in `Cargo.lock`.
 - **Windows crash survival** is deferred to a later scope (`docs/PLAN-resilience.md`).

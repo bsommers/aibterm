@@ -6,15 +6,20 @@
 
 ![Session workflow](assets/examples/workflow-session-roundtrip.svg)
 
+With the daemon running, use Python 3 to read the new session ID. The shell command prints a value that does not appear literally in the input. Wait for that output before saving the checkpoint.
+
 ```bash
-cargo run -p aibterm-daemon &
-cargo run -p aibterm-cli -- session create --shell /bin/sh
-# note the session id from JSON
-cargo run -p aibterm-cli -- session write <id> "printf 'aibterm-ok\n'\n"
-sleep 0.4
-cargo run -p aibterm-cli -- session screen <id>
-cargo run -p aibterm-cli -- checkpoint create <id> --label before
-cargo run -p aibterm-cli -- session kill <id>
+sid=$(aibterm session create --shell /bin/sh | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+aibterm session write "$sid" 'echo aibterm-$((6*7))\n'
+aibterm session screen "$sid"
+```
+
+Run the screen command again if the shell is still starting. Once you see `aibterm-42`, save the screen and end only this example session.
+
+```bash
+aibterm checkpoint create "$sid" --label before
+aibterm checkpoint list --session "$sid"
+aibterm session kill "$sid"
 ```
 
 ## Layout Tile → save → load
@@ -30,9 +35,9 @@ aibterm layout load default
 ## Mailbox between sessions
 
 ```bash
-# after creating session A with id <id>
-aibterm mail send session:<id> --subject ping --body hello
-aibterm mail recv session:<id>
+# Set sid to the destination ID from aibterm session list.
+aibterm mail send "session:$sid" --subject ping --body hello
+aibterm mail recv "session:$sid"
 ```
 
 ## SSH remote
@@ -46,13 +51,14 @@ aibtermd --listen 127.0.0.1:7422
 # token written to ~/.aibterm/auth.token
 ```
 
-Locally:
+On the local machine, keep the tunnel open in one terminal. In a second terminal set `AIBTERM_TOKEN` to the remote credential through your secret manager and run the status check.
 
 ```bash
 aibterm remote ssh user@host
 # or:
 ssh -L 7422:127.0.0.1:7422 user@host
-AIBTERM_TCP=127.0.0.1:7422 AIBTERM_TOKEN=<token> aibterm status
+# second terminal, with AIBTERM_TOKEN set
+AIBTERM_TCP=127.0.0.1:7422 aibterm status
 ```
 
 ## Spawn a harness
@@ -71,7 +77,7 @@ Detect-only stubs (`grok`, `agy`, `pi`, `devin`) refuse spawn in Phase 1.
 ## TUI / GUI
 
 ```bash
-aibterm tui    # ? / F1 help; right-click when mouse enabled
+aibterm tui    # Ctrl-b then ? for help; right-click when mouse enabled
 aibterm gui    # Help menu; right-click chips; drag panes; drop files
 ```
 

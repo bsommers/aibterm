@@ -17,26 +17,32 @@
 
 ## Quickstart (macOS/Linux)
 
+Install Rust through rustup and the [platform build prerequisites](docs/running.md#prerequisites). Linux needs Zig 0.17. Run these commands from the checkout. If the daemon is already running, skip the start command.
+
 ```bash
 ./scripts/install.sh --local
 export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
 aibterm init
-aibterm doctor
 aibterm daemon start
+aibterm doctor
 aibterm health
 aibterm session create
-aibterm tui          # or: aibterm gui  (Phase 1.5 egui+wgpu)
+aibterm gui          # or: aibterm tui
 ```
 
-From a checkout without installing:
+The default GUI launcher is `~/.local/bin/aibterm-gui`. Its installed executable is `~/.local/share/aibterm/bin/aibterm-gui`. [Try a split and a checkpoint](docs/usermanual/01-getting-started.md) or [check custom installation paths](docs/running.md).
+
+From a checkout without installing, start the daemon in one terminal and run the client commands in another.
 
 ```bash
 cargo build --workspace
 cargo run -p aibterm-daemon
+# second terminal
 cargo run -p aibterm-cli -- session create
+cargo run -p aibterm-gui
 ```
 
-Help: `aibterm help` / `aibterm guide`, or `?` / F1 in the TUI/GUI.
+Help: `aibterm help` / `aibterm guide`, or Ctrl-b then ? in the TUI and ⌘/ in the macOS GUI.
 
 SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@host`.
 
@@ -45,6 +51,8 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 | Doc | Contents |
 |-----|----------|
 | [docs/purpose.md](docs/purpose.md) | Problem, tenets, threat model |
+| [Repository guide](docs/repository.md) | All ten crates, change workflow and Rust API docs |
+| [Agent interfaces](docs/interfaces.md) | MCP tool arguments, wire protocol and permissions |
 | [docs/architecture.md](docs/architecture.md) | Layers, IPC, VT, harnesses |
 | [docs/running.md](docs/running.md) | Install, env, CLI reference |
 | [docs/how-to.md](docs/how-to.md) | Operational recipes + diagrams |

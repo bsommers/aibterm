@@ -12,6 +12,10 @@
 6. [TUI, GUI & remote SSH](06-tui-gui-and-remote.md)
 7. [Troubleshooting & FAQ](07-troubleshooting-and-faq.md)
 
+## Reference
+
+[Operations](../operations.md) · [CLI and environment](../running.md) · [Agent tools](../interfaces.md) · [Repository guide](../repository.md)
+
 ## Visual walkthrough
 
 ![Session roundtrip](../assets/examples/workflow-session-roundtrip.svg)

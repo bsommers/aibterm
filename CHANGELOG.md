@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Documentation and installation
+- Added the workspace guide, operations runbook and agent protocol reference. Updated the manual, Pages examples and built-in instructions to start the daemon before checking its reachability.
+- The installer now honors absolute and workspace-relative `CARGO_TARGET_DIR` values when locating release binaries.
+
 ### Added
 - **Phase 3 real checkpoint/restore & Phase 4 multi-agent (Milestone 5):**
   - `VtEmulator::restore_snapshot` replay on `CheckpointRestore` with terminal resize reconciliation
