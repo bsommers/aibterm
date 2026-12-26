@@ -1,6 +1,6 @@
 # ADR 002: Per-PTY shim process (`aibterm-shim`) for live PTY survival
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Amends:** [ADR 001](001-daemon-ipc-vt.md)
+**Status:** Accepted (implemented behind `--pty-backend direct|shim`, default `direct`) · **Date:** 2026-12-26 · **Amends:** [ADR 001](001-daemon-ipc-vt.md)
 
 ## Context
 

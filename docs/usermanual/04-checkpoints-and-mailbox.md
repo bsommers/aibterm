@@ -31,7 +31,10 @@ aibterm mail recv session:<id> [--wait-ms 5000] [--lease-ms 30000]
 aibterm mail ack <msg-id> [--token <lease-token>]
 aibterm mail nack <msg-id> [--token <lease-token>] [--no-requeue]
 aibterm mail dead-letters [--agent session:<id>]
+aibterm mail replay <msg-id> [--dry-run]
 ```
+
+Use `--dry-run` to preview a dead-letter replay without mutating disk or queue state. A live replay writes the new pending message first, then archives the original under `~/.aibterm/mail/dead-letter/replayed/` so duplicate replays are rejected even across daemon restarts.
 
 Prefer mailbox over relying on shared chat alone ([AGENTS.md](../../AGENTS.md)).
 

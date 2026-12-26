@@ -9,6 +9,15 @@ All notable changes to this project are documented in this file.
 - The installer now honors absolute and workspace-relative `CARGO_TARGET_DIR` values when locating release binaries.
 
 ### Added
+- **Phase 5 live PTY survival (`aibterm-shim`, ADR 002):**
+  - New Unix-only crate and binary `crates/aibterm-shim` (no `tokio`, no `ghostty-vt`) owning one PTY master fd + child process group (`setsid`), bounded drop-oldest ring buffer (`DEFAULT_RING_BYTES` 1 MiB) with sequence/truncation tracking, binary length-prefixed framing, `0o700` dir / `0o600` socket / exclusive `flock`, `SUN_LEN` validation, pipe-only startup config + 128-bit nonce (never on CLI argv), peer UID (`LOCAL_PEERCRED` / `SO_PEERCRED`) + constant-time nonce auth, startup attach timeout, and `fork()+setsid()` daemonization
+  - Opt-in `--pty-backend direct|shim` (`AIBTERM_PTY_BACKEND`, default `direct`) in `aibtermd` with additive `shim_sock`/`shim_pid`/`shim_nonce` fields in `sessions.json`, automatic re-adoption on startup (replaying buffered output and inserting a truncation marker when bytes were dropped), `SIGTERM`/`SIGINT` detach (preserving live shims) vs `DaemonShutdown` kill (zero orphans), and `aibterm doctor` live/stale shim socket inspection
+  - Added `crates/aibterm-shim/tests/shim_tests.rs` and `crates/aibterm-daemon/tests/shim_survival.rs` integration suites; wired `aibterm-shim` into `scripts/install.sh`, `scripts/verify.sh`, and `scripts/ci-local.sh`
+- **Ops & diagnostics (2026-12-24 review suggested functionality):**
+  - Read-only `MailboxHealth` (`pending`, `leased`, `dead_letters`, `oldest_pending_age_secs`, `persistence_failures`) on `DaemonHealth` (`aibterm health --json`, `aibterm doctor`, MCP `daemon_health`) without exposing message bodies, subjects, or lease tokens
+  - Dead-letter replay by ID (`Command::MailboxDeadLetterReplay`, `aibterm mail replay <id> [--dry-run]`, MCP `mailbox_dead_letter_replay` — **27** total MCP tools) with dry-run preview, write-before-archive durability, restart-safe duplicate protection under `dead-letter/replayed/`, and `AuthScope` enforcement
+  - Names-only inherited session-marker diagnostics (`aibterm_pty::scrubbed_inherited_marker_names()`, `DaemonHealth.scrubbed_env_markers`, `aibterm health`, `aibterm doctor`)
+  - Added `crates/aibterm-daemon/tests/ops_diagnostics.rs`
 - **Phase 3 real checkpoint/restore & Phase 4 multi-agent (Milestone 5):**
   - `VtEmulator::restore_snapshot` replay on `CheckpointRestore` with terminal resize reconciliation
   - Per-harness resume recipes (`claude`, `opencode`, `cursor-agent`, `shell` cwd-only) probing CLI `--help` before injecting `--resume`/`--continue`, with fallback warning

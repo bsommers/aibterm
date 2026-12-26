@@ -1,8 +1,8 @@
 ---
-status: COMPLETE — Milestone 5 done; ADR 002 drafted (Phase 5 shim Proposed)
+status: COMPLETE — Phases 0–5 shipped (aibterm-shim opt-in via --pty-backend shim), ops & diagnostics complete
 next: `./scripts/ci-local.sh`
 ---
-# HANDOFF — aibterm (2026-12-23)
+# HANDOFF — aibterm (2026-12-26)
 
 **Audience:** continuing or reviewing agent  
 **Repo:** `/Users/bill/src/terminals/aibterm`  
@@ -35,6 +35,10 @@ Daemon-first terminal control plane (`aibtermd` + `aibterm` CLI / TUI / GUI / MC
   - Scoped auth tokens (`AuthScope`: `admin`, `agent`, `readonly`) via `--scoped-token SCOPE:TOKEN` / `AIBTERM_SCOPED_TOKENS`.
   - **26** typed JSON-Schema MCP tools (+6: `checkpoint_gc`, `mailbox_ack`, `mailbox_nack`, `mailbox_dead_letters`, `agent_list`, `swarm_launch`).
 
+- **2026-12-24 review follow-ups (`c675068`):** mailbox disk write/delete error surfacing, `mailbox_io_lock`, prepare/commit rollback; MCP checked integer conversions and aligned schema maxima; `verify.sh` current-run (`last.tsv`) vs history (`summary.tsv`); consolidated community guides.
+- **Ops & diagnostics (`d485419`):** read-only `MailboxHealth` in `DaemonHealth`, dead-letter replay by ID (`aibterm mail replay`, MCP `mailbox_dead_letter_replay` — **27** total MCP tools) with dry-run, write-before-archive, restart-safe duplicate protection, and `AuthScope` enforcement; names-only `scrubbed_env_markers` diagnostics in `aibterm health` and `aibterm doctor`.
+- **Phase 5 live PTY survival (`aibterm-shim`, ADR 002 Accepted):** standalone Unix-only `crates/aibterm-shim` crate/binary (`fork()+setsid()`, bounded drop-oldest ring buffer, binary framing, `0o700`/`0o600` socket + `flock`, `SUN_LEN` check, pipe-only config + 128-bit nonce, peer UID + constant-time nonce auth), daemon `--pty-backend direct|shim` (`AIBTERM_PTY_BACKEND`, default `direct`), additive `sessions.json` shim metadata, startup re-adoption with truncation gap marker, `SIGTERM`/`SIGINT` detach vs `DaemonShutdown` kill, and `aibterm doctor` shim inspection.
+
 Roadmap & audit records:
 - Resilience roadmap: [docs/PLAN-resilience.md](docs/PLAN-resilience.md)
 - Code & repo health review: [docs/reviews/2026-12-14/REVIEW.md](docs/reviews/2026-12-14/REVIEW.md)
@@ -48,6 +52,7 @@ Roadmap & audit records:
 |---|---|
 | `aibterm-core` | `Command` / `CommandResult`, `DaemonHealth`, `SwarmSpec`, layout IR, protocol framing, IDs, paths (`atomic_write`), help text |
 | `aibterm-pty` | `portable-pty` spawn/resize/IO with dedicated reader thread |
+| `aibterm-shim` | Unix-only per-PTY owner, ring buffer, `0o600` control socket (`--pty-backend shim`, ADR 002) |
 | `aibterm-vt` | `ghostty-vt` (prebuilt) wrapper: styled/viewport screen, cursor, snapshot encode/decode |
 | `aibterm-harness` | Spawn (`shell`, `cursor-agent`, `claude`, `opencode`), per-harness resume probing, detect-only (`grok`, `agy`, `pi`, `devin`) |
 | `aibterm-client` | NDJSON client, `Backoff`, `connect_retry`, `daemon::ensure/start/stop/restart`, SSH helper |
@@ -55,16 +60,14 @@ Roadmap & audit records:
 | `aibterm-cli` | `aibterm` CLI (`init`, `doctor`, `guide`, `health`, `daemon` + `service`, `session`, `layout`, `checkpoint` + `gc`, `mail` v2, `harness`, `agent`, `swarm`, `remote`) |
 | `aibterm-tui` | `ratatui` TUI with `Ctrl-b` chords, command palette, `SessionResize`, auto-reconnect |
 | `aibterm-gui` | `egui`+`wgpu` GUI (`main.rs`, `rpc.rs`, `terminal_view.rs`, `layout_view.rs`, `chrome.rs`, `input.rs`) |
-| `aibterm-mcp` | JSON-RPC 2.0 stdio MCP server (**26** tools, lazy connect, auto-reconnect) |
+| `aibterm-mcp` | JSON-RPC 2.0 stdio MCP server (**27** tools, lazy connect, auto-reconnect) |
 
 ---
 
-## 3. Next up: Phase 5 (`aibterm-shim`) & optional hardening
+## 3. Next up: soak & default flip for `aibterm-shim`
 
-From [docs/PLAN-resilience.md](docs/PLAN-resilience.md):
-
-1. **Phase 5 (`aibterm-shim`):** live PTY survival across `kill -9` is specified in [ADR 002](docs/adr/002-pty-shim-ownership.md) (Proposed — amends "daemon owns PTYs"); macOS/Linux only; Windows ConPTY deferred.
-2. **Continuous fault-injection / ops:** expand stress, torture, security, and soak tiers in `scripts/verify.sh` / `ci-local.sh` (see [docs/PLAN-resilience.md](docs/PLAN-resilience.md)).
+1. Run extended soak tests on `--pty-backend shim` across macOS and Linux (RSS per shim, 20+ session re-adoption latency, long-running builds) before considering flipping the Unix default from `direct` to `shim`.
+2. **Windows ConPTY** live PTY survival remains deferred to a later scope.
 
 ---
 

@@ -51,7 +51,7 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 | Doc | Contents |
 |-----|----------|
 | [docs/purpose.md](docs/purpose.md) | Problem, tenets, threat model |
-| [Repository guide](docs/repository.md) | All ten crates, change workflow and Rust API docs |
+| [Repository guide](docs/repository.md) | All eleven crates, change workflow and Rust API docs |
 | [Agent interfaces](docs/interfaces.md) | MCP tool arguments, wire protocol and permissions |
 | [docs/architecture.md](docs/architecture.md) | Layers, IPC, VT, harnesses |
 | [docs/running.md](docs/running.md) | Install, env, CLI reference |
@@ -59,7 +59,7 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 | [docs/usermanual/](docs/usermanual/README.md) | Seven-chapter user guide |
 | [docs/TESTING.md](docs/TESTING.md) / [EVIDENCE.md](docs/EVIDENCE.md) | Gates & evidence log |
 | [docs/adr/001-daemon-ipc-vt.md](docs/adr/001-daemon-ipc-vt.md) | Locked IPC/VT decisions |
-| [docs/adr/002-pty-shim-ownership.md](docs/adr/002-pty-shim-ownership.md) | Proposed Phase 5 per-PTY shim ownership |
+| [docs/adr/002-pty-shim-ownership.md](docs/adr/002-pty-shim-ownership.md) | Accepted Phase 5 per-PTY shim ownership (ADR 002) |
 
 ## Layout
 
@@ -82,7 +82,7 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 python3 scripts/render-graphics.py
 ```
 
-**Status:** Phases 0–4 (persistence, `sessions.json` journal, `launchd`/`systemd` service units, `aibterm health`, rotating JSON log file, VT snapshot replay & per-harness resume, autocheckpoint/GC, Mailbox v2, agent supervision, `swarm.toml`, scoped tokens, 26 MCP tools) + Phase 1.5 (egui+wgpu GUI) on macOS/Linux; `./scripts/ci-local.sh` is the push gate.
+**Status:** Phases 0–5 (journal & service units, `aibterm health` with mailbox & env-scrub diagnostics, VT snapshot replay & per-harness resume, autocheckpoint/GC, Mailbox v2 + dead-letter replay, agent supervision, `swarm.toml`, scoped tokens, 27 MCP tools, and opt-in `aibterm-shim` live PTY survival via `--pty-backend shim`) + Phase 1.5 (egui+wgpu GUI) on macOS/Linux; `./scripts/ci-local.sh` is the push gate.
 
 ## Contributing & security
 

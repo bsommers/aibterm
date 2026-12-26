@@ -112,7 +112,7 @@
       <p class="lead">Daemon-owned sessions (PTY + ghostty-vt), layouts, checkpoints, mailbox, and one Command surface for CLI, TUI, GUI, and MCP — with SSH remote via TCP+token.</p>
       <div class="hero-meta">
         <span class="pill">v0.1.0</span>
-        <span class="pill">10 crates</span>
+        <span class="pill">11 crates</span>
         <span class="pill pass">verify --quick ✓</span>
         <span class="pill amber">macOS + Linux</span>
       </div>
@@ -166,7 +166,7 @@
         <article class="hud cap-item show" data-cat="layout" data-text="layout tile stack grid save load"><h3>Layouts</h3><p>Tile / Stack / Grid auto + save/load JSON trees.</p></article>
         <article class="hud cap-item show" data-cat="checkpoint" data-text="checkpoint restore snapshot vt replay git mailbox lease ack dead-letter allowlist gc"><h3>Checkpoint + mail</h3><p>VT snapshot replay, per-harness resume, git ref, autocheckpoint/GC, leased Mailbox v2 with dead-letter.</p></article>
         <article class="hud cap-item show" data-cat="remote" data-text="ssh tcp token tunnel remote scoped"><h3>SSH remote</h3><p>TCP listen + scoped auth tokens (<code>admin|agent|readonly</code>); <code>aibterm remote ssh</code>.</p></article>
-        <article class="hud cap-item show" data-cat="agent" data-text="mcp harness claude opencode cursor-agent schema lazy swarm supervision"><h3>Harness + MCP</h3><p>Spawn harnesses, agent supervision, <code>swarm.toml</code>, and 26 typed MCP tools with lazy connect.</p></article>
+        <article class="hud cap-item show" data-cat="agent" data-text="mcp harness claude opencode cursor-agent schema lazy swarm supervision"><h3>Harness + MCP</h3><p>Spawn harnesses, agent supervision, <code>swarm.toml</code>, and 27 typed MCP tools with lazy connect.</p></article>
         <article class="hud cap-item show" data-cat="session" data-text="gui tui help drag drop context menu palette scrollback reconnect"><h3>TUI / GUI UX</h3><p>Command palette, splits, scrollback, help, menus, drag/drop, auto-reconnect.</p></article>
       </div>
     </section>
@@ -211,7 +211,7 @@ AIBTERM_TCP=127.0.0.1:7422 aibterm status  # second terminal with AIBTERM_TOKEN 
         <a class="hud" href="TESTING.md"><h3>Testing</h3><p>verify.sh gates &amp; smoke.</p></a>
         <a class="hud" href="EVIDENCE.md"><h3>Evidence</h3><p>Command → result log.</p></a>
         <a class="hud" href="adr/001-daemon-ipc-vt.md"><h3>ADR 001</h3><p>Daemon IPC &amp; VT choice.</p></a>
-        <a class="hud" href="adr/002-pty-shim-ownership.md"><h3>ADR 002</h3><p>Proposed Phase 5 per-PTY shim.</p></a>
+        <a class="hud" href="adr/002-pty-shim-ownership.md"><h3>ADR 002</h3><p>Accepted Phase 5 per-PTY shim.</p></a>
         <a class="hud" href="README.md"><h3>Docs index</h3><p>Reading order &amp; gallery.</p></a>
       </div>
     </section>

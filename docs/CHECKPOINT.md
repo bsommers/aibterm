@@ -1,9 +1,9 @@
 ---
-status: COMPLETE — Milestone 5 done; ADR 002 drafted (Phase 5 shim Proposed)
+status: COMPLETE — Phases 0–5 shipped (aibterm-shim opt-in via --pty-backend shim), ops & diagnostics complete
 next: `./scripts/ci-local.sh`
 ---
-# Checkpoint — aibterm Milestones 1–5 complete (ADR 002 drafted) — 2026-12-26
-**Status:** COMPLETE — Milestone 5 done; ADR 002 drafted (Phase 5 shim Proposed)
+# Checkpoint — aibterm Phases 0–5 complete (2026-12-26)
+**Status:** COMPLETE — Phases 0–5 shipped (aibterm-shim opt-in via --pty-backend shim), ops & diagnostics complete
 
 ## Done (with evidence)
 - **Milestone 5 (Phase 3 — Real Checkpoint/Restore & Phase 4 — Multi-Agent)** implemented and verified on `main`:
@@ -53,8 +53,8 @@ next: `./scripts/ci-local.sh`
 
 ## Next steps (exact commands, in order)
 1. `GHOSTTY_RELEASE_DIR=/tmp/ghostty-release ./scripts/verify.sh --quick` → expect `PASS 5/5`.
-2. Review and approve [ADR 002](adr/002-pty-shim-ownership.md) (Proposed) before starting **Phase 5 (`aibterm-shim`)** live PTY survival across `kill -9`.
-3. Optional (only if the user asks): run `./scripts/ci-local.sh` and `git push origin main`.
+2. Run extended soak tests on `--pty-backend shim` across macOS and Linux before flipping the Unix default from `direct` to `shim`.
+3. Windows ConPTY crash survival remains deferred.
 
 ## Open questions
-- Phase 5 `aibterm-shim` live PTY survival is specified in [ADR 002](adr/002-pty-shim-ownership.md) and awaits approval before implementation.
+- None blocking. `aibterm-shim` ships opt-in behind `--pty-backend shim` per [ADR 002](adr/002-pty-shim-ownership.md) (Accepted).

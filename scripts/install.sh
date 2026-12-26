@@ -6,7 +6,7 @@ TOOL_NAME="aibterm"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MARKER_FILE=".installed-by-$TOOL_NAME"
-BINS=(aibterm aibtermd aibterm-tui aibterm-gui aibterm-mcp)
+BINS=(aibterm aibtermd aibterm-tui aibterm-gui aibterm-mcp aibterm-shim)
 
 SCOPE="local"
 PREFIX="${PREFIX:-}"
@@ -132,7 +132,7 @@ check_writable "$BIN_DIR"
 
 if [ "$SKIP_BUILD" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
   echo "Building release binaries…" >&2
-  (cd "$REPO_ROOT" && cargo build --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-gui -p aibterm-mcp)
+  (cd "$REPO_ROOT" && cargo build --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-gui -p aibterm-mcp -p aibterm-shim)
 fi
 
 # Build runs from the workspace root, including for relative target paths.

@@ -24,7 +24,8 @@ Paths below are relative to `AIBTERM_HOME`, normally `~/.aibterm`. Installer cop
 | `sessions.json` | Session launch metadata and layout for automatic startup restore |
 | `layouts/` | Named layout trees. Saving a layout does not capture process state. |
 | `checkpoints/` | Screen snapshots, launch metadata and best-effort Git references |
-| `mail/` and `mail/dead-letter/` | Queued, leased and failed messages |
+| `mail/` and `mail/dead-letter/` | Queued, leased, failed, and replayed (`dead-letter/replayed/`) messages |
+| `shims/` | Private Unix control sockets and locks for opt-in `aibterm-shim` sessions (`--pty-backend shim`) |
 | `gui-prefs.json` | GUI preferences |
 | `aibtermd.log` and `aibtermd.log.1` | Current and rotated logs when file logging is enabled |
 | `auth.token` | Generated TCP credential when no primary token is supplied |
@@ -34,7 +35,7 @@ Protect this directory and backups as private data. Terminal output, shell argum
 ## Choose a recovery method
 
 - **Lost the window.** Leave the daemon running. Reopen `aibterm gui` or `aibterm tui`. Use `aibterm session list` to locate the original shell.
-- **Daemon restarted.** The journal relaunches sessions with their IDs and reconstructs the layout. The new programs have new process state. Check for interrupted work before repeating a command.
+- **Daemon restarted.** In default `direct` mode, the journal relaunches sessions with their IDs and reconstructs the layout (new process state). With opt-in `--pty-backend shim`, `aibtermd` re-adopts live `aibterm-shim` processes on `SIGTERM`/`SIGINT`/`SIGKILL` so shells and running commands stay alive, replaying buffered output (with a truncation marker if output exceeded the ring cap while offline). `aibterm daemon stop` ends shims cleanly.
 - **Need an earlier screen.** List checkpoints, then use `aibterm checkpoint restore CHECKPOINT_ID`. Inspect the new session ID. Screen replay does not rerun the commands shown. A recorded Git reference does not roll back files. Harness resume depends on the installed agent.
 - **Investigating a bad journal.** On normal startup, the daemon moves a malformed or unsupported journal to `sessions.json.rejected-<uuid>` and starts empty unless it can recover current-schema sessions by dropping only the invalid layout. If it cannot read or move the original, it disables journal writes to protect that copy. If only some processes fail to start, their records remain in the journal for another attempt on the next restart. Check `journal_error` for the cause. The warning remains for that daemon run even after successful saves.
 - **Recovering manually.** Preserve the data directory with the daemon stopped before trying `aibtermd --no-restore`. Starting empty and shutting down can replace the journal. Use a separate `AIBTERM_HOME` for experiments.

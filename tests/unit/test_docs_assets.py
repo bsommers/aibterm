@@ -88,7 +88,14 @@ def test_installer_respects_cargo_target_directory(tmp_path: Path) -> None:
     prefix = tmp_path / "installation"
     release = target / "release"
     release.mkdir(parents=True)
-    binaries = ["aibterm", "aibtermd", "aibterm-tui", "aibterm-gui", "aibterm-mcp"]
+    binaries = [
+        "aibterm",
+        "aibtermd",
+        "aibterm-tui",
+        "aibterm-gui",
+        "aibterm-mcp",
+        "aibterm-shim",
+    ]
     for name in binaries:
         source = release / name
         source.write_text(name)

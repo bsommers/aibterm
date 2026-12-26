@@ -20,16 +20,16 @@ aibtermd --listen 127.0.0.1:7422
 
 ## Prefer MCP tools
 
-Run `aibterm-mcp` as an MCP stdio server (lazy-connects to `aibtermd` on first `tools/call`; 26 typed JSON-Schema tools). Tools:
+Run `aibterm-mcp` as an MCP stdio server (lazy-connects to `aibtermd` on first `tools/call`; 27 typed JSON-Schema tools). Tools:
 
 | Tool | Purpose |
 |------|---------|
-| `daemon_status` / `daemon_health` | Status & health (liveness, journal, log file) |
+| `daemon_status` / `daemon_health` | Status & health (liveness, journal, log file, mailbox health, scrubbed env markers) |
 | `help` | Full help text |
 | `session_create` / `session_list` / `session_screen` / `session_write` / `session_kill` | PTY control |
 | `layout_get` / `layout_auto` / `layout_save` / `layout_load` | Pane layouts |
 | `checkpoint_create` / `checkpoint_list` / `checkpoint_restore` / `checkpoint_gc` | Agent-aware checkpoints, VT replay, git ref, retention GC |
-| `mailbox_send` / `mailbox_recv` / `mailbox_ack` / `mailbox_nack` / `mailbox_dead_letters` | Durable leased Mailbox v2 (TTL, ack/nack, dead-letter) |
+| `mailbox_send` / `mailbox_recv` / `mailbox_ack` / `mailbox_nack` / `mailbox_dead_letters` / `mailbox_dead_letter_replay` | Durable leased Mailbox v2 (TTL, ack/nack, dead-letter & replay) |
 | `harness_spawn` / `harness_signal` / `harness_list` | cursor-agent, claude, opencode, … |
 | `agent_list` / `swarm_launch` | Agent supervision listing & `swarm.toml` staggered launch |
 
@@ -51,6 +51,7 @@ aibterm mail recv session:<id> [--wait-ms MS] [--lease-ms MS]
 aibterm mail ack <id> [--token TOKEN]
 aibterm mail nack <id> [--token TOKEN] [--no-requeue]
 aibterm mail dead-letters [--agent AGENT]
+aibterm mail replay <id> [--dry-run]
 aibterm harness spawn claude
 aibterm agent list [--group GROUP]
 aibterm swarm launch swarm.toml
@@ -58,7 +59,7 @@ aibterm swarm list [--group GROUP]
 aibterm remote ssh user@host   # SSH -L tunnel helper
 ```
 
-Scoped auth tokens & autocheckpoint daemon flags: `aibtermd --scoped-token readonly:<tok>` (repeatable; `admin|agent|readonly`, or `AIBTERM_SCOPED_TOKENS`), `--autocheckpoint-secs 300` (`0` disables), `--autocheckpoint-keep 20`.
+Daemon flags: `aibtermd --scoped-token readonly:<tok>` (repeatable; `admin|agent|readonly`, or `AIBTERM_SCOPED_TOKENS`), `--autocheckpoint-secs 300` (`0` disables), `--autocheckpoint-keep 20`, `--pty-backend direct|shim` (default `direct`, or `AIBTERM_PTY_BACKEND`; opt-in live PTY survival across `kill -9` on macOS/Linux via `aibterm-shim`).
 
 ## SSH remote
 

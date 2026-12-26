@@ -45,6 +45,7 @@ Each command is a symlink to an installed copy. `XDG_BIN_HOME` overrides the loc
 | `aibterm-gui` | Native desktop window |
 | `aibterm-tui` | Interactive terminal client |
 | `aibterm-mcp` | Agent server over standard input and output |
+| `aibterm-shim` | Unix-only per-PTY shim for live survival across daemon restarts (`--pty-backend shim`) |
 
 ```bash
 command -v aibterm-gui
@@ -76,6 +77,9 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_LOG_FILE` | Daemon rotating log file path (default `~/.aibterm/aibtermd.log`) |
 | `AIBTERM_LOG_FORMAT` | Daemon log file format: `json` (default) or `text` |
 | `AIBTERM_NO_RESTORE` | Set to `true`/`1` to skip restoring `sessions.json` on startup |
+| `AIBTERM_PTY_BACKEND` | PTY ownership backend: `direct` (default) or `shim` (Unix per-PTY `aibterm-shim`) |
+| `AIBTERM_SHIM_BIN` | Optional explicit path to `aibterm-shim` binary |
+| `AIBTERM_SHIM_RING_BYTES` | Per-shim output ring buffer size in bytes (default `1048576`, minimum `1024`) |
 | `AIBTERM_SCOPED_TOKENS` | Comma-separated `SCOPE:TOKEN` entries (`admin`, `agent`, `readonly`) |
 | `AIBTERM_AUTOCHECKPOINT_SECS` | Periodic autocheckpoint interval in seconds (default `300`, `0` disables) |
 | `AIBTERM_AUTOCHECKPOINT_KEEP` | Checkpoints retained per session by autocheckpoint GC (default `20`) |
@@ -111,6 +115,7 @@ aibterm mail recv session:<id> [--wait-ms MS] [--lease-ms MS]
 aibterm mail ack <id> [--token TOKEN]
 aibterm mail nack <id> [--token TOKEN] [--no-requeue]
 aibterm mail dead-letters [--agent AGENT]
+aibterm mail replay <id> [--dry-run]
 aibterm harness list | spawn <kind> [--cwd PATH] | signal <id> <pause|resume|restart>
 aibterm agent list [--group GROUP]
 aibterm swarm launch <file>
@@ -139,4 +144,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## MCP
 
-Run `aibterm-mcp` directly or `cargo run -p aibterm-mcp` from the checkout. See [all 26 tools, arguments and access scopes](interfaces.md).
+Run `aibterm-mcp` directly or `cargo run -p aibterm-mcp` from the checkout. See [all 27 tools, arguments and access scopes](interfaces.md).

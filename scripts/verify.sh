@@ -36,6 +36,10 @@ all_stages() {
     echo -e "unit\tunit"
     # Crate-level integration tests (virtual workspace has no root [[test]])
     echo -e "integration:daemon_roundtrip\tintegration"
+    echo -e "integration:journal_recovery\tintegration"
+    echo -e "integration:ops_diagnostics\tintegration"
+    echo -e "integration:shim_tests\tintegration"
+    echo -e "integration:shim_survival\tintegration"
     echo -e "smoke:smoke_core\tsmoke"
   fi
   local t f b
@@ -63,7 +67,7 @@ stage_exists() {
   local s="$1" tier="${1%%:*}" name="${1#*:}"
   if [ -f Cargo.toml ]; then
     case "$s" in
-      fmt|lint|unit|smoke:smoke_core|integration:daemon_roundtrip|unit:test_docs_assets) return 0 ;;
+      fmt|lint|unit|smoke:smoke_core|integration:daemon_roundtrip|integration:journal_recovery|integration:ops_diagnostics|integration:shim_tests|integration:shim_survival|unit:test_docs_assets) return 0 ;;
       *:*)
         [ -f "tests/$tier/$name.py" ] || [ -f "tests/$tier/$name.rs" ] || [ -f "tests/$name.rs" ]
         return $? ;;
@@ -98,6 +102,23 @@ run_stage() {
         ;;
       integration:daemon_roundtrip)
         cmd=(cargo test -q -p aibterm-daemon --test daemon_roundtrip --no-fail-fast)
+        [ -n "$m" ] && cmd+=(-- "$m")
+        ;;
+      integration:journal_recovery)
+        cmd=(cargo test -q -p aibterm-daemon --test journal_recovery --no-fail-fast)
+        [ -n "$m" ] && cmd+=(-- "$m")
+        ;;
+      integration:ops_diagnostics)
+        cmd=(cargo test -q -p aibterm-daemon --test ops_diagnostics --no-fail-fast)
+        [ -n "$m" ] && cmd+=(-- "$m")
+        ;;
+      integration:shim_tests)
+        cmd=(cargo test -q -p aibterm-shim --test shim_tests --no-fail-fast)
+        [ -n "$m" ] && cmd+=(-- "$m")
+        ;;
+      integration:shim_survival)
+        cargo build -q -p aibterm-shim || return $?
+        cmd=(cargo test -q -p aibterm-daemon --test shim_survival --no-fail-fast)
         [ -n "$m" ] && cmd+=(-- "$m")
         ;;
       unit:test_docs_assets)

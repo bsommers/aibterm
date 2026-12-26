@@ -4,7 +4,7 @@
 
 ## Find the code for a change
 
-Each workspace member has a separate Cargo package. Five produce executables. The other five supply libraries. Start with the row that owns the behavior, then check its callers.
+Each workspace member has a separate Cargo package. Six produce executables (five cross-platform plus Unix-only `aibterm-shim`). The other five supply libraries. Start with the row that owns the behavior, then check its callers.
 
 | Package | Entry point | What to change here |
 |---|---|---|
@@ -12,6 +12,7 @@ Each workspace member has a separate Cargo package. Five produce executables. Th
 | aibterm-client | [lib.rs](../crates/aibterm-client/src/lib.rs), [daemon.rs](../crates/aibterm-client/src/daemon.rs) | Connection setup, handshake, retries, local process lifecycle |
 | aibterm-daemon | [main.rs](../crates/aibterm-daemon/src/main.rs), [server.rs](../crates/aibterm-daemon/src/server.rs), [state.rs](../crates/aibterm-daemon/src/state.rs) | `aibtermd` startup, access checks, dispatch and supervision |
 | aibterm-pty | [lib.rs](../crates/aibterm-pty/src/lib.rs) | Spawn, resize, terminal input and inherited session markers |
+| aibterm-shim | [main.rs](../crates/aibterm-shim/src/main.rs), [server.rs](../crates/aibterm-shim/src/server.rs), [client.rs](../crates/aibterm-shim/src/client.rs) | Unix-only per-PTY owner, ring buffer, and control socket (ADR 002) |
 | aibterm-vt | [lib.rs](../crates/aibterm-vt/src/lib.rs) | Screen state, snapshots, input encoding and terminal rendering data |
 | aibterm-harness | [lib.rs](../crates/aibterm-harness/src/lib.rs) | Tool detection, launch arguments and resume behavior |
 | aibterm-cli | [main.rs](../crates/aibterm-cli/src/main.rs), [service.rs](../crates/aibterm-cli/src/service.rs) | `aibterm` commands, output, launchd and systemd units |
@@ -46,7 +47,7 @@ Open `doc/aibterm_core/index.html` inside Cargo's target directory. Rustdoc list
 
 ## Repository operations
 
-- [Installer](../scripts/install.sh) copies the five binaries and creates links. [Verification](../scripts/verify.sh) writes stage logs and JUnit output under `target/verify/` in the checkout, even with an external Cargo target.
+- [Installer](../scripts/install.sh) copies the six binaries and creates links. [Verification](../scripts/verify.sh) writes stage logs and JUnit output under `target/verify/` in the checkout, even with an external Cargo target.
 - [CI](../.github/workflows/ci.yml) runs local verification on Linux. macOS jobs run on manual dispatch and version tags. [Release](../.github/workflows/release.yml) packages versioned binaries. Review the tag before triggering release publication.
 - [Pages](../.github/workflows/pages.yml) publishes the documentation directory. Edit [the showcase](index.html) alongside the Markdown. [Graphics source](../scripts/render-graphics.py) generates the diagram assets.
-- [Decision records](adr/001-daemon-ipc-vt.md), [review notes](reviews/2026-12-24/REVIEW.md) and [the resilience plan](PLAN-resilience.md) capture design history. Check current behavior against the code and test suite before relying on older phase descriptions.
+- [Decision records](adr/001-daemon-ipc-vt.md) and [ADR 002](adr/002-pty-shim-ownership.md), [review notes](reviews/2026-12-24/REVIEW.md) and [the resilience plan](PLAN-resilience.md) capture design history. Check current behavior against the code and test suite before relying on older phase descriptions.
