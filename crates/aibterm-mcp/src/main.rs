@@ -288,6 +288,15 @@ fn tool_defs() -> Vec<Value> {
             &[],
         ),
         tool_def(
+            "mailbox_dead_letter_replay",
+            "Preview or replay a dead-lettered mailbox message by ID",
+            json!({
+                "id": { "type": "string", "description": "Dead-letter message UUID" },
+                "dry_run": { "type": "boolean", "description": "Preview replay without mutating queues (default false)" }
+            }),
+            &["id"],
+        ),
+        tool_def(
             "agent_list",
             "List sessions with agent lifecycle metadata",
             json!({
@@ -599,6 +608,14 @@ fn build_command(name: &str, args: &Value) -> Result<Command> {
                 .and_then(|v| v.as_str())
                 .map(AgentAddr::named),
         },
+        "mailbox_dead_letter_replay" => Command::MailboxDeadLetterReplay {
+            id: args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("id required"))?
+                .to_string(),
+            dry_run: parse_opt_bool(args, "dry_run")?.unwrap_or(false),
+        },
         "agent_list" => Command::AgentList {
             group: args
                 .get("group")
@@ -747,13 +764,16 @@ mod tests {
         .await
         .expect("tools/list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
         assert!(tools.iter().any(|t| t["name"] == "layout_get"));
         assert!(tools.iter().any(|t| t["name"] == "daemon_health"));
         assert!(tools.iter().any(|t| t["name"] == "checkpoint_gc"));
         assert!(tools.iter().any(|t| t["name"] == "mailbox_ack"));
         assert!(tools.iter().any(|t| t["name"] == "mailbox_nack"));
         assert!(tools.iter().any(|t| t["name"] == "mailbox_dead_letters"));
+        assert!(tools
+            .iter()
+            .any(|t| t["name"] == "mailbox_dead_letter_replay"));
         assert!(tools.iter().any(|t| t["name"] == "agent_list"));
         assert!(tools.iter().any(|t| t["name"] == "swarm_launch"));
         for tool in tools {
@@ -863,7 +883,7 @@ mod tests {
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "aibterm");
         assert_eq!(lines[1]["id"], 2);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 27);
         assert_eq!(lines[2]["error"]["code"], -32700);
         assert_eq!(lines[3]["id"], 3);
         assert_eq!(lines[3]["result"], json!({}));
@@ -906,6 +926,8 @@ mod tests {
                         journal_ok: true,
                         journal_error: None,
                         log_file: Some("/tmp/aibtermd.log".into()),
+                        mailbox: MailboxHealth::default(),
+                        scrubbed_env_markers: vec![],
                     }),
                     (3, Command::LayoutGet) => CommandResult::Layout(LayoutSpec::default()),
                     _ => CommandResult::Error {
@@ -991,6 +1013,10 @@ mod tests {
             ("checkpoint_gc", json!({ "max_age_secs": -1 })),
             ("checkpoint_gc", json!({ "max_age_secs": 1.5 })),
             ("mailbox_nack", json!({ "id": "abc", "requeue": "yes" })),
+            (
+                "mailbox_dead_letter_replay",
+                json!({ "id": "abc", "dry_run": "yes" }),
+            ),
         ];
 
         for (i, (name, args)) in cases.iter().enumerate() {

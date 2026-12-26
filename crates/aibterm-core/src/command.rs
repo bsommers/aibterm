@@ -548,6 +548,35 @@ pub struct MailEnvelope {
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_letter_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_to: Option<String>,
+}
+
+/// Read-only mailbox queue counts and persistence health.
+/// Never contains message bodies, subjects, or lease tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxHealth {
+    pub pending: usize,
+    pub leased: usize,
+    pub dead_letters: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_pending_age_secs: Option<u64>,
+    #[serde(default)]
+    pub persistence_failures: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailReplayResult {
+    pub source_id: String,
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_id: Option<String>,
+    pub to: AgentAddr,
+    pub subject: String,
+    #[serde(default)]
+    pub already_replayed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -582,6 +611,11 @@ pub struct DaemonHealth {
     pub journal_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_file: Option<String>,
+    #[serde(default)]
+    pub mailbox: MailboxHealth,
+    /// Names only of inherited session-marker env vars scrubbed from child PTYs.
+    #[serde(default)]
+    pub scrubbed_env_markers: Vec<String>,
 }
 
 /// One entry of a batched `ScreensRead`.
@@ -769,6 +803,11 @@ pub enum Command {
         #[serde(default)]
         agent: Option<AgentAddr>,
     },
+    MailboxDeadLetterReplay {
+        id: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
     AgentList {
         #[serde(default)]
         group: Option<String>,
@@ -856,6 +895,7 @@ pub enum CommandResult {
     MailList {
         messages: Vec<MailEnvelope>,
     },
+    MailReplay(MailReplayResult),
     MailEmpty,
     HarnessList {
         harnesses: Vec<HarnessListEntry>,
@@ -963,10 +1003,26 @@ mod tests {
             journal_ok: true,
             journal_error: None,
             log_file: Some("/tmp/aibtermd.log".into()),
+            mailbox: MailboxHealth {
+                pending: 2,
+                leased: 1,
+                dead_letters: 3,
+                oldest_pending_age_secs: Some(12),
+                persistence_failures: 1,
+            },
+            scrubbed_env_markers: vec!["CODEX_THREAD_ID".into(), "TMUX".into()],
         });
         let json = serde_json::to_string(&r).unwrap();
         let back: CommandResult = serde_json::from_str(&json).unwrap();
         assert_eq!(back, r);
+
+        // Legacy DaemonHealth without mailbox or scrubbed_env_markers still deserializes.
+        let legacy_health: DaemonHealth = serde_json::from_str(
+            r#"{"healthy":true,"version":"0.1.0","protocol":1,"pid":1,"uptime_secs":0,"socket":"/tmp/s","tcp_listen":null,"sessions_total":0,"sessions_alive":0,"sessions_exited":0,"restored_sessions":0,"connections_active":0,"connections_limit":10,"journal_path":"/tmp/j","journal_ok":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_health.mailbox, MailboxHealth::default());
+        assert!(legacy_health.scrubbed_env_markers.is_empty());
     }
 
     #[test]
@@ -1005,6 +1061,20 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_mail.delivery_count, 0);
         assert!(legacy_mail.lease_token.is_none());
+        assert!(legacy_mail.replayed_from.is_none());
+        assert!(legacy_mail.replayed_to.is_none());
+
+        let replay = CommandResult::MailReplay(MailReplayResult {
+            source_id: "src-1".into(),
+            dry_run: false,
+            replayed_id: Some("new-1".into()),
+            to: AgentAddr::named("worker"),
+            subject: "retry".into(),
+            already_replayed: false,
+        });
+        let replay_json = serde_json::to_string(&replay).unwrap();
+        let replay_back: CommandResult = serde_json::from_str(&replay_json).unwrap();
+        assert_eq!(replay_back, replay);
 
         assert_eq!(
             AgentRestartPolicy::parse("on-failure").unwrap(),

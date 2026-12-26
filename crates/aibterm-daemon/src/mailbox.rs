@@ -1,6 +1,9 @@
 //! Durable Mailbox v2: leases, ack/nack, TTL expiry, and dead-letter queue.
 
-use aibterm_core::{ensure_private_dir, mail_dir, AgentAddr, AibError, MailEnvelope, MailMessage};
+use aibterm_core::{
+    ensure_private_dir, is_valid_name, mail_dir, AgentAddr, AibError, MailEnvelope, MailMessage,
+    MailReplayResult, MailboxHealth,
+};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -32,12 +35,23 @@ pub struct StagedTake {
     pub delivery: Option<StagedDelivery>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PreparedReplay {
+    pub source_id: String,
+    pub replayed: MailEnvelope,
+    pub archived: MailEnvelope,
+    pub result: MailReplayResult,
+}
+
 pub struct Mailbox {
     queues: HashMap<String, VecDeque<MailEnvelope>>,
     leased: HashMap<String, MailEnvelope>,
     dead_letters: Vec<MailEnvelope>,
+    replayed_dead_letters: HashMap<String, MailEnvelope>,
     dir: PathBuf,
     dead_letter_dir: PathBuf,
+    replayed_dir: PathBuf,
+    persistence_failures: u64,
 }
 
 impl Mailbox {
@@ -49,6 +63,8 @@ impl Mailbox {
         ensure_private_dir(&dir)?;
         let dead_letter_dir = dir.join("dead-letter");
         ensure_private_dir(&dead_letter_dir)?;
+        let replayed_dir = dead_letter_dir.join("replayed");
+        ensure_private_dir(&replayed_dir)?;
 
         let mut pending: Vec<MailEnvelope> = Vec::new();
         let mut leased: HashMap<String, MailEnvelope> = HashMap::new();
@@ -77,6 +93,26 @@ impl Mailbox {
             queues.entry(env.to.0.clone()).or_default().push_back(env);
         }
 
+        let mut replayed_dead_letters: HashMap<String, MailEnvelope> = HashMap::new();
+        for entry in fs::read_dir(&replayed_dir)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            match fs::read(&path).map_err(anyhow::Error::from).and_then(|d| {
+                serde_json::from_slice::<MailEnvelope>(&d).map_err(anyhow::Error::from)
+            }) {
+                Ok(env) => {
+                    replayed_dead_letters.insert(env.id.clone(), env);
+                }
+                Err(e) => tracing::warn!(
+                    "skipping corrupt replayed dead-letter {}: {e}",
+                    path.display()
+                ),
+            }
+        }
+
         let mut dead_letters: Vec<MailEnvelope> = Vec::new();
         for entry in fs::read_dir(&dead_letter_dir)? {
             let Ok(entry) = entry else { continue };
@@ -87,7 +123,16 @@ impl Mailbox {
             match fs::read(&path).map_err(anyhow::Error::from).and_then(|d| {
                 serde_json::from_slice::<MailEnvelope>(&d).map_err(anyhow::Error::from)
             }) {
-                Ok(env) => dead_letters.push(env),
+                Ok(env) => {
+                    if replayed_dead_letters.contains_key(&env.id) {
+                        tracing::debug!(
+                            mail_id = %env.id,
+                            "skipping active dead-letter already archived as replayed"
+                        );
+                        continue;
+                    }
+                    dead_letters.push(env);
+                }
                 Err(e) => tracing::warn!("skipping corrupt dead-letter {}: {e}", path.display()),
             }
         }
@@ -97,11 +142,19 @@ impl Mailbox {
             queues,
             leased,
             dead_letters,
+            replayed_dead_letters,
             dir,
             dead_letter_dir,
+            replayed_dir,
+            persistence_failures: 0,
         };
         let ops = mb.reclaim_expired();
-        let _ = Self::apply_disk_ops_in(&mb.dir, &mb.dead_letter_dir, ops);
+        if !ops.is_empty() {
+            if let Err(e) = Self::apply_disk_ops_in(&mb.dir, &mb.dead_letter_dir, ops) {
+                tracing::warn!(error = %e, "mailbox startup reclaim persistence failed");
+                mb.record_persistence_failure();
+            }
+        }
         Ok(mb)
     }
 
@@ -111,6 +164,43 @@ impl Mailbox {
 
     pub fn dead_letter_dir(&self) -> &Path {
         &self.dead_letter_dir
+    }
+
+    pub fn replayed_dir(&self) -> &Path {
+        &self.replayed_dir
+    }
+
+    pub fn record_persistence_failure(&mut self) {
+        self.persistence_failures = self.persistence_failures.saturating_add(1);
+    }
+
+    /// Compute read-only mailbox health metrics without exposing message bodies,
+    /// subjects, or lease tokens.
+    pub fn health(&self) -> MailboxHealth {
+        let now = Utc::now();
+        let mut pending = 0usize;
+        let mut oldest_dt: Option<DateTime<Utc>> = None;
+        for q in self.queues.values() {
+            pending += q.len();
+            for env in q {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&env.created_at) {
+                    let utc = dt.with_timezone(&Utc);
+                    oldest_dt = Some(match oldest_dt {
+                        Some(cur) if cur <= utc => cur,
+                        _ => utc,
+                    });
+                }
+            }
+        }
+        let oldest_pending_age_secs =
+            oldest_dt.map(|dt| now.signed_duration_since(dt).num_seconds().max(0) as u64);
+        MailboxHealth {
+            pending,
+            leased: self.leased.len(),
+            dead_letters: self.dead_letters.len(),
+            oldest_pending_age_secs,
+            persistence_failures: self.persistence_failures,
+        }
     }
 
     // Persist only timestamps that the RFC 3339 reader can recover on restart.
@@ -148,6 +238,8 @@ impl Mailbox {
             max_deliveries: msg.max_deliveries.or(Some(DEFAULT_MAX_DELIVERIES)),
             expires_at,
             dead_letter_reason: None,
+            replayed_from: None,
+            replayed_to: None,
         })
     }
 
@@ -524,6 +616,109 @@ impl Mailbox {
         (list, ops)
     }
 
+    /// Preview a dead-letter replay without mutating memory or disk.
+    pub fn preview_dead_letter_replay(&self, id: &str) -> Result<MailReplayResult, AibError> {
+        if !is_valid_name(id) {
+            return Err(AibError::msg(format!("invalid dead-letter id `{id}`")));
+        }
+        if let Some(env) = self.replayed_dead_letters.get(id) {
+            return Ok(MailReplayResult {
+                source_id: env.id.clone(),
+                dry_run: true,
+                replayed_id: None,
+                to: env.to.clone(),
+                subject: env.subject.clone(),
+                already_replayed: true,
+            });
+        }
+        let Some(env) = self.dead_letters.iter().find(|e| e.id == id) else {
+            return Err(AibError::msg(format!(
+                "no dead-letter message with id `{id}`"
+            )));
+        };
+        let archived_on_disk = self.replayed_dir.join(format!("{id}.json")).exists();
+        Ok(MailReplayResult {
+            source_id: env.id.clone(),
+            dry_run: true,
+            replayed_id: None,
+            to: env.to.clone(),
+            subject: env.subject.clone(),
+            already_replayed: env.replayed_to.is_some() || archived_on_disk,
+        })
+    }
+
+    /// Prepare a live dead-letter replay without mutating memory or disk.
+    /// Callers must persist `prepared.replayed` to `dir()` FIRST before writing
+    /// `prepared.archived` to `replayed_dir()` and removing the active dead-letter.
+    pub fn prepare_dead_letter_replay(&self, id: &str) -> Result<PreparedReplay, AibError> {
+        if !is_valid_name(id) {
+            return Err(AibError::msg(format!("invalid dead-letter id `{id}`")));
+        }
+        if let Some(env) = self.replayed_dead_letters.get(id) {
+            let target = env.replayed_to.as_deref().unwrap_or("unknown");
+            return Err(AibError::msg(format!(
+                "dead letter {id} was already replayed as {target}"
+            )));
+        }
+        let Some(env) = self.dead_letters.iter().find(|e| e.id == id) else {
+            return Err(AibError::msg(format!(
+                "no dead-letter message with id `{id}`"
+            )));
+        };
+        if let Some(ref target) = env.replayed_to {
+            return Err(AibError::msg(format!(
+                "dead letter {id} was already replayed as {target}"
+            )));
+        }
+        if self.replayed_dir.join(format!("{id}.json")).exists() {
+            return Err(AibError::msg(format!(
+                "dead letter {id} was already replayed"
+            )));
+        }
+
+        let new_id = Uuid::new_v4().to_string();
+        let replayed = MailEnvelope {
+            id: new_id.clone(),
+            to: env.to.clone(),
+            from: env.from.clone(),
+            subject: env.subject.clone(),
+            body: env.body.clone(),
+            created_at: Utc::now().to_rfc3339(),
+            lease_token: None,
+            lease_expires_at: None,
+            delivery_count: 0,
+            max_deliveries: env.max_deliveries.or(Some(DEFAULT_MAX_DELIVERIES)),
+            expires_at: None,
+            dead_letter_reason: None,
+            replayed_from: Some(env.id.clone()),
+            replayed_to: None,
+        };
+        let mut archived = env.clone();
+        archived.replayed_to = Some(new_id.clone());
+        let result = MailReplayResult {
+            source_id: env.id.clone(),
+            dry_run: false,
+            replayed_id: Some(new_id),
+            to: env.to.clone(),
+            subject: env.subject.clone(),
+            already_replayed: false,
+        };
+        Ok(PreparedReplay {
+            source_id: env.id.clone(),
+            replayed,
+            archived,
+            result,
+        })
+    }
+
+    /// Finalize a prepared replay after disk writes succeed.
+    pub fn commit_dead_letter_replay(&mut self, prepared: &PreparedReplay) {
+        self.dead_letters.retain(|e| e.id != prepared.source_id);
+        self.replayed_dead_letters
+            .insert(prepared.source_id.clone(), prepared.archived.clone());
+        self.enqueue(prepared.replayed.clone());
+    }
+
     #[allow(dead_code)]
     pub fn take_next(&mut self, agent: &AgentAddr) -> Option<(MailEnvelope, PathBuf)> {
         let q = self.queues.entry(agent.0.clone()).or_default();
@@ -816,5 +1011,107 @@ mod tests {
         mb.commit_ack(&sent.id);
         assert!(mb.prepare_ack(&sent.id, tok).is_err());
         assert!(!dir.path().join(format!("{}.json", sent.id)).exists());
+    }
+
+    #[test]
+    fn health_tracks_counts_oldest_age_and_persistence_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentAddr::named("worker");
+        let mut mb = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+        assert_eq!(mb.health(), MailboxHealth::default());
+
+        let _sent = mb.send(agent.clone(), msg("leased-subject")).unwrap();
+        let (leased, ops) = mb.take_next_or_lease(&agent, Some(5_000)).unwrap();
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops).unwrap();
+        let tok = leased.unwrap().lease_token.unwrap();
+
+        let mut old = Mailbox::make_envelope(agent.clone(), msg("old-subject")).unwrap();
+        old.body = "super-secret-body".into();
+        old.created_at = (Utc::now() - ChronoDuration::seconds(30)).to_rfc3339();
+        Mailbox::persist_envelope(mb.dir(), &old).unwrap();
+        mb.enqueue(old);
+
+        mb.record_persistence_failure();
+        let h = mb.health();
+        assert_eq!(h.pending, 1);
+        assert_eq!(h.leased, 1);
+        assert_eq!(h.dead_letters, 0);
+        assert!(h.oldest_pending_age_secs.unwrap() >= 25);
+        assert_eq!(h.persistence_failures, 1);
+
+        let json = serde_json::to_string(&h).unwrap();
+        assert!(!json.contains("super-secret-body"));
+        assert!(!json.contains("old-subject"));
+        assert!(!json.contains("leased-subject"));
+        assert!(!json.contains(&tok));
+    }
+
+    #[test]
+    fn dead_letter_replay_preview_live_rejects_traversal_and_duplicates_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentAddr::named("worker");
+        let mut mb = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+
+        assert!(mb.preview_dead_letter_replay("../escape").is_err());
+        assert!(mb.prepare_dead_letter_replay("../escape").is_err());
+        assert!(mb.preview_dead_letter_replay("missing-id").is_err());
+
+        let sent = mb.send(agent.clone(), msg("retry-job")).unwrap();
+        let (leased, ops) = mb.take_next_or_lease(&agent, Some(5_000)).unwrap();
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops).unwrap();
+        let leased = leased.unwrap();
+        let (_, nack_op) = mb
+            .prepare_nack(&leased.id, leased.lease_token.as_deref(), false)
+            .unwrap();
+        Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), vec![nack_op]).unwrap();
+        mb.commit_nack(&leased.id, false);
+
+        // Preview leaves state unchanged.
+        let preview = mb.preview_dead_letter_replay(&sent.id).unwrap();
+        assert!(preview.dry_run);
+        assert!(preview.replayed_id.is_none());
+        assert!(!preview.already_replayed);
+        assert_eq!(mb.health().dead_letters, 1);
+        assert_eq!(mb.health().pending, 0);
+
+        // Live replay write-before-archive.
+        let prepared = mb.prepare_dead_letter_replay(&sent.id).unwrap();
+        let new_id = prepared.result.replayed_id.clone().unwrap();
+        assert_ne!(new_id, sent.id);
+        assert_eq!(
+            prepared.replayed.replayed_from.as_deref(),
+            Some(sent.id.as_str())
+        );
+        assert_eq!(
+            prepared.archived.replayed_to.as_deref(),
+            Some(new_id.as_str())
+        );
+
+        Mailbox::persist_envelope(mb.dir(), &prepared.replayed).unwrap();
+        Mailbox::persist_envelope(mb.replayed_dir(), &prepared.archived).unwrap();
+        fs::remove_file(mb.dead_letter_dir().join(format!("{}.json", sent.id))).unwrap();
+        mb.commit_dead_letter_replay(&prepared);
+
+        assert_eq!(mb.health().dead_letters, 0);
+        assert_eq!(mb.health().pending, 1);
+        assert!(mb.prepare_dead_letter_replay(&sent.id).is_err());
+
+        // Duplicate preview reports already_replayed = true.
+        let dup_preview = mb.preview_dead_letter_replay(&sent.id).unwrap();
+        assert!(dup_preview.already_replayed);
+        assert!(dup_preview.replayed_id.is_none());
+
+        // Restart preserves duplicate replay protection and replayed envelope.
+        let mut reloaded = Mailbox::new_in(dir.path().to_path_buf()).unwrap();
+        assert!(reloaded.prepare_dead_letter_replay(&sent.id).is_err());
+        assert!(
+            reloaded
+                .preview_dead_letter_replay(&sent.id)
+                .unwrap()
+                .already_replayed
+        );
+        let got = reloaded.recv(&agent).expect("replayed pending mail");
+        assert_eq!(got.id, new_id);
+        assert_eq!(got.replayed_from.as_deref(), Some(sent.id.as_str()));
     }
 }

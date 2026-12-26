@@ -42,6 +42,8 @@ pub struct DaemonState {
     pub conns: Arc<Semaphore>,
     pub max_connections: usize,
     pub log_file: Option<String>,
+    /// Names only of inherited session-marker env vars scrubbed from child PTYs.
+    pub scrubbed_env_markers: Vec<String>,
     /// Signalled by `DaemonShutdown`; `main` exits gracefully when notified.
     pub shutdown: Arc<Notify>,
 }
@@ -84,6 +86,7 @@ impl DaemonState {
             conns,
             max_connections,
             log_file,
+            scrubbed_env_markers: aibterm_pty::scrubbed_inherited_marker_names(),
             shutdown: Arc::new(Notify::new()),
         })
     }
@@ -586,6 +589,8 @@ async fn dispatch_inner(
                 journal_ok,
                 journal_error,
                 log_file: st.log_file.clone(),
+                mailbox: st.mailbox.health(),
+                scrubbed_env_markers: st.scrubbed_env_markers.clone(),
             })
         }
         Command::DaemonShutdown => {
@@ -1034,10 +1039,14 @@ async fn dispatch_inner(
             let _io_guard = mail_io.lock().await;
             let env = Mailbox::make_envelope(to, msg)?;
             let env_fs = env.clone();
-            run_blocking(move || {
+            if let Err(e) = run_blocking(move || {
                 Mailbox::persist_envelope(&dir, &env_fs).map_err(|e| AibError::msg(e.to_string()))
             })
-            .await?;
+            .await
+            {
+                state.lock().await.mailbox.record_persistence_failure();
+                return Err(e);
+            }
             let mut st = state.lock().await;
             st.mailbox.enqueue(env.clone());
             st.mailbox_notify.notify_waiters();
@@ -1082,8 +1091,10 @@ async fn dispatch_inner(
                         })
                         .await;
                         if let Err(e) = res {
+                            let mut st = state.lock().await;
+                            st.mailbox.record_persistence_failure();
                             if let Some(delivery) = staged.delivery {
-                                state.lock().await.mailbox.rollback_take(delivery.original);
+                                st.mailbox.rollback_take(delivery.original);
                             }
                             return Err(e);
                         }
@@ -1097,7 +1108,9 @@ async fn dispatch_inner(
                         })
                         .await;
                         if let Err(e) = res {
-                            state.lock().await.mailbox.rollback_take(orig);
+                            let mut st = state.lock().await;
+                            st.mailbox.record_persistence_failure();
+                            st.mailbox.rollback_take(orig);
                             return Err(e);
                         }
                         return Ok(CommandResult::Mail(delivered));
@@ -1133,7 +1146,12 @@ async fn dispatch_inner(
                     st.mailbox.dead_letter_dir().to_path_buf(),
                 )
             };
-            run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])).await?;
+            if let Err(e) =
+                run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])).await
+            {
+                state.lock().await.mailbox.record_persistence_failure();
+                return Err(e);
+            }
             state.lock().await.mailbox.commit_ack(&id);
             CommandResult::Empty
         }
@@ -1156,7 +1174,12 @@ async fn dispatch_inner(
                     st.mailbox_notify.clone(),
                 )
             };
-            run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])).await?;
+            if let Err(e) =
+                run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])).await
+            {
+                state.lock().await.mailbox.record_persistence_failure();
+                return Err(e);
+            }
             let requeued = state.lock().await.mailbox.commit_nack(&id, requeue);
             drop(_io_guard);
             if requeued {
@@ -1184,9 +1207,96 @@ async fn dispatch_inner(
                 )
             };
             if !ops.is_empty() {
-                run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops)).await?;
+                if let Err(e) =
+                    run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops)).await
+                {
+                    state.lock().await.mailbox.record_persistence_failure();
+                    return Err(e);
+                }
             }
             CommandResult::MailList { messages }
+        }
+        Command::MailboxDeadLetterReplay { id, dry_run } => {
+            let mail_io = state.lock().await.mailbox_io_lock.clone();
+            let _io_guard = mail_io.lock().await;
+            if dry_run {
+                let preview = state.lock().await.mailbox.preview_dead_letter_replay(&id)?;
+                return Ok(CommandResult::MailReplay(preview));
+            }
+            let (prepared, mail_dir, dl_dir, replayed_dir, notify) = {
+                let st = state.lock().await;
+                let prepared = st.mailbox.prepare_dead_letter_replay(&id)?;
+                (
+                    prepared,
+                    st.mailbox.dir().to_path_buf(),
+                    st.mailbox.dead_letter_dir().to_path_buf(),
+                    st.mailbox.replayed_dir().to_path_buf(),
+                    st.mailbox_notify.clone(),
+                )
+            };
+
+            // Write-before-archive: persist the new pending envelope FIRST.
+            let replayed_fs = prepared.replayed.clone();
+            if let Err(e) = run_blocking(move || {
+                Mailbox::persist_envelope(&mail_dir, &replayed_fs)
+                    .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await
+            {
+                state.lock().await.mailbox.record_persistence_failure();
+                return Err(e);
+            }
+
+            // Only after the pending write succeeds, archive the original.
+            let archived_fs = prepared.archived.clone();
+            let source_id_warn = prepared.source_id.clone();
+            let replayed_id_warn = prepared.replayed.id.clone();
+            if let Err(e) = run_blocking(move || {
+                ensure_private_dir(&replayed_dir).map_err(|e| AibError::msg(e.to_string()))?;
+                Mailbox::persist_envelope(&replayed_dir, &archived_fs)
+                    .map_err(|e| AibError::msg(e.to_string()))
+            })
+            .await
+            {
+                tracing::warn!(
+                    source_id = %source_id_warn,
+                    replayed_id = %replayed_id_warn,
+                    error = %e,
+                    "replayed mail persisted but archiving original dead-letter failed"
+                );
+                state.lock().await.mailbox.record_persistence_failure();
+                return Err(e);
+            }
+
+            // Remove the active dead-letter file (tolerate NotFound).
+            let old_dl_path = dl_dir.join(format!("{}.json", prepared.source_id));
+            let source_id_rm = prepared.source_id.clone();
+            let remove_failed = run_blocking(move || {
+                if let Err(e) = std::fs::remove_file(&old_dl_path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            source_id = %source_id_rm,
+                            path = %old_dl_path.display(),
+                            error = %e,
+                            "failed to remove original dead-letter after replay archive"
+                        );
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await?;
+
+            {
+                let mut st = state.lock().await;
+                if remove_failed {
+                    st.mailbox.record_persistence_failure();
+                }
+                st.mailbox.commit_dead_letter_replay(&prepared);
+            }
+            drop(_io_guard);
+            notify.notify_waiters();
+            CommandResult::MailReplay(prepared.result)
         }
         Command::HarnessSpawn { kind, opts } => {
             let (program, args, cwd) = {

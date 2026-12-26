@@ -45,6 +45,7 @@ The following inventory comes from `tools/list`. Check each tool's `inputSchema`
 | `mailbox_ack` | `id` | `lease_token` |
 | `mailbox_nack` | `id` | `lease_token`, `requeue` |
 | `mailbox_dead_letters` | — | `agent` |
+| `mailbox_dead_letter_replay` | `id` | `dry_run` |
 | `agent_list` | — | `group` |
 | `swarm_launch` | — | `spec`, `toml` |
 | `harness_spawn` | — | `agent_id`, `cwd`, `group`, `kind`, `parent`, `restart_policy`, `role` |
@@ -67,9 +68,9 @@ The response echoes `id` and includes `v` and `result`. The `result.ok` discrimi
 
 | Scope | Allowed operations |
 |---|---|
-| `readonly` | Hello, help, status, health, session and screen reads, current layout, checkpoint, harness, agent and dead-letter listings |
-| `agent` | Read operations plus session creation, attachment, input, resizing and scrolling, checkpoint creation, mailbox operations, metadata updates and UI requests |
-| `admin` | All commands, including shutdown, session kill, restore, garbage collection and swarm launch |
+| `readonly` | Hello, help, status, health, session and screen reads, current layout, checkpoint, harness, agent and dead-letter listings, dead-letter replay preview (`dry_run: true`) |
+| `agent` | Read operations plus session creation, attachment, input, resizing and scrolling, checkpoint creation, mailbox operations (except live dead-letter replay), metadata updates and UI requests |
+| `admin` | All commands, including shutdown, session kill, restore, garbage collection, live dead-letter replay and swarm launch |
 
 See [the permission match](../crates/aibterm-daemon/src/server.rs). Scopes apply to commands across the daemon. They do not isolate individual sessions. Screen reads and dead-letter listings can expose sensitive content. Session input can execute shell commands as the daemon user. Use separate OS accounts for mutually untrusted operators.
 

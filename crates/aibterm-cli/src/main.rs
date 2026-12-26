@@ -264,6 +264,11 @@ enum MailCmd {
         #[arg(long)]
         agent: Option<String>,
     },
+    Replay {
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -478,6 +483,9 @@ async fn main() -> Result<()> {
                     MailCmd::DeadLetters { agent } => Command::MailboxDeadLetters {
                         agent: agent.map(AgentAddr::named),
                     },
+                    MailCmd::Replay { id, dry_run } => {
+                        Command::MailboxDeadLetterReplay { id, dry_run }
+                    }
                 },
                 Commands::Agent { action } => match action {
                     AgentCmd::List { group } => Command::AgentList { group },
@@ -658,16 +666,34 @@ async fn cmd_doctor(opts: ConnectOpts) -> Result<()> {
     );
 
     match Client::connect(opts).await {
-        Ok(mut client) => match client.call(Command::DaemonStatus).await {
-            Ok(CommandResult::DaemonStatus(s)) => {
+        Ok(mut client) => match client.call(Command::DaemonHealth).await {
+            Ok(CommandResult::DaemonHealth(h)) => {
                 check(
                     &format!(
                         "daemon reachable (pid {}, {} sessions)",
-                        s.pid, s.session_count
+                        h.pid, h.sessions_total
                     ),
                     true,
                     "",
                 );
+                let oldest = h
+                    .mailbox
+                    .oldest_pending_age_secs
+                    .map(|s| format!("{s}s"))
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "INFO mailbox: pending={} leased={} dead_letters={} oldest_pending={oldest} persist_failures={}",
+                    h.mailbox.pending,
+                    h.mailbox.leased,
+                    h.mailbox.dead_letters,
+                    h.mailbox.persistence_failures
+                );
+                let markers = if h.scrubbed_env_markers.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    h.scrubbed_env_markers.join(", ")
+                };
+                println!("INFO scrubbed env markers: {markers}");
             }
             Ok(other) => {
                 ok = false;
@@ -921,6 +947,24 @@ async fn cmd_health(opts: ConnectOpts, json: bool) -> Result<()> {
                 if let Some(ref log) = h.log_file {
                     println!("  log_file:    {log}");
                 }
+                let oldest = h
+                    .mailbox
+                    .oldest_pending_age_secs
+                    .map(|s| format!("{s}s"))
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "  mailbox:     pending={} leased={} dead_letters={} oldest_pending={oldest} persist_failures={}",
+                    h.mailbox.pending,
+                    h.mailbox.leased,
+                    h.mailbox.dead_letters,
+                    h.mailbox.persistence_failures
+                );
+                let markers = if h.scrubbed_env_markers.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    h.scrubbed_env_markers.join(", ")
+                };
+                println!("  env_scrub:   {markers}");
             }
             if !h.healthy {
                 std::process::exit(1);
@@ -1063,6 +1107,8 @@ mod tests {
             vec!["aibterm", "mail", "ack", "m1", "--token", "t1"],
             vec!["aibterm", "mail", "nack", "m1", "--no-requeue"],
             vec!["aibterm", "mail", "dead-letters", "--agent", "worker"],
+            vec!["aibterm", "mail", "replay", "m1"],
+            vec!["aibterm", "mail", "replay", "m1", "--dry-run"],
             vec!["aibterm", "agent", "list", "--group", "alpha"],
             vec!["aibterm", "swarm", "launch", "swarm.toml"],
             vec!["aibterm", "swarm", "list", "--group", "alpha"],

@@ -200,9 +200,30 @@ pub fn is_inherited_session_marker(name: &str) -> bool {
     EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
 }
 
+/// Return the sorted, deduplicated names of inherited session-marker environment
+/// variables that [`PtySession::spawn`] strips from child processes.
+/// Only variable names are returned — never values or transcript paths.
+pub fn scrubbed_inherited_marker_names() -> Vec<String> {
+    scrubbed_marker_names_from(std::env::vars_os().map(|(k, _)| k))
+}
+
+fn scrubbed_marker_names_from(keys: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
+    let mut names: Vec<String> = keys
+        .into_iter()
+        .filter_map(|k| {
+            let s = k.to_str()?;
+            is_inherited_session_marker(s).then(|| s.to_string())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 #[cfg(test)]
 mod env_marker_tests {
-    use super::is_inherited_session_marker as m;
+    use super::{is_inherited_session_marker as m, scrubbed_marker_names_from};
+    use std::ffi::OsString;
 
     #[test]
     fn strips_session_identity_keeps_config() {
@@ -215,5 +236,29 @@ mod env_marker_tests {
         assert!(!m("CLAUDE_CODE_USE_BEDROCK"));
         assert!(!m("ANTHROPIC_API_KEY"));
         assert!(!m("PATH"));
+    }
+
+    #[test]
+    fn scrubbed_marker_names_are_sorted_deduped_and_filtered() {
+        let keys = [
+            "TMUX",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_THREAD_ID",
+            "TMUX",
+            "HERDR_PANE_ID",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_SESSION_ID",
+        ]
+        .into_iter()
+        .map(OsString::from);
+        assert_eq!(
+            scrubbed_marker_names_from(keys),
+            vec![
+                "CLAUDE_CODE_SESSION_ID",
+                "CODEX_THREAD_ID",
+                "HERDR_PANE_ID",
+                "TMUX",
+            ]
+        );
     }
 }

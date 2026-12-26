@@ -44,6 +44,7 @@ impl AuthScope {
                     | Command::HarnessList
                     | Command::AgentList { .. }
                     | Command::MailboxDeadLetters { .. }
+                    | Command::MailboxDeadLetterReplay { dry_run: true, .. }
             ),
             Self::Agent => {
                 Self::Readonly.allows(cmd)
@@ -319,6 +320,30 @@ mod tests {
             shell: None,
         }));
         assert!(!AuthScope::Readonly.allows(&Command::DaemonShutdown));
+        assert!(
+            AuthScope::Readonly.allows(&Command::MailboxDeadLetterReplay {
+                id: "dl-1".into(),
+                dry_run: true,
+            })
+        );
+        assert!(
+            !AuthScope::Readonly.allows(&Command::MailboxDeadLetterReplay {
+                id: "dl-1".into(),
+                dry_run: false,
+            })
+        );
+        assert!(AuthScope::Agent.allows(&Command::MailboxDeadLetterReplay {
+            id: "dl-1".into(),
+            dry_run: true,
+        }));
+        assert!(!AuthScope::Agent.allows(&Command::MailboxDeadLetterReplay {
+            id: "dl-1".into(),
+            dry_run: false,
+        }));
+        assert!(AuthScope::Admin.allows(&Command::MailboxDeadLetterReplay {
+            id: "dl-1".into(),
+            dry_run: false,
+        }));
 
         assert!(AuthScope::Agent.allows(&Command::SessionCreate {
             cwd: "/tmp".into(),

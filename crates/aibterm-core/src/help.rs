@@ -68,6 +68,7 @@ CLI EXAMPLES
   aibterm mail send session:<id> --subject ping --body hello [--ttl-secs N]
   aibterm mail recv session:<id> [--wait-ms 200] [--lease-ms 5000]
   aibterm mail ack <msg-id> [--token <lease>] | nack <msg-id> | dead-letters
+  aibterm mail replay <msg-id> [--dry-run]
   aibterm agent list [--group G]
   aibterm swarm launch swarm.toml | list [--group G]
   aibterm harness spawn claude
