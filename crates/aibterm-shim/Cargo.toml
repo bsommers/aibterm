@@ -1,0 +1,23 @@
+[package]
+name = "aibterm-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lightweight per-PTY ownership shim for live session survival across aibtermd restarts"
+
+[lib]
+name = "aibterm_shim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aibterm-shim"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
