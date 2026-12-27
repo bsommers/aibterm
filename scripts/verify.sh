@@ -5,7 +5,7 @@
 #   scripts/verify.sh --tier t1,t2           run all stages in comma-separated tiers (e.g. smoke,unit or perf,stress,torture)
 #   scripts/verify.sh --only s1 [s2...]      cherry-pick specific stages (see --list)
 #   scripts/verify.sh --match PATTERN        cherry-pick test case/function name pattern (combine with --only or --tier)
-#   scripts/verify.sh --failed               re-run only stages that failed last run
+#   scripts/verify.sh --failed               re-run the stages recorded as failed in summary.tsv
 #   scripts/verify.sh --list                 list stage<TAB>tier inventory
 #   scripts/verify.sh --status               print last one-line result (no run)
 #   scripts/verify.sh --report               print markdown report from last run
@@ -17,7 +17,8 @@
 #   junit.xml         JUnit XML summary for current run
 #   <stage>/status    PASS|FAIL   <stage>/fail.txt  compact failure excerpt (<=40 lines)
 #   <stage>/log       full output (read only if fail.txt is not enough)
-# Exit code: 0 all pass, 1 any fail, 2 usage.
+# Exit code: 0 all pass, 1 any fail, 2 usage (unknown stage or tier, --failed with no previous run).
+# With --match, a cargo test stage in which the pattern selected no test fails.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 OUT="${VERIFY_OUT:-target/verify}"
@@ -34,13 +35,19 @@ all_stages() {
   echo -e "lint\tlint"
   if [ -f Cargo.toml ]; then
     echo -e "unit\tunit"
-    # Crate-level integration tests (virtual workspace has no root [[test]])
-    echo -e "integration:daemon_roundtrip\tintegration"
-    echo -e "integration:journal_recovery\tintegration"
-    echo -e "integration:ops_diagnostics\tintegration"
-    echo -e "integration:shim_tests\tintegration"
-    echo -e "integration:shim_survival\tintegration"
-    echo -e "smoke:smoke_core\tsmoke"
+    # Crate-level test files, crates/<crate>/tests/<name>.rs (the virtual workspace has no root
+    # [[test]]): smoke_* is the smoke tier, the rest integration. perf_* files hold ignored
+    # measurement tests that are run by hand.
+    local cf cb
+    for cf in crates/*/tests/*.rs; do
+      [ -e "$cf" ] || continue
+      cb=$(basename "$cf" .rs)
+      case "$cb" in
+        perf_*) continue ;;
+        smoke_*) echo -e "smoke:${cb}\tsmoke" ;;
+        *) echo -e "integration:${cb}\tintegration" ;;
+      esac
+    done | sort -u
   fi
   local t f b
   for t in smoke unit integration system perf stress torture security; do
@@ -63,25 +70,9 @@ stage_tier() {
   all_stages | awk -F'\t' -v s="$1" '$1==s{print $2}'
 }
 
+# A stage exists when the inventory lists exactly that name.
 stage_exists() {
-  local s="$1" tier="${1%%:*}" name="${1#*:}"
-  if [ -f Cargo.toml ]; then
-    case "$s" in
-      fmt|lint|unit|smoke:smoke_core|integration:daemon_roundtrip|integration:journal_recovery|integration:ops_diagnostics|integration:shim_tests|integration:shim_survival|unit:test_docs_assets) return 0 ;;
-      *:*)
-        [ -f "tests/$tier/$name.py" ] || [ -f "tests/$tier/$name.rs" ] || [ -f "tests/$name.rs" ]
-        return $? ;;
-      *) return 1 ;;
-    esac
-  elif [ -f pyproject.toml ] || [ -d tests ]; then
-    case "$s" in
-      lint|unit) return 0 ;;
-      *:*) ls "tests/$tier/$name".* "tests/$name".* >/dev/null 2>&1; return $? ;;
-      *) return 1 ;;
-    esac
-  else
-    return 1
-  fi
+  all_stages | cut -f1 | grep -qxF -- "$1"
 }
 
 run_stage() {
@@ -96,41 +87,24 @@ run_stage() {
         cmd=(cargo test -q --workspace --lib --bins --no-fail-fast)
         [ -n "$m" ] && cmd+=(-- "$m")
         ;;
-      smoke:smoke_core)
-        cmd=(cargo test -q -p aibterm-core --test smoke_core --no-fail-fast)
-        [ -n "$m" ] && cmd+=(-- "$m")
-        ;;
-      integration:daemon_roundtrip)
-        cmd=(cargo test -q -p aibterm-daemon --test daemon_roundtrip --no-fail-fast)
-        [ -n "$m" ] && cmd+=(-- "$m")
-        ;;
-      integration:journal_recovery)
-        cmd=(cargo test -q -p aibterm-daemon --test journal_recovery --no-fail-fast)
-        [ -n "$m" ] && cmd+=(-- "$m")
-        ;;
-      integration:ops_diagnostics)
-        cmd=(cargo test -q -p aibterm-daemon --test ops_diagnostics --no-fail-fast)
-        [ -n "$m" ] && cmd+=(-- "$m")
-        ;;
-      integration:shim_tests)
-        cmd=(cargo test -q -p aibterm-shim --test shim_tests --no-fail-fast)
-        [ -n "$m" ] && cmd+=(-- "$m")
-        ;;
       integration:shim_survival)
         cargo build -q -p aibterm-shim || return $?
         cmd=(cargo test -q -p aibterm-daemon --test shim_survival --no-fail-fast)
         [ -n "$m" ] && cmd+=(-- "$m")
-        ;;
-      unit:test_docs_assets)
-        cmd=("$PYTHON_BIN" -m pytest -q tests/unit/test_docs_assets.py)
-        [ -n "$m" ] && cmd+=(-k "$m")
         ;;
       *:*)
         if [ -f "tests/$tier/$name.py" ]; then
           cmd=("$PYTHON_BIN" -m pytest -q "tests/$tier/$name.py")
           [ -n "$m" ] && cmd+=(-k "$m")
         else
-          cmd=(cargo test -q --test "$name" --no-fail-fast)
+          # A crate-level test file: run it in every crate that has one of this name.
+          local cf
+          cmd=(cargo test -q)
+          for cf in crates/*/tests/"$name".rs; do
+            [ -e "$cf" ] || continue
+            cmd+=(-p "$(basename "$(dirname "$(dirname "$cf")")")")
+          done
+          cmd+=(--test "$name" --no-fail-fast)
           [ -n "$m" ] && cmd+=(-- "$m")
         fi
         ;;
@@ -238,12 +212,13 @@ mode=full; stages=(); tiers_csv=""; match_pat=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --quick)  mode=tier; tiers_csv="lint,smoke,unit"; shift ;;
-    --tier)   mode=tier; tiers_csv="${2:-}"; shift 2 ;;
+    --tier)   mode=tier; tiers_csv="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
     --failed) mode=failed; shift ;;
     --list)   all_stages; exit 0 ;;
     --status) line; exit 0 ;;
     --report) [ -f "$OUT/report.md" ] && cat "$OUT/report.md" || line; exit 0 ;;
-    --match)  match_pat="${2:-}"; shift 2 ;;
+    --match)  [ -n "${2:-}" ] || { echo "--match needs a test name pattern"; exit 2; }
+              match_pat="$2"; shift 2 ;;
     --only)   mode=only; shift
               while [ $# -gt 0 ] && [[ "$1" != --* ]]; do stages+=("$1"); shift; done ;;
     *)        sed -n '2,18p' "$0"; exit 2 ;;
@@ -254,21 +229,44 @@ case $mode in
   full)
     while IFS= read -r line_stg; do [ -n "$line_stg" ] && stages+=("$line_stg"); done < <(all_stages | cut -f1) ;;
   tier)
+    [ -n "$tiers_csv" ] || { echo "--tier needs a comma-separated list (known: ${TIERS[*]})"; exit 2; }
+    # An empty field (leading, trailing or doubled comma) is a typo, not "all tiers".
+    case ",$tiers_csv," in *,,*) echo "empty tier name in '$tiers_csv' (known: ${TIERS[*]})"; exit 2 ;; esac
+    IFS=, read -r -a want_tiers <<<"$tiers_csv"
+    for want in "${want_tiers[@]}"; do
+      known_tier=0
+      for t in "${TIERS[@]}"; do [ "$t" = "$want" ] && known_tier=1; done
+      [ "$known_tier" = 1 ] || { echo "unknown tier: '$want' (known: ${TIERS[*]})"; exit 2; }
+    done
     while IFS= read -r line_stg; do [ -n "$line_stg" ] && stages+=("$line_stg"); done < <(all_stages | awk -F'\t' -v tl=",$tiers_csv," 'index(tl, ","$2",")>0{print $1}') ;;
   failed)
-    while IFS= read -r line_stg; do [ -n "$line_stg" ] && stages+=("$line_stg"); done < <(awk -F'\t' '$3=="FAIL"{print $1}' "$OUT/summary.tsv" 2>/dev/null)
+    [ -f "$OUT/summary.tsv" ] || { echo "NORUN no previous run to take failures from (run a tier or the full gate first)"; exit 2; }
+    while IFS= read -r line_stg; do [ -n "$line_stg" ] && stages+=("$line_stg"); done < <(awk -F'\t' '$3=="FAIL"{print $1}' "$OUT/summary.tsv")
     [ ${#stages[@]} -eq 0 ] && { echo "PASS nothing-failed"; exit 0; } ;;
 esac
 
 [ ${#stages[@]} -eq 0 ] && { echo "no stages matched (try --list)"; exit 2; }
 
+# Check every name before running anything, so a typo cannot follow a half-finished run.
+known_stages=$(all_stages | cut -f1)
+for s in "${stages[@]}"; do
+  grep -qxF -- "$s" <<<"$known_stages" || { echo "unknown stage: $s (try --list)"; exit 2; }
+done
+
 new=$(mktemp)
 for s in "${stages[@]}"; do
-  stage_exists "$s" || { echo "unknown stage: $s (try --list)"; rm -f "$new"; exit 2; }
   tr=$(stage_tier "$s"); [ -z "$tr" ] && tr="${s%%:*}"
   d="$OUT/${s//:/_}"; rm -rf "$d"; mkdir -p "$d"
   t0=$SECONDS
   if run_stage "$s" "$match_pat" >"$d/log" 2>&1; then st=PASS; else st=FAIL; fi
+  # A filter that selects nothing leaves a cargo test stage green with zero tests run.
+  if [ "$st" = PASS ] && [ -n "$match_pat" ] && grep -q '^test result:' "$d/log"; then
+    ran=$(awk '/^test result:/{for(i=1;i<NF;i++) if($(i+1)=="passed;") n+=$i} END{print n+0}' "$d/log")
+    if [ "$ran" -eq 0 ]; then
+      st=FAIL
+      echo "error: --match '$match_pat' selected no test in stage $s" >>"$d/log"
+    fi
+  fi
   echo "$st" >"$d/status"
   if [ "$st" = FAIL ]; then
     { grep -E '^(error|warning|FAIL|FAILED|E   )(\[|:| )|panicked at|^test .* FAILED|^failures:|^--- FAIL:|^AssertionError' "$d/log" || tail -n 25 "$d/log"; } \
@@ -281,11 +279,13 @@ for s in "${stages[@]}"; do
   printf '%s\t%s\t%s\t%s\n' "$s" "$tr" "$st" $((SECONDS-t0)) >>"$new"
 done
 
-sort -u -k1,1 "$new" >"$OUT/last.tsv"
+sort -t $'\t' -u -k1,1 "$new" >"$OUT/last.tsv"
 if [ "$mode" = full ] || [ ! -f "$OUT/summary.tsv" ]; then
   cp "$OUT/last.tsv" "$OUT/summary.tsv"
 else
-  { grep -vFf <(printf '%s\t\n' "${stages[@]}") "$OUT/summary.tsv" 2>/dev/null || true; cat "$new"; } | sort -u -k1,1 >"$OUT/summary.tsv.tmp"
+  # Keep every earlier row except those of the stages just run, compared on the whole stage name.
+  { awk -F'\t' -v ran="$new" 'BEGIN{while((getline l < ran)>0){split(l,a,"\t"); seen[a[1]]=1}} !($1 in seen)' "$OUT/summary.tsv"; cat "$new"; } \
+    | sort -t $'\t' -u -k1,1 >"$OUT/summary.tsv.tmp"
   mv "$OUT/summary.tsv.tmp" "$OUT/summary.tsv"
 fi
 rm -f "$new"
