@@ -221,11 +221,16 @@ async fn kill_9_preserves_live_shell_pid_and_env_and_replays_output() {
     .await
     .unwrap();
     let screen1 = wait_for_screen_contains(&mut c1, sid, "READY_BEFORE").await;
+    // The line may start with the prompt: input written before the shell is
+    // ready is echoed first, and the output then follows the prompt directly.
     let shell_pid: u32 = screen1
         .lines()
-        .find_map(|l| l.trim().strip_prefix("SHPID="))
-        .and_then(|s| s.parse().ok())
-        .expect("parse SHPID from screen");
+        .find_map(|l| {
+            let rest = l.split("SHPID=").nth(1)?;
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .unwrap_or_else(|| panic!("no SHPID=<pid> on screen:\n{screen1}"));
     assert!(pid_alive(shell_pid));
     assert!(pid_alive(shim_pid));
 
