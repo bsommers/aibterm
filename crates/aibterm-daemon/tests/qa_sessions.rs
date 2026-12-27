@@ -4,7 +4,6 @@ mod qa_common;
 
 use aibterm_core::*;
 use qa_common::*;
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 fn write_bytes(id: SessionId, data: &[u8]) -> Command {
@@ -208,4 +207,150 @@ async fn many_sessions_are_all_reaped() {
         CommandResult::Layout(l) => assert!(l.session_ids().is_empty()),
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn zero_sized_create_is_rejected() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    for (cols, rows) in [(0, 0), (0, 24), (80, 0)] {
+        let r = call(&mut c, create_cmd("/bin/sh", cols, rows)).await;
+        assert!(is_error(&r), "{cols}x{rows}: {r:?}");
+    }
+    assert!(sessions(&mut c).await.is_empty());
+}
+
+#[tokio::test]
+async fn swarm_with_one_bad_size_starts_no_agent() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let spec = SwarmSpec::from_toml_str(
+        "name = \"qa\"\nstagger_ms = 0\n[[agents]]\nid = \"a\"\n[[agents]]\nid = \"b\"\ncols = 5000\n",
+    )
+    .unwrap();
+    let r = call(&mut c, Command::SwarmLaunch { spec }).await;
+    assert!(is_error(&r), "{r:?}");
+    assert!(sessions(&mut c).await.is_empty());
+}
+
+#[tokio::test]
+async fn zero_resize_is_rejected() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    let r = call(&mut c, resize(id, 0, 0)).await;
+    assert!(is_error(&r), "{r:?}");
+}
+
+#[tokio::test]
+async fn oversized_create_and_resize_are_rejected() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    for (cols, rows) in [(5000, 1), (1, 5000), (1001, 24)] {
+        let r = call(&mut c, create_cmd("/bin/sh", cols, rows)).await;
+        assert!(is_error(&r), "{cols}x{rows}: {r:?}");
+    }
+    assert!(sessions(&mut c).await.is_empty());
+    let id = shell(&mut c).await;
+    for (cols, rows) in [(5000, 1), (1, 5000)] {
+        let r = call(&mut c, resize(id, cols, rows)).await;
+        assert!(is_error(&r), "{cols}x{rows}: {r:?}");
+    }
+    // The largest accepted side still works.
+    for (cols, rows) in [(1000, 2), (2, 1000)] {
+        let r = call(&mut c, resize(id, cols, rows)).await;
+        assert!(!is_error(&r), "{cols}x{rows}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn large_write_to_cat_does_not_wedge_the_session() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let body = "stty -echo; echo READY; cat; exec sleep 30";
+    let id = scripted(&d, &mut c, body).await;
+    let line = format!("{}\n", "y".repeat(63));
+    let mut data = line.repeat(14_000);
+    data.push_str("END-MARK\n");
+    write(&mut c, id, &data).await;
+    wait_screen(&mut c, id, "END-MARK").await;
+}
+
+#[tokio::test]
+async fn kill_returns_when_child_stopped_reading_input() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = scripted(&d, &mut c, DEAF).await;
+    let r = write(&mut c, id, &"a".repeat(500_000)).await;
+    assert!(!is_error(&r), "{r:?}");
+    d.assert_healthy().await;
+    let started = Instant::now();
+    call(&mut c, Command::SessionKill { id }).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "kill took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn sigterm_exits_when_a_child_stopped_reading_input() {
+    let mut d = Daemon::start();
+    let mut c = d.client().await;
+    let id = scripted(&d, &mut c, DEAF).await;
+    write(&mut c, id, &"a".repeat(500_000)).await;
+    assert!(d.sigterm(Duration::from_secs(7)), "daemon still running");
+}
+
+#[tokio::test]
+async fn input_for_a_program_that_never_reads_is_bounded() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = scripted(&d, &mut c, DEAF).await;
+    // Unread input is held up to a cap; past it the write is refused.
+    let chunk = "a".repeat(700_000);
+    let mut refused = false;
+    for _ in 0..12 {
+        if is_error(&write(&mut c, id, &chunk).await) {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "8 MB of unread input was accepted");
+    // Fill the backlog to the last byte.
+    let mut size = chunk.len();
+    while size > 0 {
+        if is_error(&write(&mut c, id, &chunk[..size]).await) {
+            size /= 2;
+        }
+    }
+    // Other kinds of input are refused too, not dropped behind a success.
+    let key = Command::SessionKey {
+        id,
+        event: TerminalKeyEvent {
+            key: TermKey::Enter,
+            action: KeyAction::default(),
+            mods: KeyMods::default(),
+            utf8: None,
+            unshifted_codepoint: None,
+            option_as_alt: false,
+        },
+    };
+    let paste = Command::SessionPaste {
+        id,
+        text: "p".into(),
+    };
+    let pause = Command::HarnessSignal {
+        id,
+        signal: HarnessSignal::Pause,
+    };
+    for input in [key, paste, pause] {
+        let r = call(&mut c, input.clone()).await;
+        assert!(is_error(&r), "{input:?}: {r:?}");
+    }
+    d.assert_healthy().await;
+    // Other sessions keep working.
+    let other = shell(&mut c).await;
+    write(&mut c, other, "echo still-$((40+2))\n").await;
+    wait_screen(&mut c, other, "still-42").await;
 }

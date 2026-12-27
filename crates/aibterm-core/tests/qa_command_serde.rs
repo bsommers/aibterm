@@ -220,7 +220,6 @@ fn all_results() -> Vec<CommandResult> {
         git_ref: Some(GitRef {
             head: "abc".into(),
             branch: None,
-            dirty: true,
         }),
     };
     let mail = MailEnvelope {
@@ -529,4 +528,17 @@ fn harness_and_signal_parsers_cover_their_display_names() {
     }
     assert!(AgentRestartPolicy::parse(" never").is_err());
     assert!(HarnessSignal::parse("").is_err());
+}
+
+#[test]
+fn git_ref_from_an_older_checkpoint_still_parses() {
+    let old: GitRef =
+        serde_json::from_str(r#"{"head":"abc","branch":"main","dirty":true}"#).unwrap();
+    assert_eq!(
+        old,
+        GitRef {
+            head: "abc".into(),
+            branch: Some("main".into()),
+        }
+    );
 }

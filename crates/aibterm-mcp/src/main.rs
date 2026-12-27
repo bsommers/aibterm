@@ -147,8 +147,8 @@ fn tool_defs() -> Vec<Value> {
             "Create a shell session",
             json!({
                 "cwd": { "type": "string", "description": "Working directory for the shell" },
-                "cols": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Initial columns (default 80)" },
-                "rows": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Initial rows (default 24)" },
+                "cols": { "type": "integer", "minimum": 1, "maximum": aibterm_core::MAX_TERM_CELLS, "description": "Initial columns (default 80)" },
+                "rows": { "type": "integer", "minimum": 1, "maximum": aibterm_core::MAX_TERM_CELLS, "description": "Initial rows (default 24)" },
                 "shell": { "type": "string", "description": "Shell binary path override" }
             }),
             &[],
@@ -472,8 +472,8 @@ fn build_command(name: &str, args: &Value) -> Result<Command> {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| std::env::current_dir().unwrap().display().to_string()),
-            cols: parse_opt_u16(args, "cols", 1, u16::MAX)?.unwrap_or(80),
-            rows: parse_opt_u16(args, "rows", 1, u16::MAX)?.unwrap_or(24),
+            cols: parse_opt_u16(args, "cols", 1, aibterm_core::MAX_TERM_CELLS)?.unwrap_or(80),
+            rows: parse_opt_u16(args, "rows", 1, aibterm_core::MAX_TERM_CELLS)?.unwrap_or(24),
             shell: args
                 .get("shell")
                 .and_then(|v| v.as_str())
@@ -1036,7 +1036,8 @@ mod tests {
         }
 
         // Valid boundaries succeed in build_command.
-        assert!(build_command("session_create", &json!({ "cols": 1, "rows": 65535 })).is_ok());
+        assert!(build_command("session_create", &json!({ "cols": 1, "rows": 1000 })).is_ok());
+        assert!(build_command("session_create", &json!({ "cols": 1001 })).is_err());
         assert!(build_command(
             "mailbox_send",
             &json!({ "ttl_secs": 1, "max_deliveries": 4294967295u64 })

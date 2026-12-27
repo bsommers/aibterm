@@ -27,7 +27,7 @@ All notable changes to this project are documented in this file.
 - **Phase 3 real checkpoint/restore & Phase 4 multi-agent (Milestone 5):**
   - `VtEmulator::restore_snapshot` replay on `CheckpointRestore` with terminal resize reconciliation
   - Per-harness resume recipes (`claude`, `opencode`, `cursor-agent`, `shell` cwd-only) probing CLI `--help` before injecting `--resume`/`--continue`, with fallback warning
-  - Best-effort `git_ref` capture (`HEAD`, branch, dirty flag) on checkpoints and `Command::CheckpointGc` / `aibterm checkpoint gc` / MCP `checkpoint_gc`
+  - Best-effort `git_ref` capture (`HEAD`, branch) on checkpoints and `Command::CheckpointGc` / `aibterm checkpoint gc` / MCP `checkpoint_gc`
   - Periodic (`--autocheckpoint-secs` / `AIBTERM_AUTOCHECKPOINT_SECS`), pre-restart, and graceful shutdown autocheckpoint for changed sessions with retention GC (`--autocheckpoint-keep` / `AIBTERM_AUTOCHECKPOINT_KEEP`)
   - Extended `AgentMeta` lifecycle (`agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, `restart_count`) with background `supervise_agents` and crash-loop breaker (`AIBTERM_CRASH_LOOP_MAX`, `AIBTERM_CRASH_LOOP_WINDOW_SECS`)
   - Durable Mailbox v2: leases, `ack`/`nack`, TTL expiry, dead-letter queue (`~/.aibterm/mail/dead-letter/`), and real `wait_ms` wakeup via `Notify`
@@ -48,6 +48,11 @@ All notable changes to this project are documented in this file.
 - **Tests, docs & CI hygiene (Milestone 3):** `fmt` and `--bins` wired into `scripts/verify.sh`, expanded daemon/CLI/MCP/docs unit tests, synchronized `HANDOFF.md` / user manual / `architecture.md`, `macos-latest` CI job, `.github/workflows/release.yml`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`
 
 ### Fixed
+- **Session and checkpoint hardening:**
+  - A program that stops reading its input no longer blocks its session, `session kill` or daemon shutdown. Input is written by a separate thread, at most 4 MiB of unread input is held per session with the default `direct` PTY backend (further writes, pastes, keys and pause/resume signals fail with an error), and the daemon waits a bounded time for a session worker to stop.
+  - The daemon installs its `SIGTERM` and `SIGINT` handlers before it serves its first client. A signal sent right after startup used to kill the process and leave the socket file behind.
+  - Terminal sizes are checked at the daemon boundary: each side must be 1 to 1000 cells on create, resize, harness spawn and swarm launch (a swarm with one bad size starts no agent). The MCP `session_create` schema states the same range. Sizes found in the session journal or in a checkpoint are clamped to that range on restore.
+  - Checkpoints read the git commit and branch from the repository's files instead of running `git` in the session's directory, which could execute programs named in that repository's configuration. The reader takes bounded amounts from regular files only, does not follow a symlinked `HEAD`, ref or `packed-refs`, and ignores a ref file that resolves outside the git directory. `GitRef.dirty` is removed; checkpoints that carry it still load.
 - **2026-12-24 review follow-ups:**
   - Surfaced mailbox persistence errors from `Mailbox::apply_disk_ops_in`, serialized mailbox disk operations with `mailbox_io_lock` across concurrent handlers, and added rollback/two-phase `prepare`/`commit` helpers so failed lease/ack/nack writes preserve in-memory state
   - Added checked integer parsing and aligned JSON Schema maxima in `aibterm-mcp`, validating arguments before connecting to `aibtermd`

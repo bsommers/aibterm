@@ -83,11 +83,11 @@ def test_session_cost(box, record, count):
         record(f"{tag}.zombies_after_kill", children(pid).count("Z"), "procs")
     per = {key: (full[key] - base[key]) / count for key in full}
     # Quiet release: a create takes 7-20 ms (PTY spawn plus journal fsync), a
-    # kill 55-140 ms; a session costs two
-    # threads, three fds and about 0.25 MB.
+    # kill 55-140 ms; a session costs three
+    # threads (worker, output reader, input writer), three fds and about 0.25 MB.
     assert create / count < record.budget(0.150)
     assert kill / count < record.budget(1.0)
-    assert per["threads"] <= 3, per
+    assert per["threads"] <= 4, per
     assert per["fds"] <= 8, per
     assert per["rss_kb"] < 8 * 1024, per
     # Freed memory may stay in the allocator, but not most of it.

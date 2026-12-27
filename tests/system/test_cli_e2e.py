@@ -216,3 +216,11 @@ def test_new_shells_start_in_the_callers_directory_by_default(daemon):
     here = daemon.root / "caller"
     here.mkdir()
     assert daemon.json("session", "create", cwd=here)["cwd"] == str(here)
+
+
+@pytest.mark.parametrize("size", [("0", "0"), ("0", "24"), ("80", "0"), ("5000", "1")])
+def test_out_of_range_session_size_is_rejected(daemon, size):
+    cols, rows = size
+    refused = daemon.cli("session", "create", "--cols", cols, "--rows", rows, check=False)
+    assert "out of range" in refused.stdout + refused.stderr
+    assert daemon.json("session", "list")["sessions"] == []

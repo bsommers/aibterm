@@ -508,8 +508,7 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         } else {
             rec.argv
         };
-        let cols = rec.cols.max(1);
-        let rows = rec.rows.max(1);
+        let (cols, rows) = aibterm_core::clamp_size(rec.cols, rec.rows);
         let env = rec.env;
         let agent_meta = rec.agent_meta;
         let created_at = rec.created_at;
@@ -1066,8 +1065,8 @@ async fn dispatch_inner(
                     cwd: PathBuf::from(&rec.cwd).as_path(),
                     program: &plan.program,
                     args: &args,
-                    cols: rec.cols,
-                    rows: rec.rows,
+                    cols: aibterm_core::clamp_size(rec.cols, rec.rows).0,
+                    rows: aibterm_core::clamp_size(rec.cols, rec.rows).1,
                     env: &rec.env,
                     agent_meta,
                     created_at: None,
@@ -1450,6 +1449,10 @@ async fn dispatch_inner(
         }
         Command::SwarmLaunch { spec } => {
             let expanded = spec.expand_agents()?;
+            // Refuse the whole launch before any agent is started.
+            for agent in &expanded {
+                aibterm_core::validate_size(agent.cols.unwrap_or(80), agent.rows.unwrap_or(24))?;
+            }
             let stagger = Duration::from_millis(spec.stagger_ms);
             let mut spawned_ids = Vec::with_capacity(expanded.len());
             let mut spawned_infos = Vec::with_capacity(expanded.len());
@@ -1538,7 +1541,8 @@ async fn dispatch_inner(
                     .get_mut(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
                 // Soft pause: send Ctrl-Z
-                let _ = s.write_bytes(&[0x1a]);
+                s.write_bytes(&[0x1a])
+                    .map_err(|e| AibError::msg(e.to_string()))?;
                 s.agent_meta.status = AgentStatus::Paused;
                 CommandResult::Empty
             }
@@ -1548,7 +1552,8 @@ async fn dispatch_inner(
                     .sessions
                     .get_mut(&id)
                     .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-                let _ = s.write_bytes(b"fg\r");
+                s.write_bytes(b"fg\r")
+                    .map_err(|e| AibError::msg(e.to_string()))?;
                 s.agent_meta.status = AgentStatus::Running;
                 CommandResult::Empty
             }
