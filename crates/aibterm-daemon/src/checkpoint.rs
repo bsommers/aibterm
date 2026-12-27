@@ -260,7 +260,7 @@ impl CheckpointStore {
 
 /// Longest `HEAD`, ref or `.git` pointer file that is read.
 const GIT_SMALL_FILE_MAX: u64 = 4096;
-/// Longest `packed-refs` file that is searched.
+/// How much of a `packed-refs` file is searched.
 const GIT_PACKED_REFS_MAX: u64 = 16 * 1024 * 1024;
 /// How many parent directories are searched for `.git`.
 const GIT_ANCESTOR_LIMIT: usize = 64;
@@ -289,16 +289,29 @@ pub fn capture_git_ref(cwd: &Path) -> Option<GitRef> {
     let common_dir = read_small_file(&git_dir.join("commondir"))
         .map(|rel| git_dir.join(rel.trim()))
         .unwrap_or_else(|| git_dir.clone());
-    let object_id = [&git_dir, &common_dir]
+    // A loose ref wins over packed-refs. One that is not a plain object id
+    // (a symbolic ref) is not resolved, and the packed value may be stale.
+    let loose = [&git_dir, &common_dir]
         .into_iter()
-        .find_map(|dir| read_small_file(&dir.join(reference)))
-        .map(|text| text.trim().to_string())
-        .filter(|id| is_object_id(id))
-        .or_else(|| packed_ref(&common_dir, reference))?;
+        .find_map(|dir| read_ref_file(dir, reference));
+    let object_id = match loose {
+        Some(text) => Some(text.trim().to_string()).filter(|id| is_object_id(id))?,
+        None => packed_ref(&common_dir, reference)?,
+    };
     Some(GitRef {
         head: object_id,
         branch: reference.strip_prefix("refs/heads/").map(str::to_string),
     })
+}
+
+/// A loose ref file, which must really be inside `dir`: through a symlinked
+/// `refs` directory any small file's contents could pass as the commit id.
+fn read_ref_file(dir: &Path, reference: &str) -> Option<String> {
+    let path = dir.join(reference);
+    let inside = fs::canonicalize(&path)
+        .ok()?
+        .starts_with(fs::canonicalize(dir).ok()?);
+    inside.then(|| read_small_file(&path)).flatten()
 }
 
 /// The git directory of the work tree that contains `cwd`.
@@ -320,13 +333,38 @@ fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The contents of a small regular file. Pipes, devices and oversized files are refused.
-fn read_small_file(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > GIT_SMALL_FILE_MAX {
+/// Opens a regular file for a bounded read.
+///
+/// The repository is not trusted, so the final path component may not be a
+/// symlink (it could point at a secret or at an endless file such as
+/// `/proc/self/pagemap`), the open must not wait on a pipe, and whatever was
+/// opened has to be a regular file. Callers still cap what they read: a file's
+/// reported size is not a limit.
+fn open_regular_file(path: &Path) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
         return None;
     }
-    fs::read_to_string(path).ok()
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+/// The contents of a small regular file; anything longer is refused.
+fn read_small_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    open_regular_file(path)?
+        .take(GIT_SMALL_FILE_MAX + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= GIT_SMALL_FILE_MAX).then_some(text)
 }
 
 fn is_object_id(text: &str) -> bool {
@@ -342,13 +380,9 @@ fn is_safe_ref_name(reference: &str) -> bool {
 }
 
 fn packed_ref(common_dir: &Path, reference: &str) -> Option<String> {
-    use std::io::BufRead;
-    let path = common_dir.join("packed-refs");
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > GIT_PACKED_REFS_MAX {
-        return None;
-    }
-    std::io::BufReader::new(fs::File::open(path).ok()?)
+    use std::io::{BufRead, Read};
+    let file = open_regular_file(&common_dir.join("packed-refs"))?;
+    std::io::BufReader::new(file.take(GIT_PACKED_REFS_MAX))
         .lines()
         .map_while(Result::ok)
         .find_map(|line| {
@@ -801,33 +835,99 @@ mod tests {
 
     #[test]
     fn capture_git_ref_refuses_hostile_repository_files() {
+        // Each case would yield a ref if its one defect were ignored.
+        let valid = tempfile::tempdir().unwrap();
+        let elsewhere = valid.path().join("id");
+        fs::write(&elsewhere, format!("{ID_A}\n")).unwrap();
+
         // A ref that points outside the git directory.
         let outside = fake_repo("ref: refs/../../secret\n");
         fs::write(outside.path().join("secret"), format!("{ID_A}\n")).unwrap();
         assert!(capture_git_ref(outside.path()).is_none());
 
-        let absolute = fake_repo("ref: /etc/hostname\n");
+        let absolute = fake_repo(&format!("ref: {}\n", elsewhere.display()));
         assert!(capture_git_ref(absolute.path()).is_none());
 
-        // Something that is not a commit id.
+        // Something that is not a commit id, even when packed-refs has one.
         let junk = fake_repo("ref: refs/heads/main\n");
-        fs::write(junk.path().join(".git/refs/heads/main"), "not-a-commit\n").unwrap();
+        fs::write(
+            junk.path().join(".git/refs/heads/main"),
+            "ref: refs/heads/x\n",
+        )
+        .unwrap();
+        fs::write(
+            junk.path().join(".git/packed-refs"),
+            format!("{ID_A} refs/heads/main\n"),
+        )
+        .unwrap();
         assert!(capture_git_ref(junk.path()).is_none());
 
-        // An oversized HEAD is not read.
-        let huge = fake_repo(&"f".repeat(GIT_SMALL_FILE_MAX as usize + 1));
+        // A valid id in a file that is too long.
+        let padding = " ".repeat(GIT_SMALL_FILE_MAX as usize);
+        let huge = fake_repo(&format!("{ID_A}{padding}\n"));
         assert!(capture_git_ref(huge.path()).is_none());
+    }
 
-        // A pipe in place of HEAD must not block the daemon.
-        #[cfg(unix)]
-        {
-            let pipe = fake_repo("");
-            let head = pipe.path().join(".git/HEAD");
-            fs::remove_file(&head).unwrap();
-            let status = std::process::Command::new("mkfifo").arg(&head).status();
-            if matches!(status, Ok(s) if s.success()) {
-                assert!(capture_git_ref(pipe.path()).is_none());
-            }
-        }
+    #[cfg(unix)]
+    #[test]
+    fn capture_git_ref_does_not_follow_links_or_wait_on_pipes() {
+        use std::os::unix::fs::symlink;
+        let valid = tempfile::tempdir().unwrap();
+        let elsewhere = valid.path().join("id");
+        fs::write(&elsewhere, format!("{ID_A}\n")).unwrap();
+
+        // HEAD is a link to a file with a valid id outside the repository.
+        let linked_head = fake_repo("");
+        let head = linked_head.path().join(".git/HEAD");
+        fs::remove_file(&head).unwrap();
+        symlink(&elsewhere, &head).unwrap();
+        assert!(capture_git_ref(linked_head.path()).is_none());
+
+        // The branch file and packed-refs are links.
+        let linked_ref = fake_repo("ref: refs/heads/main\n");
+        symlink(&elsewhere, linked_ref.path().join(".git/refs/heads/main")).unwrap();
+        assert!(capture_git_ref(linked_ref.path()).is_none());
+        let packed = valid.path().join("packed");
+        fs::write(&packed, format!("{ID_A} refs/heads/main\n")).unwrap();
+        let linked_packed = fake_repo("ref: refs/heads/main\n");
+        symlink(&packed, linked_packed.path().join(".git/packed-refs")).unwrap();
+        assert!(capture_git_ref(linked_packed.path()).is_none());
+
+        // The directory that holds the branch file is a link.
+        let outside = valid.path().join("heads");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("main"), format!("{ID_A}\n")).unwrap();
+        let linked_dir = fake_repo("ref: refs/heads/main\n");
+        let heads = linked_dir.path().join(".git/refs/heads");
+        fs::remove_dir(&heads).unwrap();
+        symlink(&outside, &heads).unwrap();
+        assert!(capture_git_ref(linked_dir.path()).is_none());
+
+        // A link to a file that never ends must not be read.
+        let endless = fake_repo("");
+        let head = endless.path().join(".git/HEAD");
+        fs::remove_file(&head).unwrap();
+        symlink("/dev/zero", &head).unwrap();
+        assert!(capture_git_ref(endless.path()).is_none());
+
+        // A pipe in place of HEAD must not block.
+        let pipe = fake_repo("");
+        let head = pipe.path().join(".git/HEAD");
+        fs::remove_file(&head).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&head).status();
+        assert!(matches!(made, Ok(status) if status.success()), "mkfifo");
+        assert!(capture_git_ref(pipe.path()).is_none());
+    }
+
+    #[test]
+    fn bounded_reads_stop_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact");
+        fs::write(&exact, "x".repeat(GIT_SMALL_FILE_MAX as usize)).unwrap();
+        assert!(read_small_file(&exact).is_some());
+        let over = dir.path().join("over");
+        fs::write(&over, "x".repeat(GIT_SMALL_FILE_MAX as usize + 1)).unwrap();
+        assert!(read_small_file(&over).is_none());
+        assert!(read_small_file(dir.path()).is_none(), "a directory");
     }
 }

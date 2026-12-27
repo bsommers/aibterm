@@ -49,9 +49,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 - **Session and checkpoint hardening:**
-  - A program that stops reading its input no longer blocks its session, `session kill` or daemon shutdown. Input is written by a separate thread, at most 4 MiB of unread input is held per session (further writes fail with an error), and the daemon waits a bounded time for a session worker to stop.
-  - Terminal sizes are checked at the daemon boundary: each side must be 1 to 1000 cells on create, resize, harness spawn and swarm launch. Sizes found in the session journal or in a checkpoint are clamped to that range on restore.
-  - Checkpoints read the git commit and branch from the repository's files instead of running `git` in the session's directory, which could execute programs named in that repository's configuration. `GitRef.dirty` is removed; checkpoints that carry it still load.
+  - A program that stops reading its input no longer blocks its session, `session kill` or daemon shutdown. Input is written by a separate thread, at most 4 MiB of unread input is held per session with the default `direct` PTY backend (further writes, pastes and keys fail with an error), and the daemon waits a bounded time for a session worker to stop.
+  - Terminal sizes are checked at the daemon boundary: each side must be 1 to 1000 cells on create, resize, harness spawn and swarm launch (a swarm with one bad size starts no agent). The MCP `session_create` schema states the same range. Sizes found in the session journal or in a checkpoint are clamped to that range on restore.
+  - Checkpoints read the git commit and branch from the repository's files instead of running `git` in the session's directory, which could execute programs named in that repository's configuration. The reader takes bounded amounts from regular files only, does not follow a symlinked `HEAD`, ref or `packed-refs`, and ignores a ref file that resolves outside the git directory. `GitRef.dirty` is removed; checkpoints that carry it still load.
 - **2026-12-24 review follow-ups:**
   - Surfaced mailbox persistence errors from `Mailbox::apply_disk_ops_in`, serialized mailbox disk operations with `mailbox_io_lock` across concurrent handlers, and added rollback/two-phase `prepare`/`commit` helpers so failed lease/ack/nack writes preserve in-memory state
   - Added checked integer parsing and aligned JSON Schema maxima in `aibterm-mcp`, validating arguments before connecting to `aibtermd`

@@ -28,14 +28,28 @@ const INPUT_BACKLOG_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// How long `kill` and `detach` wait for the session worker before leaving it behind.
 const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Room kept for one key, mouse or focus encoding, which the worker produces.
+const SMALL_INPUT_BYTES: usize = 256;
+/// Most bytes that bracketing adds to a paste.
+const PASTE_FRAMING_BYTES: usize = 64;
+
+#[derive(Default)]
+struct InputState {
+    /// Bytes accepted and not yet written.
+    used: AtomicUsize,
+    /// Set when the writer thread has stopped: nothing more reaches the program.
+    closed: AtomicBool,
+}
+
 /// Counts the input bytes accepted for one session and not yet written.
 #[derive(Clone, Default)]
-struct InputBudget(Arc<AtomicUsize>);
+struct InputBudget(Arc<InputState>);
 
 impl InputBudget {
     /// Reserves `len` bytes, or returns false when the backlog would exceed its cap.
     fn try_reserve(&self, len: usize) -> bool {
         self.0
+            .used
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
                 used.checked_add(len)
                     .filter(|total| *total <= INPUT_BACKLOG_MAX_BYTES)
@@ -46,13 +60,25 @@ impl InputBudget {
     fn release(&self, len: usize) {
         let _ = self
             .0
+            .used
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
                 Some(used.saturating_sub(len))
             });
     }
 
-    fn has_room(&self, len: usize) -> bool {
-        self.0.load(Ordering::SeqCst).saturating_add(len) <= INPUT_BACKLOG_MAX_BYTES
+    /// Why `len` more bytes cannot be accepted right now, if they cannot.
+    fn refusal(&self, len: usize) -> Option<anyhow::Error> {
+        if self.0.closed.load(Ordering::SeqCst) {
+            return Some(anyhow::anyhow!(
+                "session input is closed: the program no longer accepts input"
+            ));
+        }
+        let used = self.0.used.load(Ordering::SeqCst);
+        (used.saturating_add(len) > INPUT_BACKLOG_MAX_BYTES).then(input_backlog_full)
+    }
+
+    fn close(&self) {
+        self.0.closed.store(true, Ordering::SeqCst);
     }
 }
 
@@ -81,6 +107,7 @@ fn spawn_input_writer(
                     break;
                 }
             }
+            budget.close();
             for chunk in rx.try_iter() {
                 budget.release(chunk.len());
             }
@@ -126,6 +153,21 @@ impl PtyHandle {
         };
         if budget.try_reserve(data.len()) {
             self.write_reserved(data.to_vec());
+        }
+    }
+
+    /// Sends bytes for which the caller reserved `reserved` bytes before
+    /// their exact length was known.
+    fn write_with_reservation(&mut self, data: Vec<u8>, reserved: usize) {
+        let budget = match self {
+            Self::Direct { budget, .. } | Self::Shim { budget, .. } => budget.clone(),
+        };
+        if data.len() <= reserved {
+            budget.release(reserved - data.len());
+            self.write_reserved(data);
+        } else {
+            budget.release(reserved);
+            self.write_all(&data);
         }
     }
 
@@ -605,6 +647,10 @@ impl Session {
         vt_snapshot: Option<Vec<u8>>,
     ) -> anyhow::Result<Self> {
         let (cols, rows) = aibterm_core::clamp_size(info.cols, info.rows);
+        let mut conn = conn;
+        if (cols, rows) != (info.cols, info.rows) {
+            let _ = conn.resize(cols, rows);
+        }
         let reader_conn = conn
             .try_clone()
             .map_err(|e| anyhow::anyhow!("clone shim socket: {e}"))?;
@@ -799,32 +845,44 @@ impl Session {
         })
     }
 
-    pub fn write_bytes(&self, data: &[u8]) -> anyhow::Result<()> {
-        if !self.input.try_reserve(data.len()) {
+    /// Reserves `len` bytes of input budget and sends `msg`, which carries them.
+    fn send_input(&self, len: usize, msg: WorkerMsg) -> anyhow::Result<()> {
+        if let Some(refused) = self.input.refusal(len) {
+            return Err(refused);
+        }
+        if !self.input.try_reserve(len) {
             return Err(input_backlog_full());
         }
-        self.send_ctrl(WorkerMsg::Write(data.to_vec()))
-            .inspect_err(|_| self.input.release(data.len()))
+        self.send_ctrl(msg).inspect_err(|_| self.input.release(len))
+    }
+
+    /// Sends `msg`, whose few bytes the worker encodes, unless input is refused.
+    fn send_small_input(&self, msg: WorkerMsg) -> anyhow::Result<()> {
+        match self.input.refusal(SMALL_INPUT_BYTES) {
+            Some(refused) => Err(refused),
+            None => self.send_ctrl(msg),
+        }
+    }
+
+    pub fn write_bytes(&self, data: &[u8]) -> anyhow::Result<()> {
+        self.send_input(data.len(), WorkerMsg::Write(data.to_vec()))
     }
 
     pub fn send_key(&self, event: TerminalKeyEvent) -> anyhow::Result<()> {
-        self.send_ctrl(WorkerMsg::Key(event))
+        self.send_small_input(WorkerMsg::Key(event))
     }
 
     pub fn send_mouse(&self, event: TerminalMouseEvent) -> anyhow::Result<()> {
-        self.send_ctrl(WorkerMsg::Mouse(event))
+        self.send_small_input(WorkerMsg::Mouse(event))
     }
 
     pub fn send_paste(&self, text: String) -> anyhow::Result<()> {
-        // The worker encodes the paste and reserves the exact size then.
-        if !self.input.has_room(text.len()) {
-            return Err(input_backlog_full());
-        }
-        self.send_ctrl(WorkerMsg::Paste(text))
+        let reserved = text.len().saturating_add(PASTE_FRAMING_BYTES);
+        self.send_input(reserved, WorkerMsg::Paste(text))
     }
 
     pub fn send_focus(&self, focused: bool) -> anyhow::Result<()> {
-        self.send_ctrl(WorkerMsg::Focus(focused))
+        self.send_small_input(WorkerMsg::Focus(focused))
     }
 
     pub fn resize_px(
@@ -1220,10 +1278,9 @@ fn handle_msg(
                 vt.scroll_viewport(ScrollAction::Bottom);
                 refresh_screen(vt, screen);
             }
+            let reserved = text.len().saturating_add(PASTE_FRAMING_BYTES);
             let bytes = vt.encode_paste(&text);
-            if !bytes.is_empty() {
-                pty.write_all(&bytes);
-            }
+            pty.write_with_reservation(bytes, reserved);
             WorkerFlow::Continue
         }
         WorkerMsg::Focus(focused) => {

@@ -28,7 +28,7 @@ Daemon-first terminal control plane (`aibtermd` + `aibterm` CLI / TUI / GUI / MC
   - Zero-dep rotating `0o600` structured daemon log file (`~/.aibterm/aibtermd.log`, JSON lines by default or `text`, 10 MiB `.1` rotation).
 - **Milestone 5 (Phase 3 — Real Checkpoint/Restore & Phase 4 — Multi-Agent):**
   - `VtEmulator::restore_snapshot` replay on `CheckpointRestore` (with resize reconciliation) and off-lock per-harness resume recipes (`claude`, `opencode`, `cursor-agent` probing `--help` before injecting `--resume`/`--continue` with fallback warning; `shell` cwd-only).
-  - Best-effort `git_ref` capture (`HEAD`, branch, dirty flag) on checkpoints, `CheckpointGc` (`aibterm checkpoint gc`, MCP `checkpoint_gc`), and periodic/pre-restart/shutdown autocheckpoint for changed sessions (`--autocheckpoint-secs`, `--autocheckpoint-keep`).
+  - Best-effort `git_ref` capture (`HEAD`, branch) on checkpoints, `CheckpointGc` (`aibterm checkpoint gc`, MCP `checkpoint_gc`), and periodic/pre-restart/shutdown autocheckpoint for changed sessions (`--autocheckpoint-secs`, `--autocheckpoint-keep`).
   - Extended `AgentMeta` lifecycle (`agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, `restart_count`) with background `supervise_agents` and crash-loop breaker (`AIBTERM_CRASH_LOOP_MAX`, `AIBTERM_CRASH_LOOP_WINDOW_SECS`).
   - Durable Mailbox v2: leases (`lease_ms`), `ack`/`nack`, TTL expiry (`ttl_secs`), delivery caps (`max_deliveries`), dead-letter queue (`~/.aibterm/mail/dead-letter/`), restart reclaim, and real `wait_ms` wakeup via `Notify`.
   - Zero-dep `swarm.toml` parser (`crates/aibterm-core/src/swarm.rs`) and staggered `SwarmLaunch` (`aibterm swarm launch|list`, `aibterm agent list`).

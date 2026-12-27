@@ -64,7 +64,7 @@ def test_checkpoint_in_a_large_git_tree(box, record):
                 )
             )
             record(f"checkpoint.create_{label}", costs[label] * 1000, "ms")
-    # Three git processes per checkpoint, run one after the other.
+    # The commit and branch are read from a few small files, whatever the tree size.
     assert costs["git_20k_files"] < record.budget(2.0)
 
 
@@ -78,12 +78,22 @@ def test_blocked_session_does_not_stall_others(box, record):
             run_in(rpc, stuck, "stty raw -echo; echo RA''W; sleep 60")
             wait_for(lambda: "RAW" in screen_text(rpc, stuck), what="raw mode")
             data = base64.b64encode(b"x" * 500_000).decode()
-            rpc.call("session_write_bytes", id=stuck, data_b64=data)
+            sent = rpc.call("session_write_bytes", id=stuck, data_b64=data)
+            assert sent["ok"] != "error", sent
             time.sleep(0.5)
+
+            def checkpoint_stuck():
+                # Needs an answer from the stuck session's own worker.
+                made = rpc.call(
+                    "checkpoint_create", session_id=stuck, label="w", agent_meta={}
+                )
+                assert made["ok"] != "error", made
+
             samples = {
                 "status": timed(lambda: rpc.call("daemon_status"), 200),
                 "screen_other": timed(lambda: screen_text(rpc, other), 200),
                 "screen_stuck": timed(lambda: screen_text(rpc, stuck), 200),
+                "checkpoint_stuck": timed(checkpoint_stuck, 20),
             }
             for name, values in samples.items():
                 got = record.latency(f"wedged.{name}", values)

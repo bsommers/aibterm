@@ -210,18 +210,14 @@ async fn many_sessions_are_all_reaped() {
 }
 
 #[tokio::test]
-async fn zero_sized_create_is_rejected_or_usable() {
+async fn zero_sized_create_is_rejected() {
     let d = Daemon::start();
     let mut c = d.client().await;
-    match call(&mut c, create_cmd("/bin/sh", 0, 0)).await {
-        CommandResult::Error { .. } => assert!(sessions(&mut c).await.is_empty()),
-        CommandResult::Session(s) => {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let r = write(&mut c, s.id, "true\n").await;
-            assert!(!is_error(&r), "zombie session: {r:?}");
-        }
-        other => panic!("{other:?}"),
+    for (cols, rows) in [(0, 0), (0, 24), (80, 0)] {
+        let r = call(&mut c, create_cmd("/bin/sh", cols, rows)).await;
+        assert!(is_error(&r), "{cols}x{rows}: {r:?}");
     }
+    assert!(sessions(&mut c).await.is_empty());
 }
 
 #[tokio::test]
@@ -272,7 +268,8 @@ async fn kill_returns_when_child_stopped_reading_input() {
     let d = Daemon::start();
     let mut c = d.client().await;
     let id = scripted(&d, &mut c, DEAF).await;
-    write(&mut c, id, &"a".repeat(500_000)).await;
+    let r = write(&mut c, id, &"a".repeat(500_000)).await;
+    assert!(!is_error(&r), "{r:?}");
     d.assert_healthy().await;
     let started = Instant::now();
     call(&mut c, Command::SessionKill { id }).await;
@@ -307,6 +304,13 @@ async fn input_for_a_program_that_never_reads_is_bounded() {
         }
     }
     assert!(refused, "8 MB of unread input was accepted");
+    // Other kinds of input are refused too, not dropped behind a success.
+    let paste = Command::SessionPaste {
+        id,
+        text: "p".repeat(700_000),
+    };
+    let r = call(&mut c, paste).await;
+    assert!(is_error(&r), "{r:?}");
     d.assert_healthy().await;
     // Other sessions keep working.
     let other = shell(&mut c).await;
