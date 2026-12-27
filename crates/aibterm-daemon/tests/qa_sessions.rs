@@ -1,0 +1,211 @@
+//! Session lifecycle edges.
+
+mod qa_common;
+
+use aibterm_core::*;
+use qa_common::*;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
+
+fn write_bytes(id: SessionId, data: &[u8]) -> Command {
+    use base64::Engine;
+    Command::SessionWriteBytes {
+        id,
+        data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn daemon_children(pid: u32) -> usize {
+    let mut n = 0;
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        let ppid = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok());
+        if ppid == Some(pid) {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[tokio::test]
+async fn unknown_session_is_an_error_everywhere_and_kill_is_not_repeatable() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    assert_eq!(
+        call(&mut c, Command::SessionKill { id }).await,
+        CommandResult::Empty
+    );
+    for id in [id, SessionId::new()] {
+        for cmd in [
+            Command::SessionKill { id },
+            Command::SessionAttach { id },
+            resize(id, 10, 10),
+            write_bytes(id, b"x"),
+            Command::SessionScroll {
+                id,
+                action: ScrollAction::Top,
+            },
+            Command::SessionPaste {
+                id,
+                text: "x".into(),
+            },
+            Command::SessionFocus { id, focused: false },
+            Command::HarnessSignal {
+                id,
+                signal: HarnessSignal::Restart,
+            },
+            Command::CheckpointCreate {
+                session_id: id,
+                label: "l".into(),
+                agent_meta: AgentMeta::default(),
+            },
+        ] {
+            let shown = format!("{cmd:?}");
+            assert!(is_error(&call(&mut c, cmd).await), "{shown}");
+        }
+        assert!(is_error(&write(&mut c, id, "x").await));
+    }
+    assert!(sessions(&mut c).await.is_empty());
+}
+
+#[tokio::test]
+async fn exited_shell_stays_listed_readable_and_killable() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    write(&mut c, id, "echo bye-$((40+2)); exit 3\n").await;
+    wait_screen(&mut c, id, "bye-42").await;
+    wait_dead(&mut c, id).await;
+    assert_eq!(
+        info(&mut c, id).await.agent_meta.status,
+        AgentStatus::Exited
+    );
+    assert!(screen_text(&mut c, id).await.contains("bye-42"));
+    let _ = call(&mut c, resize(id, 30, 5)).await;
+    assert_eq!(
+        call(&mut c, Command::SessionKill { id }).await,
+        CommandResult::Empty
+    );
+    d.assert_healthy().await;
+}
+
+#[tokio::test]
+async fn spawn_failure_creates_no_session() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let r = call(&mut c, create_cmd("/nonexistent/qa-shell", 80, 24)).await;
+    assert!(is_error(&r), "{r:?}");
+    assert!(sessions(&mut c).await.is_empty());
+}
+
+#[tokio::test]
+async fn degenerate_resizes_leave_the_session_usable() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    for (cols, rows) in [(0, 0), (1, 1), (0, 10), (10, 0), (2000, 1), (1, 2000)] {
+        let _ = call(&mut c, resize(id, cols, rows)).await;
+        let _ = screen_text(&mut c, id).await;
+    }
+    call(&mut c, resize(id, 80, 24)).await;
+    write(&mut c, id, "echo ok-$((1+1))\n").await;
+    wait_screen(&mut c, id, "ok-2").await;
+}
+
+#[tokio::test]
+async fn all_byte_values_reach_the_child_unchanged() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let out = d.path().join("bytes.bin");
+    let body = format!(
+        "stty raw -echo; echo READY; head -c 256 > '{}'; echo DONE; exec sleep 30",
+        out.display()
+    );
+    let id = scripted(&d, &mut c, &body).await;
+    let data: Vec<u8> = (0..=255).collect();
+    assert_eq!(
+        call(&mut c, write_bytes(id, &data)).await,
+        CommandResult::Empty
+    );
+    wait_screen(&mut c, id, "DONE").await;
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+}
+
+#[tokio::test]
+async fn multibyte_text_and_bad_base64() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    write(&mut c, id, "echo 'héllo wörld 字🦀'\n").await;
+    wait_screen(&mut c, id, "héllo wörld").await;
+    wait_screen(&mut c, id, "字").await;
+    let r = call(
+        &mut c,
+        Command::SessionWriteBytes {
+            id,
+            data_b64: "!!not base64".into(),
+        },
+    )
+    .await;
+    assert!(is_error(&r), "{r:?}");
+}
+
+#[tokio::test]
+async fn large_write_to_a_reading_child_arrives_whole() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let body = "stty raw -echo; echo READY; head -c 700000 | wc -c; exec sleep 30";
+    let id = scripted(&d, &mut c, body).await;
+    assert_eq!(
+        write(&mut c, id, &"a".repeat(700_000)).await,
+        CommandResult::Empty
+    );
+    wait_screen(&mut c, id, "700000").await;
+}
+
+#[tokio::test]
+async fn wedged_child_does_not_stall_other_sessions() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let deaf = scripted(&d, &mut c, DEAF).await;
+    write(&mut c, deaf, &"a".repeat(500_000)).await;
+    for _ in 0..200 {
+        // Must answer (success or "queue full"), never hang.
+        let _ = write(&mut c, deaf, "b").await;
+    }
+    let other = shell(&mut c).await;
+    write(&mut c, other, "echo alive-$((2+3))\n").await;
+    wait_screen(&mut c, other, "alive-5").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn many_sessions_are_all_reaped() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let mut ids = Vec::new();
+    for _ in 0..60 {
+        ids.push(shell(&mut c).await);
+    }
+    assert_eq!(sessions(&mut c).await.len(), 60);
+    for id in ids {
+        call(&mut c, Command::SessionKill { id }).await;
+    }
+    assert!(sessions(&mut c).await.is_empty());
+    let deadline = Instant::now() + LIMIT;
+    while daemon_children(d.child.id()) != 0 {
+        assert!(Instant::now() < deadline, "child processes left behind");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    match call(&mut c, Command::LayoutGet).await {
+        CommandResult::Layout(l) => assert!(l.session_ids().is_empty()),
+        other => panic!("{other:?}"),
+    }
+}

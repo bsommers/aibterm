@@ -363,7 +363,8 @@ mod unix_impl {
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                // A raw pointer: `winp` is `*const` on Linux and `*mut` on macOS.
+                std::ptr::addr_of_mut!(ws),
             )
         };
         if rc != 0 {

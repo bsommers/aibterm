@@ -1,0 +1,67 @@
+"""Memory against terminal geometry; checkpoints in a large git tree."""
+
+from __future__ import annotations
+
+import shutil
+import statistics
+import subprocess
+import time
+
+import pytest
+
+from conftest import proc_status, run_in, screen_text, timed, wait_for
+
+
+def test_memory_against_geometry(box, record):
+    box.start()
+    pid = box.proc.pid
+    with box.rpc(timeout=60) as rpc:
+        rpc.call("session_kill", id=box.new_session(rpc))
+        for cols, rows in ((80, 24), (300, 100), (1000, 1000)):
+            before = proc_status(pid, "VmRSS")
+            sid = box.new_session(rpc, cols=cols, rows=rows)
+            run_in(rpc, sid, "echo RE''ADY")
+            wait_for(lambda: "READY" in screen_text(rpc, sid), 30, what="shell")
+            grown = (proc_status(pid, "VmRSS") - before) / 1024
+            read = statistics.median(
+                timed(
+                    lambda: rpc.call("session_read_screen", id=sid, mode="styled"), 10
+                )
+            )
+            record(f"geometry.rss_{cols}x{rows}", grown, "MiB")
+            record(f"geometry.styled_read_{cols}x{rows}", read * 1000, "ms")
+            rpc.call("session_kill", id=sid)
+    # One million cells; 1 GiB would be 1 KiB per cell.
+    assert grown < 1024
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_checkpoint_in_a_large_git_tree(box, record):
+    repo = box.root / "repo"
+    for d in range(100):
+        (repo / f"d{d}").mkdir(parents=True)
+        for f in range(200):
+            (repo / f"d{d}" / f"f{f}").write_text("x")
+    git = ["git", "-C", str(repo), "-c", "user.name=p", "-c", "user.email=p@invalid"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "x"]):
+        subprocess.run([*git, *args], check=True, env=box.env, timeout=60)
+    box.start()
+    with box.rpc(timeout=60) as rpc:
+        costs = {}
+        for label, cwd in (("no_git", box.work), ("git_20k_files", repo)):
+            sid = box.new_session(rpc, cwd=str(cwd))
+            time.sleep(0.3)
+            costs[label] = statistics.median(
+                timed(
+                    lambda: rpc.call(
+                        "checkpoint_create",
+                        session_id=sid,
+                        label="p",
+                        agent_meta={},
+                    ),
+                    5,
+                )
+            )
+            record(f"checkpoint.create_{label}", costs[label] * 1000, "ms")
+    # Three git processes per checkpoint, run one after the other.
+    assert costs["git_20k_files"] < record.budget(2.0)
