@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import shutil
 import statistics
 import subprocess
@@ -65,3 +66,27 @@ def test_checkpoint_in_a_large_git_tree(box, record):
             record(f"checkpoint.create_{label}", costs[label] * 1000, "ms")
     # Three git processes per checkpoint, run one after the other.
     assert costs["git_20k_files"] < record.budget(2.0)
+
+
+def test_blocked_session_does_not_stall_others(box, record):
+    """A program that never reads its input must not stall other sessions."""
+    box.start()
+    try:
+        with box.rpc(timeout=20) as rpc:
+            stuck = box.new_session(rpc)
+            other = box.new_session(rpc)
+            run_in(rpc, stuck, "stty raw -echo; echo RA''W; sleep 60")
+            wait_for(lambda: "RAW" in screen_text(rpc, stuck), what="raw mode")
+            data = base64.b64encode(b"x" * 500_000).decode()
+            rpc.call("session_write_bytes", id=stuck, data_b64=data)
+            time.sleep(0.5)
+            samples = {
+                "status": timed(lambda: rpc.call("daemon_status"), 200),
+                "screen_other": timed(lambda: screen_text(rpc, other), 200),
+                "screen_stuck": timed(lambda: screen_text(rpc, stuck), 200),
+            }
+            for name, values in samples.items():
+                got = record.latency(f"wedged.{name}", values)
+                assert got["p95"] < record.budget(50), name
+    finally:
+        box.kill(9)

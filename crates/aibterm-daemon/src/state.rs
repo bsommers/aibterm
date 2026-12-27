@@ -508,8 +508,7 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         } else {
             rec.argv
         };
-        let cols = rec.cols.max(1);
-        let rows = rec.rows.max(1);
+        let (cols, rows) = aibterm_core::clamp_size(rec.cols, rec.rows);
         let env = rec.env;
         let agent_meta = rec.agent_meta;
         let created_at = rec.created_at;
@@ -1066,8 +1065,8 @@ async fn dispatch_inner(
                     cwd: PathBuf::from(&rec.cwd).as_path(),
                     program: &plan.program,
                     args: &args,
-                    cols: rec.cols,
-                    rows: rec.rows,
+                    cols: aibterm_core::clamp_size(rec.cols, rec.rows).0,
+                    rows: aibterm_core::clamp_size(rec.cols, rec.rows).1,
                     env: &rec.env,
                     agent_meta,
                     created_at: None,

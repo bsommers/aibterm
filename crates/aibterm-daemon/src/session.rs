@@ -4,16 +4,16 @@ use aibterm_core::{
     AgentMeta, AgentStatus, HarnessKind, KeyAction, ScreenMode, ScreenSlot, ScrollAction,
     SessionId, SessionInfo, StyledScreen, TerminalKeyEvent, TerminalMouseEvent,
 };
-use aibterm_pty::PtySession;
+use aibterm_pty::{PtyKiller, PtySession};
 use aibterm_shim::{
     encode_nonce_hex, parse_nonce_hex, ShimClient, ShimConfig, ShimConn, ShimMsg,
     DEFAULT_RING_BYTES,
 };
 use aibterm_vt::VtEmulator;
 use chrono::Utc;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -21,6 +21,72 @@ use std::time::Duration;
 
 const WORKER_QUEUE_CAP: usize = 512;
 const MAX_PTY_IN_FLIGHT: usize = 256;
+/// Input accepted for a session and not yet written to its program. A program
+/// that stops reading must not block the session or grow the daemon, so more
+/// input than this is refused.
+const INPUT_BACKLOG_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// How long `kill` and `detach` wait for the session worker before leaving it behind.
+const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Counts the input bytes accepted for one session and not yet written.
+#[derive(Clone, Default)]
+struct InputBudget(Arc<AtomicUsize>);
+
+impl InputBudget {
+    /// Reserves `len` bytes, or returns false when the backlog would exceed its cap.
+    fn try_reserve(&self, len: usize) -> bool {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                used.checked_add(len)
+                    .filter(|total| *total <= INPUT_BACKLOG_MAX_BYTES)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, len: usize) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                Some(used.saturating_sub(len))
+            });
+    }
+
+    fn has_room(&self, len: usize) -> bool {
+        self.0.load(Ordering::SeqCst).saturating_add(len) <= INPUT_BACKLOG_MAX_BYTES
+    }
+}
+
+/// Starts the thread that writes queued input to a PTY.
+///
+/// Writing blocks while the program is not reading, so it happens here and
+/// never in the session worker, which must keep draining output and handling
+/// control messages. The thread ends when the worker drops the sender or the
+/// PTY refuses a write.
+fn spawn_input_writer(
+    id: SessionId,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    budget: InputBudget,
+) -> std::io::Result<mpsc::Sender<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::Builder::new()
+        .name(format!("sess-w-{id}"))
+        .spawn(move || {
+            for chunk in &rx {
+                let written = match writer.lock() {
+                    Ok(mut w) => w.write_all(&chunk).and_then(|()| w.flush()).is_ok(),
+                    Err(_) => false,
+                };
+                budget.release(chunk.len());
+                if !written {
+                    break;
+                }
+            }
+            for chunk in rx.try_iter() {
+                budget.release(chunk.len());
+            }
+        })?;
+    Ok(tx)
+}
 
 /// PTY ownership backend for newly spawned sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -38,28 +104,51 @@ pub struct ShimMeta {
 }
 
 enum PtyHandle {
-    Direct(PtySession),
+    Direct {
+        pty: PtySession,
+        /// Queue of the input writer thread (see `spawn_input_writer`).
+        input: mpsc::Sender<Vec<u8>>,
+        budget: InputBudget,
+    },
     Shim {
         conn: ShimConn,
         alive: Arc<AtomicBool>,
+        budget: InputBudget,
     },
 }
 
 impl PtyHandle {
+    /// Sends bytes the worker produced itself (key encodings, terminal
+    /// replies). They are dropped when the input backlog is full.
     fn write_all(&mut self, data: &[u8]) {
+        let budget = match self {
+            Self::Direct { budget, .. } | Self::Shim { budget, .. } => budget,
+        };
+        if budget.try_reserve(data.len()) {
+            self.write_reserved(data.to_vec());
+        }
+    }
+
+    /// Sends bytes whose length is already reserved in the input budget.
+    fn write_reserved(&mut self, data: Vec<u8>) {
         match self {
-            Self::Direct(pty) => {
-                let _ = pty.write_all(data);
+            Self::Direct { input, budget, .. } => {
+                let len = data.len();
+                if input.send(data).is_err() {
+                    budget.release(len);
+                }
             }
-            Self::Shim { conn, .. } => {
-                let _ = conn.send_input(data);
+            // The shim queues input itself and keeps reading its socket.
+            Self::Shim { conn, budget, .. } => {
+                let _ = conn.send_input(&data);
+                budget.release(data.len());
             }
         }
     }
 
     fn resize_px(&mut self, cols: u16, rows: u16, pw: u16, ph: u16) {
         match self {
-            Self::Direct(pty) => {
+            Self::Direct { pty, .. } => {
                 let _ = pty.resize_px(cols, rows, pw, ph);
             }
             Self::Shim { conn, .. } => {
@@ -70,17 +159,17 @@ impl PtyHandle {
 
     fn alive(&mut self) -> bool {
         match self {
-            Self::Direct(pty) => pty.alive(),
+            Self::Direct { pty, .. } => pty.alive(),
             Self::Shim { alive, .. } => alive.load(Ordering::Relaxed),
         }
     }
 
     fn kill(&mut self) {
         match self {
-            Self::Direct(pty) => {
+            Self::Direct { pty, .. } => {
                 let _ = pty.kill();
             }
-            Self::Shim { conn, alive } => {
+            Self::Shim { conn, alive, .. } => {
                 alive.store(false, Ordering::Relaxed);
                 let _ = conn.kill();
             }
@@ -89,7 +178,7 @@ impl PtyHandle {
 
     fn detach(self) {
         match self {
-            Self::Direct(mut pty) => {
+            Self::Direct { mut pty, .. } => {
                 let _ = pty.kill();
             }
             Self::Shim { conn, .. } => {
@@ -164,6 +253,12 @@ pub struct Session {
     tx: SyncSender<WorkerMsg>,
     cancelled: Arc<AtomicBool>,
     pty_gate: Arc<(Mutex<usize>, Condvar)>,
+    input: InputBudget,
+    /// Signals the child when the worker cannot (direct PTYs only).
+    killer: Option<PtyKiller>,
+    /// Disconnects when the worker thread has finished. (The mutex only
+    /// keeps `Session` shareable between threads.)
+    worker_done: Mutex<Receiver<()>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -222,6 +317,7 @@ impl Session {
     }
 
     pub fn spawn_spec(spec: SpawnSpec<'_>) -> anyhow::Result<Self> {
+        aibterm_core::validate_size(spec.cols, spec.rows)?;
         let SpawnSpec {
             id,
             cwd,
@@ -322,11 +418,20 @@ impl Session {
 
         let cancelled_w = cancelled.clone();
         let pty_gate_w = pty_gate.clone();
+        let input = InputBudget::default();
+        let killer = pty.killer();
+        let handle = PtyHandle::Direct {
+            input: spawn_input_writer(id, pty.writer_handle(), input.clone())?,
+            budget: input.clone(),
+            pty,
+        };
+        let (done_tx, worker_done) = mpsc::channel::<()>();
         let join = thread::Builder::new()
             .name(format!("sess-{id}"))
             .spawn(move || {
+                let _done = done_tx;
                 worker_loop(
-                    PtyHandle::Direct(pty),
+                    handle,
                     rx,
                     screen_w,
                     cols,
@@ -354,6 +459,9 @@ impl Session {
             tx,
             cancelled,
             pty_gate,
+            input,
+            killer: Some(killer),
+            worker_done: Mutex::new(worker_done),
             join: Some(join),
         })
     }
@@ -496,8 +604,7 @@ impl Session {
         conn: ShimConn,
         vt_snapshot: Option<Vec<u8>>,
     ) -> anyhow::Result<Self> {
-        let cols = info.cols.max(1);
-        let rows = info.rows.max(1);
+        let (cols, rows) = aibterm_core::clamp_size(info.cols, info.rows);
         let reader_conn = conn
             .try_clone()
             .map_err(|e| anyhow::anyhow!("clone shim socket: {e}"))?;
@@ -586,13 +693,17 @@ impl Session {
 
         let cancelled_w = cancelled.clone();
         let pty_gate_w = pty_gate.clone();
+        let input = InputBudget::default();
         let handle = PtyHandle::Shim {
             conn,
             alive: shim_alive,
+            budget: input.clone(),
         };
+        let (done_tx, worker_done) = mpsc::channel::<()>();
         let join = thread::Builder::new()
             .name(format!("sess-{id}"))
             .spawn(move || {
+                let _done = done_tx;
                 worker_loop(
                     handle,
                     rx,
@@ -622,6 +733,9 @@ impl Session {
             tx,
             cancelled,
             pty_gate,
+            input,
+            killer: None,
+            worker_done: Mutex::new(worker_done),
             join: Some(join),
         })
     }
@@ -686,7 +800,11 @@ impl Session {
     }
 
     pub fn write_bytes(&self, data: &[u8]) -> anyhow::Result<()> {
+        if !self.input.try_reserve(data.len()) {
+            return Err(input_backlog_full());
+        }
         self.send_ctrl(WorkerMsg::Write(data.to_vec()))
+            .inspect_err(|_| self.input.release(data.len()))
     }
 
     pub fn send_key(&self, event: TerminalKeyEvent) -> anyhow::Result<()> {
@@ -698,6 +816,10 @@ impl Session {
     }
 
     pub fn send_paste(&self, text: String) -> anyhow::Result<()> {
+        // The worker encodes the paste and reserves the exact size then.
+        if !self.input.has_room(text.len()) {
+            return Err(input_backlog_full());
+        }
         self.send_ctrl(WorkerMsg::Paste(text))
     }
 
@@ -712,6 +834,7 @@ impl Session {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> anyhow::Result<()> {
+        aibterm_core::validate_size(cols, rows)?;
         self.cols = cols;
         self.rows = rows;
         self.send_ctrl(WorkerMsg::Resize {
@@ -779,12 +902,40 @@ impl Session {
         self.cancelled.store(true, Ordering::SeqCst);
         self.pty_gate.1.notify_all();
         let _ = self.tx.try_send(WorkerMsg::Kill);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+        if !self.join_worker() {
+            // The worker would have killed the child; do what can be done from here.
+            if let Some(killer) = self.killer.as_mut() {
+                let _ = killer.kill();
+            }
         }
         if let Ok(mut g) = self.screen.lock() {
             g.alive = false;
         }
+    }
+
+    /// Waits for the worker thread, but not forever: a worker that does not
+    /// stop in time is left behind so that one session cannot hang the daemon.
+    /// Returns whether the worker stopped.
+    fn join_worker(&mut self) -> bool {
+        let Some(handle) = self.join.take() else {
+            return true;
+        };
+        let done = self
+            .worker_done
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            done.recv_timeout(WORKER_EXIT_TIMEOUT),
+            Err(RecvTimeoutError::Timeout)
+        ) {
+            tracing::error!(
+                session = %self.id,
+                "session worker did not stop within {WORKER_EXIT_TIMEOUT:?}; leaving it behind"
+            );
+            return false;
+        }
+        let _ = handle.join();
+        true
     }
 
     /// Detach from a shim-backed session without killing the shim or its child.
@@ -797,9 +948,7 @@ impl Session {
         self.cancelled.store(true, Ordering::SeqCst);
         self.pty_gate.1.notify_all();
         let _ = self.tx.try_send(WorkerMsg::Detach);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
+        self.join_worker();
     }
 }
 
@@ -872,6 +1021,12 @@ pub fn cleanup_stale_shim_files(sock_path: &Path) {
     }
     let _ = std::fs::remove_file(sock_path);
     let _ = std::fs::remove_file(&lock_path);
+}
+
+fn input_backlog_full() -> anyhow::Error {
+    anyhow::anyhow!(
+        "session input backlog is full ({INPUT_BACKLOG_MAX_BYTES} bytes): the program is not reading its input"
+    )
 }
 
 fn release_pty_slot(pty_gate: &(Mutex<usize>, Condvar)) {
@@ -1037,7 +1192,7 @@ fn handle_msg(
                 vt.scroll_viewport(ScrollAction::Bottom);
                 refresh_screen(vt, screen);
             }
-            pty.write_all(&data);
+            pty.write_reserved(data);
             WorkerFlow::Continue
         }
         WorkerMsg::Key(ev) => {

@@ -14,6 +14,18 @@ pub enum PtyError {
 
 pub type PtyResult<T> = Result<T, PtyError>;
 
+/// Signals a session's child from a thread that does not own the [`PtySession`].
+///
+/// On Unix this sends SIGHUP once and does not wait or escalate;
+/// [`PtySession::kill`] remains the way to make sure the child is gone.
+pub struct PtyKiller(Box<dyn portable_pty::ChildKiller + Send + Sync>);
+
+impl PtyKiller {
+    pub fn kill(&mut self) -> PtyResult<()> {
+        self.0.kill().map_err(|e| PtyError::Message(e.to_string()))
+    }
+}
+
 pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -132,6 +144,17 @@ impl PtySession {
 
     pub fn reader_handle(&self) -> Arc<Mutex<Box<dyn Read + Send>>> {
         self.reader.clone()
+    }
+
+    /// The write side, for a thread that can afford to block while the child
+    /// is not reading its input.
+    pub fn writer_handle(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {
+        self.writer.clone()
+    }
+
+    /// A handle that signals the child without access to this session.
+    pub fn killer(&self) -> PtyKiller {
+        PtyKiller(self.child.clone_killer())
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> PtyResult<()> {

@@ -48,6 +48,11 @@ aibterm session kill <id>
 
 Screen output comes from `ghostty-vt` (plain viewport text by default; styled screens and `since_generation` / `ScreensRead` batching are used by TUI and GUI).
 
+Limits:
+
+- **Size:** `--cols` and `--rows` must each be 1 to 1000. The same range applies to resize and to harness and swarm sizes; anything else is refused with an error.
+- **Input:** the daemon holds at most 4 MiB of input that a session's program has not read yet. Further writes to that session fail with `session input backlog is full` until the program reads again. Other sessions, `session kill` and daemon shutdown are not affected by a program that stops reading.
+
 ## Status & health
 
 ```bash

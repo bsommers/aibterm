@@ -9,6 +9,28 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of session screen reads permitted in one `ScreensRead` batch.
 pub const MAX_SCREENS_READ: usize = 256;
+/// Largest terminal width or height, in cells, that the daemon accepts.
+pub const MAX_TERM_CELLS: u16 = 1000;
+
+/// Checks a terminal size at the daemon boundary: each side is `1..=MAX_TERM_CELLS`.
+///
+/// A side of zero leaves a session that cannot draw, and the screen buffers
+/// grow with the product of the two sides.
+pub fn validate_size(cols: u16, rows: u16) -> AibResult<()> {
+    let ok = |side: u16| (1..=MAX_TERM_CELLS).contains(&side);
+    if ok(cols) && ok(rows) {
+        Ok(())
+    } else {
+        Err(AibError::msg(format!(
+            "terminal size {cols}x{rows} is out of range (each side must be 1 to {MAX_TERM_CELLS})"
+        )))
+    }
+}
+
+/// The nearest accepted size, for stored records that predate the check.
+pub fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(1, MAX_TERM_CELLS), rows.clamp(1, MAX_TERM_CELLS))
+}
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +84,25 @@ pub fn decode_line<T: for<'de> Deserialize<'de>>(line: &[u8]) -> AibResult<T> {
 mod tests {
     use super::*;
     use crate::command::Command;
+
+    #[test]
+    fn terminal_sizes_are_checked_and_clamped() {
+        for (cols, rows) in [(1, 1), (80, 24), (MAX_TERM_CELLS, MAX_TERM_CELLS)] {
+            assert!(validate_size(cols, rows).is_ok(), "{cols}x{rows}");
+            assert_eq!(clamp_size(cols, rows), (cols, rows));
+        }
+        for (cols, rows) in [
+            (0, 24),
+            (80, 0),
+            (0, 0),
+            (MAX_TERM_CELLS + 1, 1),
+            (1, u16::MAX),
+        ] {
+            let err = validate_size(cols, rows).unwrap_err().to_string();
+            assert!(err.contains("out of range"), "{cols}x{rows}: {err}");
+        }
+        assert_eq!(clamp_size(0, u16::MAX), (1, MAX_TERM_CELLS));
+    }
 
     #[test]
     fn roundtrip_request() {
