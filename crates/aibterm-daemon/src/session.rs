@@ -30,6 +30,14 @@ const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Room kept for one key, mouse or focus encoding, which the worker produces.
 const SMALL_INPUT_BYTES: usize = 256;
+
+/// The most bytes a key can encode to. Its text has no length limit, and an
+/// encoding that reports the text as code points takes up to four bytes for
+/// each byte of it.
+fn key_input_bytes(event: &TerminalKeyEvent) -> usize {
+    let text = event.utf8.as_ref().map_or(0, String::len);
+    text.saturating_mul(4).saturating_add(SMALL_INPUT_BYTES)
+}
 /// Most bytes that bracketing adds to a paste.
 const PASTE_FRAMING_BYTES: usize = 64;
 
@@ -162,7 +170,9 @@ impl PtyHandle {
         let budget = match self {
             Self::Direct { budget, .. } | Self::Shim { budget, .. } => budget.clone(),
         };
-        if data.len() <= reserved {
+        if data.is_empty() {
+            budget.release(reserved);
+        } else if data.len() <= reserved {
             budget.release(reserved - data.len());
             self.write_reserved(data);
         } else {
@@ -856,7 +866,8 @@ impl Session {
         self.send_ctrl(msg).inspect_err(|_| self.input.release(len))
     }
 
-    /// Sends `msg`, whose few bytes the worker encodes, unless input is refused.
+    /// Sends `msg` (a mouse or focus report), whose few bytes the worker
+    /// encodes, unless input is refused.
     fn send_small_input(&self, msg: WorkerMsg) -> anyhow::Result<()> {
         match self.input.refusal(SMALL_INPUT_BYTES) {
             Some(refused) => Err(refused),
@@ -869,7 +880,7 @@ impl Session {
     }
 
     pub fn send_key(&self, event: TerminalKeyEvent) -> anyhow::Result<()> {
-        self.send_small_input(WorkerMsg::Key(event))
+        self.send_input(key_input_bytes(&event), WorkerMsg::Key(event))
     }
 
     pub fn send_mouse(&self, event: TerminalMouseEvent) -> anyhow::Result<()> {
@@ -1258,11 +1269,9 @@ fn handle_msg(
                 vt.scroll_viewport(ScrollAction::Bottom);
                 refresh_screen(vt, screen);
             }
-            if let Ok(bytes) = vt.encode_key(&ev) {
-                if !bytes.is_empty() {
-                    pty.write_all(&bytes);
-                }
-            }
+            let reserved = key_input_bytes(&ev);
+            let bytes = vt.encode_key(&ev).unwrap_or_default();
+            pty.write_with_reservation(bytes, reserved);
             WorkerFlow::Continue
         }
         WorkerMsg::Mouse(ev) => {

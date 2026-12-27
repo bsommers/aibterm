@@ -289,11 +289,16 @@ pub fn capture_git_ref(cwd: &Path) -> Option<GitRef> {
     let common_dir = read_small_file(&git_dir.join("commondir"))
         .map(|rel| git_dir.join(rel.trim()))
         .unwrap_or_else(|| git_dir.clone());
-    // A loose ref wins over packed-refs. One that is not a plain object id
-    // (a symbolic ref) is not resolved, and the packed value may be stale.
-    let loose = [&git_dir, &common_dir]
-        .into_iter()
-        .find_map(|dir| read_ref_file(dir, reference));
+    // A loose ref wins over packed-refs. One that is refused, or is not a
+    // plain object id (a symbolic ref), is not resolved: the packed value may
+    // be stale.
+    let mut loose = None;
+    for dir in [&git_dir, &common_dir] {
+        loose = read_ref_file(dir, reference).ok()?;
+        if loose.is_some() {
+            break;
+        }
+    }
     let object_id = match loose {
         Some(text) => Some(text.trim().to_string()).filter(|id| is_object_id(id))?,
         None => packed_ref(&common_dir, reference)?,
@@ -304,14 +309,27 @@ pub fn capture_git_ref(cwd: &Path) -> Option<GitRef> {
     })
 }
 
-/// A loose ref file, which must really be inside `dir`: through a symlinked
-/// `refs` directory any small file's contents could pass as the commit id.
-fn read_ref_file(dir: &Path, reference: &str) -> Option<String> {
+/// A loose ref under `dir`: `Ok(None)` when there is none, `Err` when there
+/// is one that is not read (a link, a pipe, an oversized file).
+///
+/// The file must really be inside `dir`: through a symlinked `refs` directory
+/// any small file's contents could pass as the commit id.
+fn read_ref_file(dir: &Path, reference: &str) -> Result<Option<String>, ()> {
     let path = dir.join(reference);
+    match fs::symlink_metadata(&path) {
+        // A directory here is the parent of other refs, not a ref.
+        Ok(meta) if meta.is_dir() => return Ok(None),
+        Ok(_) => {}
+        Err(_) => return Ok(None),
+    }
     let inside = fs::canonicalize(&path)
-        .ok()?
-        .starts_with(fs::canonicalize(dir).ok()?);
-    inside.then(|| read_small_file(&path)).flatten()
+        .ok()
+        .zip(fs::canonicalize(dir).ok())
+        .is_some_and(|(file, dir)| file.starts_with(dir));
+    if !inside {
+        return Err(());
+    }
+    read_small_file(&path).map(Some).ok_or(())
 }
 
 /// The git directory of the work tree that contains `cwd`.
@@ -382,13 +400,23 @@ fn is_safe_ref_name(reference: &str) -> bool {
 fn packed_ref(common_dir: &Path, reference: &str) -> Option<String> {
     use std::io::{BufRead, Read};
     let file = open_regular_file(&common_dir.join("packed-refs"))?;
-    std::io::BufReader::new(file.take(GIT_PACKED_REFS_MAX))
-        .lines()
-        .map_while(Result::ok)
-        .find_map(|line| {
-            let (id, name) = line.split_once(' ')?;
-            (name == reference && is_object_id(id)).then(|| id.to_string())
-        })
+    let mut reader = std::io::BufReader::new(file.take(GIT_PACKED_REFS_MAX));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        // A line cut short by the cap could name a different ref.
+        if !line.ends_with('\n') && reader.get_ref().limit() == 0 {
+            return None;
+        }
+        if let Some((id, name)) = line.trim_end().split_once(' ') {
+            if name == reference && is_object_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
 }
 
 pub(crate) fn scrub_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -883,10 +911,17 @@ mod tests {
         symlink(&elsewhere, &head).unwrap();
         assert!(capture_git_ref(linked_head.path()).is_none());
 
-        // The branch file and packed-refs are links.
+        // The branch file is a link; the packed value may be stale and is not used.
         let linked_ref = fake_repo("ref: refs/heads/main\n");
         symlink(&elsewhere, linked_ref.path().join(".git/refs/heads/main")).unwrap();
+        fs::write(
+            linked_ref.path().join(".git/packed-refs"),
+            format!("{ID_B} refs/heads/main\n"),
+        )
+        .unwrap();
         assert!(capture_git_ref(linked_ref.path()).is_none());
+
+        // packed-refs is a link.
         let packed = valid.path().join("packed");
         fs::write(&packed, format!("{ID_A} refs/heads/main\n")).unwrap();
         let linked_packed = fake_repo("ref: refs/heads/main\n");
@@ -917,6 +952,46 @@ mod tests {
         let made = std::process::Command::new("mkfifo").arg(&head).status();
         assert!(matches!(made, Ok(status) if status.success()), "mkfifo");
         assert!(capture_git_ref(pipe.path()).is_none());
+    }
+
+    #[test]
+    fn a_ref_directory_is_not_a_loose_ref() {
+        // refs/heads/main/ is left over as a directory; the ref is packed.
+        let repo = fake_repo("ref: refs/heads/main\n");
+        fs::create_dir(repo.path().join(".git/refs/heads/main")).unwrap();
+        fs::write(
+            repo.path().join(".git/packed-refs"),
+            format!("{ID_A} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert_eq!(capture_git_ref(repo.path()).unwrap().head, ID_A);
+    }
+
+    #[test]
+    fn packed_refs_cut_at_the_cap_do_not_match_a_longer_name() {
+        // The last line within the cap is "<id> refs/heads/main" cut out of
+        // "<id> refs/heads/main-old".
+        let wanted = format!("{ID_A} refs/heads/main");
+        let filler = GIT_PACKED_REFS_MAX as usize - wanted.len();
+        let mut text = "#".repeat(filler - 1);
+        text.push('\n');
+        text.push_str(&wanted);
+        text.push_str("-old\n");
+        let repo = fake_repo("ref: refs/heads/main\n");
+        fs::write(repo.path().join(".git/packed-refs"), text).unwrap();
+        assert!(capture_git_ref(repo.path()).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_reads_do_not_trust_the_reported_size() {
+        // Files under /proc report a size of zero whatever they hold.
+        let path = Path::new("/proc/self/smaps");
+        let longer = fs::read(path).is_ok_and(|bytes| bytes.len() as u64 > GIT_SMALL_FILE_MAX);
+        if !longer || fs::metadata(path).unwrap().len() != 0 {
+            return; // not available in this environment
+        }
+        assert!(read_small_file(path).is_none());
     }
 
     #[test]

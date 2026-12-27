@@ -221,6 +221,19 @@ async fn zero_sized_create_is_rejected() {
 }
 
 #[tokio::test]
+async fn swarm_with_one_bad_size_starts_no_agent() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let spec = SwarmSpec::from_toml_str(
+        "name = \"qa\"\nstagger_ms = 0\n[[agents]]\nid = \"a\"\n[[agents]]\nid = \"b\"\ncols = 5000\n",
+    )
+    .unwrap();
+    let r = call(&mut c, Command::SwarmLaunch { spec }).await;
+    assert!(is_error(&r), "{r:?}");
+    assert!(sessions(&mut c).await.is_empty());
+}
+
+#[tokio::test]
 async fn zero_resize_is_rejected() {
     let d = Daemon::start();
     let mut c = d.client().await;
@@ -304,13 +317,37 @@ async fn input_for_a_program_that_never_reads_is_bounded() {
         }
     }
     assert!(refused, "8 MB of unread input was accepted");
+    // Fill the backlog to the last byte.
+    let mut size = chunk.len();
+    while size > 0 {
+        if is_error(&write(&mut c, id, &chunk[..size]).await) {
+            size /= 2;
+        }
+    }
     // Other kinds of input are refused too, not dropped behind a success.
+    let key = Command::SessionKey {
+        id,
+        event: TerminalKeyEvent {
+            key: TermKey::Enter,
+            action: KeyAction::default(),
+            mods: KeyMods::default(),
+            utf8: None,
+            unshifted_codepoint: None,
+            option_as_alt: false,
+        },
+    };
     let paste = Command::SessionPaste {
         id,
-        text: "p".repeat(700_000),
+        text: "p".into(),
     };
-    let r = call(&mut c, paste).await;
-    assert!(is_error(&r), "{r:?}");
+    let pause = Command::HarnessSignal {
+        id,
+        signal: HarnessSignal::Pause,
+    };
+    for input in [key, paste, pause] {
+        let r = call(&mut c, input.clone()).await;
+        assert!(is_error(&r), "{input:?}: {r:?}");
+    }
     d.assert_healthy().await;
     // Other sessions keep working.
     let other = shell(&mut c).await;
