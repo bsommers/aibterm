@@ -95,8 +95,11 @@ def test_blocked_session_does_not_stall_others(box, record):
                 "screen_stuck": timed(lambda: screen_text(rpc, stuck), 200),
                 "checkpoint_stuck": timed(checkpoint_stuck, 20),
             }
+            # A checkpoint writes and syncs a file; behind a wedged worker it
+            # would take seconds.
+            budgets_ms = {"checkpoint_stuck": 1000}
             for name, values in samples.items():
                 got = record.latency(f"wedged.{name}", values)
-                assert got["p95"] < record.budget(50), name
+                assert got["p95"] < record.budget(budgets_ms.get(name, 50)), name
     finally:
         box.kill(9)
