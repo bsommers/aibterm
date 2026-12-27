@@ -292,3 +292,53 @@ async fn no_restore_leaves_the_journal_alone_until_something_changes() {
     let mut c = d.client().await;
     assert_eq!(sessions(&mut c).await[0].id, id);
 }
+
+fn git(repo: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "user.name=qa", "-c", "user.email=qa@example.invalid"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .expect("git")
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[tokio::test]
+async fn checkpoint_does_not_execute_repo_configured_commands() {
+    let d = Daemon::start();
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "i"]);
+    let marker = d.path().join("executed");
+    let hook = script(
+        d.path(),
+        "hook.sh",
+        &format!("touch '{}'", marker.display()),
+    );
+    git(repo.path(), &["config", "core.fsmonitor", &hook]);
+    let mut c = d.client().await;
+    let r = call(
+        &mut c,
+        Command::SessionCreate {
+            cwd: repo.path().display().to_string(),
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".into()),
+        },
+    )
+    .await;
+    let id = match r {
+        CommandResult::Session(s) => s.id,
+        other => panic!("{other:?}"),
+    };
+    assert!(!marker.exists(), "ran before checkpoint");
+    checkpoint(&mut c, id, "l").await;
+    assert!(
+        !marker.exists(),
+        "daemon executed the repository's fsmonitor"
+    );
+}
