@@ -214,7 +214,9 @@ async fn kill_9_preserves_live_shell_pid_and_env_and_replays_output() {
 
     c1.call(Command::SessionWrite {
         id: sid,
-        data: "SURVIVE_VAR=still-alive; printf 'SHPID=%s\\n' \"$$\"; echo READY_BEFORE\n".into(),
+        // The quotes keep the marker out of the echoed command line, so the wait
+        // below ends on the command's output, after the SHPID line.
+        data: "SURVIVE_VAR=still-alive; printf 'SHPID=%s\\n' \"$$\"; echo READY_BE''FORE\n".into(),
     })
     .await
     .unwrap();
