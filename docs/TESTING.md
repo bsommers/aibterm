@@ -17,12 +17,33 @@ Runs: `fmt` (`cargo fmt --check`), `lint` (`clippy -D warnings`), `smoke:smoke_c
 ## Integration
 
 ```bash
-./scripts/verify.sh --only integration:daemon_roundtrip
+./scripts/verify.sh --tier integration                    # every crate-level test file
+./scripts/verify.sh --only integration:daemon_roundtrip   # one file
 # or
 cargo test -p aibterm-daemon --test daemon_roundtrip
 ```
 
-Spawns `aibtermd` on a tempfile socket and exercises create/write/screen/mailbox/checkpoint/layout/harness.
+`daemon_roundtrip` spawns `aibtermd` on a tempfile socket and exercises create/write/screen/mailbox/checkpoint/layout/harness. `journal_recovery`, `ops_diagnostics`, `shim_tests` and `shim_survival` cover state recovery, health diagnostics and the PTY shim. The `qa_*` files cover protocol, session, mailbox, checkpoint, layout, swarm, harness, PTY and VT edge cases per crate.
+
+## Full gate
+
+```bash
+./scripts/verify.sh              # every stage
+./scripts/verify.sh --list       # stage<TAB>tier inventory
+./scripts/verify.sh --tier perf  # one tier
+./scripts/verify.sh --failed     # only the stages recorded as failed
+./scripts/verify.sh --only unit --match some_case   # one stage, tests matching a pattern
+```
+
+Stages come from three places:
+
+- `fmt`, `lint` and `unit` are listed by hand in `scripts/verify.sh`.
+- Every `crates/<crate>/tests/<name>.rs` becomes a stage: `smoke:<name>` for `smoke_*` files, `integration:<name>` for the rest. `perf_*` files hold ignored measurement tests and are run by hand: `cargo test -p aibterm-vt --test perf_vt -- --ignored --nocapture`.
+- Every `tests/<tier>/test_*.py` becomes `<tier>:<name>` (`unit`, `system`, `perf`, `stress`, `torture`, `security`). The tiers after `unit` drive real binaries, found in this order: `AIBTERM_BIN_DIR`, `target/release`, `target/debug`. Rebuild the release binaries before a full run, or the gate tests a stale build. Set `AIBTERM_PERF_BUDGET_SCALE=3` on a slow or shared machine.
+
+The one-line result and the exit code cover the stages of the current run (`target/verify/last.tsv`). `target/verify/summary.tsv` is the history across runs: a partial run replaces only the rows of the stages it ran, and `--failed` re-runs the rows marked `FAIL`. A full run rewrites the history. The runner exits with 2, without running anything, for an unknown tier or stage, for `--match` without a pattern and for `--failed` when there is no previous run. With `--match`, a cargo test stage in which the pattern selects no test fails.
+
+`./scripts/ci-local.sh` (also what CI runs) covers the quick gate, the integration tier, a release build and, on Linux, the `system` and `security` tiers against that build. The `perf`, `stress` and `torture` tiers run only in the full gate.
 
 ## Asset integrity
 

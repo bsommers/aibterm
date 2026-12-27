@@ -78,7 +78,7 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 
 ```bash
 ./scripts/verify.sh --quick
-./scripts/ci-local.sh          # full local gate before push
+./scripts/ci-local.sh          # pre-push gate (./scripts/verify.sh runs every tier)
 python3 scripts/render-graphics.py
 ```
 

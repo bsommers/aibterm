@@ -15,7 +15,7 @@ Run CI locally before pushing to conserve hosted GitHub Actions minutes:
 
 ```bash
 ./scripts/verify.sh --quick   # fmt, clippy -D warnings, smoke, lib+bin unit tests, docs assets
-./scripts/ci-local.sh         # quick gate + daemon_roundtrip integration + release build
+./scripts/ci-local.sh         # quick gate + integration tier + release build (+ system and security tiers on Linux)
 ```
 
 Useful targeted checks:

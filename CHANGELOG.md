@@ -8,6 +8,12 @@ All notable changes to this project are documented in this file.
 - Added the workspace guide, operations runbook and agent protocol reference. Updated the manual, Pages examples and built-in instructions to start the daemon before checking its reachability.
 - The installer now honors absolute and workspace-relative `CARGO_TARGET_DIR` values when locating release binaries.
 
+### Verification
+- `scripts/verify.sh`: a partial run could drop another stage's failure from the history, because rows were matched by substring; `--failed` then had nothing to re-run. Rows are now matched on the whole stage name. Unknown or empty tier names, unknown stages, `--match` without a pattern and `--failed` with no previous run exit with 2 before anything runs, instead of passing. A cargo test stage in which a `--match` pattern selects no test fails.
+- `scripts/verify.sh` discovers every `crates/<crate>/tests/<name>.rs` file as a stage (`smoke:<name>` for `smoke_*`, otherwise `integration:<name>`), so a new test file no longer needs a line in the script.
+- Added crate-level QA tests (`crates/*/tests/qa_*.rs`) and black-box Python tiers under `tests/` (`system`, `security`, `stress`, `torture`, `perf`) with shared fixtures in `tests/conftest.py`.
+- `scripts/ci-local.sh`, and so CI, now runs the whole integration tier on Linux and then the `system` and `security` tiers against the release binaries it builds.
+
 ### Added
 - **Phase 5 live PTY survival (`aibterm-shim`, ADR 002):**
   - New Unix-only crate and binary `crates/aibterm-shim` (no `tokio`, no `ghostty-vt`) owning one PTY master fd + child process group (`setsid`), bounded drop-oldest ring buffer (`DEFAULT_RING_BYTES` 1 MiB) with sequence/truncation tracking, binary length-prefixed framing, `0o700` dir / `0o600` socket / exclusive `flock`, `SUN_LEN` validation, pipe-only startup config + 128-bit nonce (never on CLI argv), peer UID (`LOCAL_PEERCRED` / `SO_PEERCRED`) + constant-time nonce auth, startup attach timeout, and `fork()+setsid()` daemonization
