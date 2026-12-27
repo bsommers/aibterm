@@ -10,7 +10,7 @@ All notable changes to this project are documented in this file.
 
 ### Verification
 - `scripts/verify.sh`: a partial run could drop another stage's failure from the history, because rows were matched by substring; `--failed` then had nothing to re-run. Rows are now matched on the whole stage name. Unknown or empty tier names, unknown stages, `--match` without a pattern and `--failed` with no previous run exit with 2 before anything runs, instead of passing. A cargo test stage in which a `--match` pattern selects no test fails.
-- `scripts/verify.sh` discovers every `crates/<crate>/tests/<name>.rs` file as a stage (`smoke:<name>` for `smoke_*`, otherwise `integration:<name>`), so a new test file no longer needs a line in the script.
+- `scripts/verify.sh` discovers every `crates/<crate>/tests/<name>.rs` file except `perf_*` as a stage (`smoke:<name>` for `smoke_*`, otherwise `integration:<name>`), so a new test file no longer needs a line in the script.
 - Added crate-level QA tests (`crates/*/tests/qa_*.rs`) and black-box Python tiers under `tests/` (`system`, `security`, `stress`, `torture`, `perf`) with shared fixtures in `tests/conftest.py`.
 - `scripts/ci-local.sh`, and so CI, now runs the whole integration tier on Linux and then the `system` and `security` tiers against the release binaries it builds.
 

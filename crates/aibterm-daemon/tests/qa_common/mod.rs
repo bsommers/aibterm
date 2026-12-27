@@ -54,7 +54,11 @@ fn launch(home: &Path, sock: &Path, env: &[(String, String)], args: &[&str]) -> 
         if let Some(status) = child.try_wait().expect("check daemon") {
             panic!("daemon exited during startup: {status}");
         }
-        assert!(Instant::now() < deadline, "daemon startup timed out");
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("daemon startup timed out");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     child

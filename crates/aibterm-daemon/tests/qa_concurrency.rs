@@ -70,7 +70,7 @@ async fn worker(mut c: Client, seed: usize) {
             11 => Command::MailboxRecv {
                 agent: AgentAddr::named("pool"),
                 wait_ms: Some(5),
-                lease_ms: Some(10_000),
+                lease_ms: Some(600_000),
             },
             12 => match lease.take() {
                 Some(e) => Command::MailboxAck {

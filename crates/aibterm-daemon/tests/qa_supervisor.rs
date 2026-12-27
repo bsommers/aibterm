@@ -1,4 +1,4 @@
-//! Agent supervisor: restart policy and kill-versus-restart interleavings.
+//! Agent supervisor: restart policy.
 
 mod qa_common;
 

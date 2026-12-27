@@ -20,7 +20,8 @@ cargo build -q --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibt
 
 if [ "$(uname -s)" = Linux ]; then
   echo "==> ci-local: system and security tiers against the release binaries"
-  AIBTERM_BIN_DIR="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)" ./scripts/verify.sh --tier system,security
+  bin_dir="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)"
+  AIBTERM_BIN_DIR="$bin_dir" ./scripts/verify.sh --tier system,security
 fi
 
 echo "PASS ci-local"

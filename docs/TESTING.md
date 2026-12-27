@@ -12,7 +12,7 @@ Install the [build prerequisites](running.md#prerequisites). Use `python3 -m ven
 ./scripts/verify.sh --quick
 ```
 
-Runs: `fmt` (`cargo fmt --check`), `lint` (`clippy -D warnings`), `smoke:smoke_core`, `unit` (`cargo test --workspace --lib --bins`), and `unit:test_docs_assets`.
+Runs: `fmt` (`cargo fmt --check`), `lint` (`clippy -D warnings`), `smoke:smoke_core`, `unit` (`cargo test --workspace --lib --bins`), `unit:test_docs_assets` and `unit:test_verify_script`.
 
 ## Integration
 
@@ -41,7 +41,7 @@ Stages come from three places:
 - Every `crates/<crate>/tests/<name>.rs` becomes a stage: `smoke:<name>` for `smoke_*` files, `integration:<name>` for the rest. `perf_*` files hold ignored measurement tests and are run by hand: `cargo test -p aibterm-vt --test perf_vt -- --ignored --nocapture`.
 - Every `tests/<tier>/test_*.py` becomes `<tier>:<name>` (`unit`, `system`, `perf`, `stress`, `torture`, `security`). The tiers after `unit` drive real binaries, found in this order: `AIBTERM_BIN_DIR`, `target/release`, `target/debug`. Rebuild the release binaries before a full run, or the gate tests a stale build. Set `AIBTERM_PERF_BUDGET_SCALE=3` on a slow or shared machine.
 
-The one-line result and the exit code cover the stages of the current run (`target/verify/last.tsv`). `target/verify/summary.tsv` is the history across runs: a partial run replaces only the rows of the stages it ran, and `--failed` re-runs the rows marked `FAIL`. A full run rewrites the history. The runner exits with 2, without running anything, for an unknown tier or stage, for `--match` without a pattern and for `--failed` when there is no previous run. With `--match`, a cargo test stage in which the pattern selects no test fails.
+The one-line result and the exit code cover the stages of the current run (`target/verify/last.tsv`). `target/verify/summary.tsv` is the history across runs: a partial run replaces only the rows of the stages it ran, and `--failed` re-runs the rows marked `FAIL`. A full run rewrites the history. The runner exits with 2, without running anything, for an unknown tier or stage, for `--match` without a pattern and for `--failed` when there is no previous run; it then also removes `target/verify/STATUS`, so a refused invocation cannot be read as the earlier result. `--failed` drops history rows of stages whose test file no longer exists and says so on stderr. With `--match`, a cargo test stage in which the pattern selects no test fails.
 
 `./scripts/ci-local.sh` (also what CI runs) covers the quick gate, the integration tier, a release build and, on Linux, the `system` and `security` tiers against that build. The `perf`, `stress` and `torture` tiers run only in the full gate.
 

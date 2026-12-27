@@ -4,6 +4,7 @@ mod qa_common;
 
 use aibterm_core::*;
 use qa_common::*;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 fn write_bytes(id: SessionId, data: &[u8]) -> Command {
@@ -14,6 +15,7 @@ fn write_bytes(id: SessionId, data: &[u8]) -> Command {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn daemon_children(pid: u32) -> usize {
     let mut n = 0;
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -183,6 +185,7 @@ async fn wedged_child_does_not_stall_other_sessions() {
     wait_screen(&mut c, other, "alive-5").await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn many_sessions_are_all_reaped() {
     let d = Daemon::start();

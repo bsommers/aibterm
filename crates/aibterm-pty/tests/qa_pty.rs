@@ -137,11 +137,13 @@ fn large_output_arrives_complete() {
     assert!(out.contains("END"));
 }
 
+#[cfg(target_os = "linux")]
 fn open_fds() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
 
 /// Live or zombie direct children of this process.
+#[cfg(target_os = "linux")]
 fn children() -> usize {
     let me = std::process::id().to_string();
     std::fs::read_dir("/proc")
@@ -156,6 +158,7 @@ fn children() -> usize {
         .count()
 }
 
+#[cfg(target_os = "linux")]
 fn cycles(script: &str, n: usize, reap: bool) -> (usize, usize) {
     let before = (open_fds(), children());
     for _ in 0..n {
@@ -174,12 +177,14 @@ fn cycles(script: &str, n: usize, reap: bool) -> (usize, usize) {
     )
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fifty_spawn_kill_reap_cycles_leak_nothing() {
     let _g = serial();
     assert_eq!(cycles("echo ready; exec sleep 30", 50, true), (0, 0));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_child_that_ignores_hangup_is_still_killed() {
     let _g = serial();

@@ -208,6 +208,13 @@ write_reports() {
   } >"$OUT/junit.xml"
 }
 
+# A refused invocation must not leave an earlier run's STATUS to be read as its result.
+usage_error() {
+  rm -f "$OUT/STATUS"
+  echo "$1"
+  exit 2
+}
+
 mode=full; stages=(); tiers_csv=""; match_pat=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -217,11 +224,11 @@ while [ $# -gt 0 ]; do
     --list)   all_stages; exit 0 ;;
     --status) line; exit 0 ;;
     --report) [ -f "$OUT/report.md" ] && cat "$OUT/report.md" || line; exit 0 ;;
-    --match)  [ -n "${2:-}" ] || { echo "--match needs a test name pattern"; exit 2; }
+    --match)  [ -n "${2:-}" ] || usage_error "--match needs a test name pattern"
               match_pat="$2"; shift 2 ;;
     --only)   mode=only; shift
               while [ $# -gt 0 ] && [[ "$1" != --* ]]; do stages+=("$1"); shift; done ;;
-    *)        sed -n '2,18p' "$0"; exit 2 ;;
+    *)        rm -f "$OUT/STATUS"; sed -n '2,18p' "$0"; exit 2 ;;
   esac
 done
 
@@ -229,28 +236,44 @@ case $mode in
   full)
     while IFS= read -r line_stg; do [ -n "$line_stg" ] && stages+=("$line_stg"); done < <(all_stages | cut -f1) ;;
   tier)
-    [ -n "$tiers_csv" ] || { echo "--tier needs a comma-separated list (known: ${TIERS[*]})"; exit 2; }
+    [ -n "$tiers_csv" ] || usage_error "--tier needs a comma-separated list (known: ${TIERS[*]})"
     # An empty field (leading, trailing or doubled comma) is a typo, not "all tiers".
-    case ",$tiers_csv," in *,,*) echo "empty tier name in '$tiers_csv' (known: ${TIERS[*]})"; exit 2 ;; esac
+    case ",$tiers_csv," in *,,*) usage_error "empty tier name in '$tiers_csv' (known: ${TIERS[*]})" ;; esac
     IFS=, read -r -a want_tiers <<<"$tiers_csv"
     for want in "${want_tiers[@]}"; do
       known_tier=0
       for t in "${TIERS[@]}"; do [ "$t" = "$want" ] && known_tier=1; done
-      [ "$known_tier" = 1 ] || { echo "unknown tier: '$want' (known: ${TIERS[*]})"; exit 2; }
+      [ "$known_tier" = 1 ] || usage_error "unknown tier: '$want' (known: ${TIERS[*]})"
     done
     while IFS= read -r line_stg; do [ -n "$line_stg" ] && stages+=("$line_stg"); done < <(all_stages | awk -F'\t' -v tl=",$tiers_csv," 'index(tl, ","$2",")>0{print $1}') ;;
   failed)
-    [ -f "$OUT/summary.tsv" ] || { echo "NORUN no previous run to take failures from (run a tier or the full gate first)"; exit 2; }
-    while IFS= read -r line_stg; do [ -n "$line_stg" ] && stages+=("$line_stg"); done < <(awk -F'\t' '$3=="FAIL"{print $1}' "$OUT/summary.tsv")
+    [ -f "$OUT/summary.tsv" ] || usage_error "NORUN no previous run to take failures from (run a tier or the full gate first)"
+    # A failed stage whose test file is gone cannot be re-run: drop its row and say so.
+    known_stages=$(all_stages | cut -f1)
+    gone=$(mktemp)
+    while IFS= read -r line_stg; do
+      [ -n "$line_stg" ] || continue
+      if grep -qxF -- "$line_stg" <<<"$known_stages"; then
+        stages+=("$line_stg")
+      else
+        echo "dropped from the history: $line_stg (the stage no longer exists)" >&2
+        echo "$line_stg" >>"$gone"
+      fi
+    done < <(awk -F'\t' '$3=="FAIL"{print $1}' "$OUT/summary.tsv")
+    if [ -s "$gone" ]; then
+      awk -F'\t' -v gone="$gone" 'BEGIN{while((getline l < gone)>0) g[l]=1} !($1 in g)' "$OUT/summary.tsv" >"$OUT/summary.tsv.tmp"
+      mv "$OUT/summary.tsv.tmp" "$OUT/summary.tsv"
+    fi
+    rm -f "$gone"
     [ ${#stages[@]} -eq 0 ] && { echo "PASS nothing-failed"; exit 0; } ;;
 esac
 
-[ ${#stages[@]} -eq 0 ] && { echo "no stages matched (try --list)"; exit 2; }
+[ ${#stages[@]} -eq 0 ] && usage_error "no stages matched (try --list)"
 
 # Check every name before running anything, so a typo cannot follow a half-finished run.
 known_stages=$(all_stages | cut -f1)
 for s in "${stages[@]}"; do
-  grep -qxF -- "$s" <<<"$known_stages" || { echo "unknown stage: $s (try --list)"; exit 2; }
+  grep -qxF -- "$s" <<<"$known_stages" || usage_error "unknown stage: $s (try --list)"
 done
 
 new=$(mktemp)

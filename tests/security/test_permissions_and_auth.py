@@ -182,8 +182,8 @@ def test_oversized_and_garbage_requests_do_not_hurt_the_daemon(daemon):
         assert rpc.call("no_such_command")["ok"] == "error"
         try:
             rpc.send_raw(b"x" * (2 * 1024 * 1024))
-            rpc.recv()
-        except OSError:
+            assert rpc.recv()["ok"] == "error"
+        except ConnectionError:
             pass  # the daemon hung up on us, which is the point
     with daemon.rpc() as rpc:
         rpc.send_raw(b"[" * 100_000 + b"\n")

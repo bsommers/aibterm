@@ -100,6 +100,25 @@ def test_bad_tier_stage_or_pattern_is_a_usage_error_and_runs_nothing(runner, arg
     assert not (runner.root / "target" / "verify" / "summary.tsv").exists()
 
 
+def test_a_refused_invocation_does_not_keep_the_earlier_status(runner):
+    out = runner.root / "target" / "verify"
+    assert runner("--only", "lint").returncode == 0
+    assert (out / "STATUS").read_text().strip() == "PASS"
+    assert runner("--tier", "bogus").returncode == 2
+    assert not (out / "STATUS").exists()
+
+
+def test_rerun_failed_drops_a_stage_that_no_longer_exists(runner):
+    out = runner.root / "target" / "verify"
+    runner("--only", "fmt", "lint")
+    with (out / "summary.tsv").open("a") as history:
+        history.write("integration:removed\tintegration\tFAIL\t1\n")
+    done = runner("--failed")
+    assert done.returncode == 1 and done.stdout.startswith("FAIL 1/1: fmt"), done.stdout
+    assert "integration:removed" in done.stderr
+    assert "integration:removed" not in (out / "summary.tsv").read_text()
+
+
 RESULT = "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 3 filtered out"
 
 
