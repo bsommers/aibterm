@@ -543,6 +543,10 @@ async fn wrong_protocol_version_is_rejected() {
 #[tokio::test]
 async fn sigterm_removes_socket() {
     let mut guard = start_daemon();
+    // The socket file exists before the daemon handles signals: wait for an answer.
+    let mut client = connect(&guard).await;
+    client.call(Command::DaemonStatus).await.unwrap();
+    drop(client);
     let pid = guard.child.id() as i32;
     unsafe { libc::kill(pid, libc::SIGTERM) };
     for _ in 0..50 {

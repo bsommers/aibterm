@@ -86,6 +86,18 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async move {
+        // Installed before anything else: the socket already exists, and once
+        // the daemon answers a client, SIGTERM and SIGINT must take the clean
+        // shutdown path below instead of killing the process.
+        #[cfg(unix)]
+        let (mut term, mut int) = {
+            use tokio::signal::unix::{signal, SignalKind};
+            (
+                signal(SignalKind::terminate()).expect("sigterm handler"),
+                signal(SignalKind::interrupt()).expect("sigint handler"),
+            )
+        };
+
         let auth = if args.listen.is_some() {
             let token = args.auth_token.clone().unwrap_or_else(|| {
                 let t = uuid::Uuid::new_v4().to_string();
@@ -190,9 +202,6 @@ fn main() -> Result<()> {
         let shutdown = async {
             #[cfg(unix)]
             {
-                use tokio::signal::unix::{signal, SignalKind};
-                let mut term = signal(SignalKind::terminate()).expect("sigterm handler");
-                let mut int = signal(SignalKind::interrupt()).expect("sigint handler");
                 tokio::select! {
                     _ = term.recv() => {},
                     _ = int.recv() => {},
