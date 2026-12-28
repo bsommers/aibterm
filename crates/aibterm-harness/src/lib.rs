@@ -1,7 +1,7 @@
 //! Detect and spawn AI coding agent harnesses.
 
 use aibterm_core::{HarnessKind, HarnessListEntry, HarnessOpts, HarnessSignal};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 pub trait Harness: Send + Sync {
@@ -181,20 +181,18 @@ impl Registry {
         )
     }
 
-    /// Resolve program + args for PTY spawn.
+    /// Resolve program + args for PTY spawn. The directory is the caller's
+    /// `opts.cwd`, unchanged; `None` means the caller named none.
     pub fn resolve_spawn(
         &self,
         kind: &HarnessKind,
         opts: &HarnessOpts,
-    ) -> Result<(PathBuf, Vec<String>, PathBuf), String> {
+    ) -> Result<(PathBuf, Vec<String>, Option<PathBuf>), String> {
         if let HarnessKind::Custom(bin) = kind {
             if bin.trim().is_empty() {
                 return Err("custom harness binary path must not be empty".into());
             }
-            let cwd =
-                opts.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                });
+            let cwd = opts.cwd.as_ref().map(PathBuf::from);
             return Ok((PathBuf::from(bin), opts.args.clone(), cwd));
         }
         let h = self
@@ -218,11 +216,7 @@ impl Registry {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let cwd = opts
-            .cwd
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let cwd = opts.cwd.as_ref().map(PathBuf::from);
         Ok((program, args, cwd))
     }
 
@@ -360,10 +354,6 @@ impl Registry {
             .map(|h| h.restart_hint())
             .unwrap_or(RestartPolicy::Relaunch)
     }
-}
-
-pub fn default_cwd() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf())
 }
 
 #[cfg(test)]

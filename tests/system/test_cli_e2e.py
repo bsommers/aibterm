@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 
@@ -224,3 +225,41 @@ def test_out_of_range_session_size_is_rejected(daemon, size):
     refused = daemon.cli("session", "create", "--cols", cols, "--rows", rows, check=False)
     assert "out of range" in refused.stdout + refused.stderr
     assert daemon.json("session", "list")["sessions"] == []
+
+
+def test_missing_cwd_is_rejected(daemon):
+    refused = daemon.cli("session", "create", "--cwd", "/no/such/dir", check=False)
+    assert refused.returncode != 0
+    assert "/no/such/dir" in refused.stdout + refused.stderr
+    assert daemon.json("session", "list")["sessions"] == []
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        (("harness", "spawn", "shell"), "."),
+        (("harness", "spawn", "shell", "--cwd", "sub"), "sub"),
+        (("session", "create", "--cwd", "sub"), "sub"),
+    ],
+    ids=["harness", "harness-relative", "session-relative"],
+)
+def test_directories_resolve_against_the_caller(daemon, args, expected):
+    here = daemon.root / "caller"
+    (here / "sub").mkdir(parents=True)
+    sid = daemon.json(*args, cwd=here)["id"]
+    out = daemon.root / "pwd.txt"
+    daemon.cli("session", "write", sid, f"pwd > {out}.tmp; mv {out}.tmp {out}\\n")
+    wait_for(out.exists, what="pwd output")
+    assert out.read_text().strip() == os.path.normpath(here / expected)
+
+
+def test_swarm_directories_resolve_against_the_caller(daemon):
+    here = daemon.root / "caller"
+    (here / "sub").mkdir(parents=True)
+    spec = here / "swarm.toml"
+    spec.write_text(
+        '[[agents]]\nid = "a"\nharness = "shell"\ncwd = "sub"\n'
+        '[[agents]]\nid = "b"\nharness = "shell"\n'
+    )
+    launched = daemon.json("swarm", "launch", str(spec), cwd=here)["sessions"]
+    assert [s["cwd"] for s in launched] == [str(here / "sub"), str(here)]

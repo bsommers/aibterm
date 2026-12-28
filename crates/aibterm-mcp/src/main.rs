@@ -3,9 +3,11 @@
 //! Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout (compatible with
 //! common agent harness MCP adapters that expect tools/list + tools/call).
 
+mod schema;
+
 use aibterm_client::{Client, ConnectOpts};
 use aibterm_core::*;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -21,14 +23,32 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut client: Option<Client> = None;
-    let mut lines = BufReader::new(r).lines();
+    let mut reader = BufReader::new(r);
+    let mut line = Vec::new();
 
-    while let Some(line) = lines.next_line().await? {
-        if let Some(resp) = handle_request_line(&line, &mut client).await {
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).await? == 0 {
+            break;
+        }
+        // A line that is not UTF-8 is a parse error, not the end of the server.
+        let resp = match std::str::from_utf8(&line) {
+            Ok(text) => handle_request_line(text.trim_end(), &mut client).await,
+            Err(e) => Some(parse_error(e.to_string())),
+        };
+        if let Some(resp) = resp {
             write_json(&mut w, &resp).await?;
         }
     }
     Ok(())
+}
+
+fn parse_error(message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": -32700, "message": message }
+    })
 }
 
 async fn handle_request_line(line: &str, client: &mut Option<Client>) -> Option<Value> {
@@ -37,13 +57,7 @@ async fn handle_request_line(line: &str, client: &mut Option<Client>) -> Option<
     }
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32700, "message": e.to_string() }
-            }));
-        }
+        Err(e) => return Some(parse_error(e.to_string())),
     };
     let Some(id) = req.get("id").cloned() else {
         // JSON-RPC 2.0 notifications carry no `id` and must receive no response.
@@ -120,7 +134,8 @@ async fn write_json<W: tokio::io::AsyncWrite + Unpin>(out: &mut W, v: &Value) ->
 fn tool_def(name: &str, desc: &str, properties: Value, required: &[&str]) -> Value {
     let mut schema = json!({
         "type": "object",
-        "properties": properties
+        "properties": properties,
+        "additionalProperties": false
     });
     if !required.is_empty() {
         schema["required"] = json!(required);
@@ -146,7 +161,7 @@ fn tool_defs() -> Vec<Value> {
             "session_create",
             "Create a shell session",
             json!({
-                "cwd": { "type": "string", "description": "Working directory for the shell" },
+                "cwd": { "type": "string", "minLength": 1, "description": "Working directory for the shell; a relative path is resolved against the MCP server's directory" },
                 "cols": { "type": "integer", "minimum": 1, "maximum": aibterm_core::MAX_TERM_CELLS, "description": "Initial columns (default 80)" },
                 "rows": { "type": "integer", "minimum": 1, "maximum": aibterm_core::MAX_TERM_CELLS, "description": "Initial rows (default 24)" },
                 "shell": { "type": "string", "description": "Shell binary path override" }
@@ -309,7 +324,7 @@ fn tool_defs() -> Vec<Value> {
             "Launch a multi-agent swarm from swarm.toml text or a SwarmSpec object",
             json!({
                 "toml": { "type": "string", "description": "Inline swarm.toml content" },
-                "spec": { "type": "object", "description": "SwarmSpec JSON object (alternative to toml)" }
+                "spec": swarm_spec_schema()
             }),
             &[],
         ),
@@ -318,7 +333,7 @@ fn tool_defs() -> Vec<Value> {
             "Spawn an AI harness",
             json!({
                 "kind": { "type": "string", "enum": ["shell", "cursor-agent", "claude", "opencode"], "description": "Harness kind (default \"shell\")" },
-                "cwd": { "type": "string", "description": "Working directory for the harness" },
+                "cwd": { "type": "string", "minLength": 1, "description": "Working directory for the harness (default: the MCP server's directory)" },
                 "agent_id": { "type": "string", "description": "Optional logical agent id" },
                 "group": { "type": "string", "description": "Optional agent group name" },
                 "role": { "type": "string", "description": "Optional agent role" },
@@ -338,6 +353,48 @@ fn tool_defs() -> Vec<Value> {
         ),
         tool_def("harness_list", "List harness adapters", json!({}), &[]),
     ]
+}
+
+/// Schema of `swarm_launch`'s `spec`. Without it, serde would drop a misspelled
+/// key and launch with the default instead.
+fn swarm_spec_schema() -> Value {
+    let strings = json!({ "type": "array", "items": { "type": "string" } });
+    let side = json!({ "type": "integer", "minimum": 1, "maximum": aibterm_core::MAX_TERM_CELLS });
+    json!({
+        "type": "object",
+        "description": "SwarmSpec JSON object (alternative to toml)",
+        "additionalProperties": false,
+        "properties": {
+            "name": { "type": "string" },
+            "stagger_ms": { "type": "integer", "minimum": 0 },
+            "layout": { "type": "string", "enum": ["tile", "stack", "grid"] },
+            "agents": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "harness": { "description": "Harness kind, for example \"shell\", \"claude\", \"cursor_agent\" or \"open_code\"" },
+                        "role": { "type": "string" },
+                        "group": { "type": "string" },
+                        "parent": { "type": "string" },
+                        "cwd": { "type": "string", "minLength": 1 },
+                        "args": strings,
+                        "env": {
+                            "type": "array",
+                            "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 }
+                        },
+                        "cols": side,
+                        "rows": side,
+                        "restart_policy": { "type": "string", "enum": ["never", "on_failure", "always"] },
+                        "count": { "type": "integer", "minimum": 1 }
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn connect(deadline: Duration) -> Result<Client> {
@@ -415,253 +472,175 @@ async fn call_tool(client: &mut Option<Client>, name: &str, args: Value) -> Resu
     }
 }
 
-fn parse_opt_u64(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>> {
-    let Some(v) = args.get(key) else {
-        return Ok(None);
+fn str_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn required_str(args: &Value, key: &str) -> Result<String> {
+    str_arg(args, key).ok_or_else(|| anyhow::anyhow!("missing required argument `{key}`"))
+}
+
+fn uuid_arg<T>(args: &Value, key: &str) -> Result<T>
+where
+    T: std::str::FromStr<Err = uuid::Error>,
+{
+    required_str(args, key)?
+        .parse()
+        .map_err(|e: uuid::Error| anyhow::anyhow!("`{key}` must be a UUID: {e}"))
+}
+
+fn int_arg<T: TryFrom<u64>>(args: &Value, key: &str) -> Result<Option<T>> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map(|n| T::try_from(n).map_err(|_| anyhow::anyhow!("`{key}` is out of range (got {n})")))
+        .transpose()
+}
+
+fn server_dir() -> Result<std::path::PathBuf> {
+    std::env::current_dir().context("cannot read the MCP server's working directory")
+}
+
+/// The daemon has its own working directory, so a relative path must be resolved
+/// here, where the caller's idea of "relative" holds.
+fn absolute_dir(cwd: Option<String>) -> Result<String> {
+    let path = match cwd {
+        Some(cwd) if std::path::Path::new(&cwd).is_absolute() => return Ok(cwd),
+        Some(cwd) => server_dir()?.join(cwd).components().collect(),
+        None => server_dir()?,
     };
-    if v.is_null() {
-        return Ok(None);
-    }
-    let n = v
-        .as_u64()
-        .ok_or_else(|| anyhow::anyhow!("{key} must be an integer between {min} and {max}"))?;
-    if n < min || n > max {
-        anyhow::bail!("{key} must be between {min} and {max} (got {n})");
-    }
-    Ok(Some(n))
+    path.into_os_string()
+        .into_string()
+        .map_err(|p| anyhow::anyhow!("working directory {p:?} is not valid UTF-8"))
 }
 
-fn parse_opt_u16(args: &Value, key: &str, min: u16, max: u16) -> Result<Option<u16>> {
-    parse_opt_u64(args, key, u64::from(min), u64::from(max))?
-        .map(|n| u16::try_from(n).map_err(|_| anyhow::anyhow!("{key} out of range for u16")))
-        .transpose()
-}
-
-fn parse_opt_u32(args: &Value, key: &str, min: u32, max: u32) -> Result<Option<u32>> {
-    parse_opt_u64(args, key, u64::from(min), u64::from(max))?
-        .map(|n| u32::try_from(n).map_err(|_| anyhow::anyhow!("{key} out of range for u32")))
-        .transpose()
-}
-
-fn parse_opt_usize(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<usize>> {
-    parse_opt_u64(args, key, min, max)?
-        .map(|n| usize::try_from(n).map_err(|_| anyhow::anyhow!("{key} out of range for usize")))
-        .transpose()
-}
-
-fn parse_opt_bool(args: &Value, key: &str) -> Result<Option<bool>> {
-    let Some(v) = args.get(key) else {
-        return Ok(None);
-    };
-    if v.is_null() {
-        return Ok(None);
-    }
-    v.as_bool()
-        .map(Some)
-        .ok_or_else(|| anyhow::anyhow!("{key} must be a boolean"))
+/// Check `args` against the tool's advertised schema.
+fn check_args(name: &str, args: &Value) -> Result<()> {
+    let tools = tool_defs();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown tool: {name}"))?;
+    schema::validate(&tool["inputSchema"], args, "").map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn build_command(name: &str, args: &Value) -> Result<Command> {
+    // A client may send `"arguments": null` for a tool that takes none.
+    let none = json!({});
+    let args = if args.is_null() { &none } else { args };
+    check_args(name, args)?;
     let cmd = match name {
         "daemon_status" => Command::DaemonStatus,
         "daemon_health" => Command::DaemonHealth,
         "help" => Command::Help,
         "session_create" => Command::SessionCreate {
-            cwd: args
-                .get("cwd")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| std::env::current_dir().unwrap().display().to_string()),
-            cols: parse_opt_u16(args, "cols", 1, aibterm_core::MAX_TERM_CELLS)?.unwrap_or(80),
-            rows: parse_opt_u16(args, "rows", 1, aibterm_core::MAX_TERM_CELLS)?.unwrap_or(24),
-            shell: args
-                .get("shell")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+            cwd: absolute_dir(str_arg(args, "cwd"))?,
+            cols: int_arg(args, "cols")?.unwrap_or(80),
+            rows: int_arg(args, "rows")?.unwrap_or(24),
+            shell: str_arg(args, "shell"),
         },
         "session_list" => Command::SessionList,
         "session_screen" => Command::SessionReadScreen {
-            id: parse_id(args.get("id"))?,
+            id: uuid_arg(args, "id")?,
             mode: ScreenMode::Plain,
             since_generation: None,
         },
         "session_write" => Command::SessionWrite {
-            id: parse_id(args.get("id"))?,
-            data: args
-                .get("data")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            id: uuid_arg(args, "id")?,
+            data: required_str(args, "data")?,
         },
         "session_kill" => Command::SessionKill {
-            id: parse_id(args.get("id"))?,
+            id: uuid_arg(args, "id")?,
         },
         "layout_get" => Command::LayoutGet,
         "layout_auto" => Command::LayoutAuto {
-            mode: AutoLayoutMode::parse(
-                args.get("mode").and_then(|v| v.as_str()).unwrap_or("tile"),
-            )?,
+            mode: AutoLayoutMode::parse(args["mode"].as_str().unwrap_or("tile"))?,
         },
         "layout_save" => Command::LayoutSave {
-            name: args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("default")
-                .to_string(),
+            name: str_arg(args, "name").unwrap_or_else(|| "default".into()),
         },
         "layout_load" => Command::LayoutLoad {
-            name: args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("default")
-                .to_string(),
+            name: str_arg(args, "name").unwrap_or_else(|| "default".into()),
         },
         "checkpoint_create" => Command::CheckpointCreate {
-            session_id: parse_id(args.get("session_id").or_else(|| args.get("id")))?,
-            label: args
-                .get("label")
-                .and_then(|v| v.as_str())
-                .unwrap_or("mcp")
-                .to_string(),
+            session_id: uuid_arg(args, "session_id")?,
+            label: str_arg(args, "label").unwrap_or_else(|| "mcp".into()),
             agent_meta: AgentMeta::default(),
         },
         "checkpoint_list" => Command::CheckpointList {
-            session_id: args
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.parse())
-                .transpose()
-                .map_err(|e: uuid::Error| anyhow::anyhow!(e))?,
+            session_id: match args.get("session_id") {
+                Some(_) => Some(uuid_arg(args, "session_id")?),
+                None => None,
+            },
         },
         "checkpoint_restore" => Command::CheckpointRestore {
-            checkpoint_id: args
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("id required"))?
-                .parse()
-                .map_err(|e: uuid::Error| anyhow::anyhow!(e))?,
+            checkpoint_id: uuid_arg(args, "id")?,
         },
         "checkpoint_gc" => Command::CheckpointGc {
-            max_per_session: parse_opt_usize(args, "max_per_session", 0, u64::from(u32::MAX))?
-                .unwrap_or(20),
-            max_age_secs: parse_opt_u64(args, "max_age_secs", 1, u64::MAX)?,
+            max_per_session: int_arg(args, "max_per_session")?.unwrap_or(20),
+            max_age_secs: int_arg(args, "max_age_secs")?,
         },
         "mailbox_send" => Command::MailboxSend {
-            to: AgentAddr::named(
-                args.get("to")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("broadcast")
-                    .to_string(),
-            ),
+            to: AgentAddr::named(str_arg(args, "to").unwrap_or_else(|| "broadcast".into())),
             msg: MailMessage {
-                subject: args
-                    .get("subject")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                body: args
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                subject: str_arg(args, "subject").unwrap_or_default(),
+                body: str_arg(args, "body").unwrap_or_default(),
                 from: None,
-                ttl_secs: parse_opt_u64(args, "ttl_secs", 1, u64::MAX)?,
-                max_deliveries: parse_opt_u32(args, "max_deliveries", 1, u32::MAX)?,
+                ttl_secs: int_arg(args, "ttl_secs")?,
+                max_deliveries: int_arg(args, "max_deliveries")?,
             },
         },
         "mailbox_recv" => Command::MailboxRecv {
-            agent: AgentAddr::named(
-                args.get("agent")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("broadcast")
-                    .to_string(),
-            ),
-            wait_ms: Some(parse_opt_u64(args, "wait_ms", 0, 30_000)?.unwrap_or(200)),
-            lease_ms: parse_opt_u64(args, "lease_ms", 1, u64::MAX)?,
+            agent: AgentAddr::named(str_arg(args, "agent").unwrap_or_else(|| "broadcast".into())),
+            wait_ms: Some(int_arg(args, "wait_ms")?.unwrap_or(200)),
+            lease_ms: int_arg(args, "lease_ms")?,
         },
         "mailbox_ack" => Command::MailboxAck {
-            id: args
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("id required"))?
-                .to_string(),
-            lease_token: args
-                .get("lease_token")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            id: required_str(args, "id")?,
+            lease_token: str_arg(args, "lease_token"),
         },
         "mailbox_nack" => Command::MailboxNack {
-            id: args
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("id required"))?
-                .to_string(),
-            lease_token: args
-                .get("lease_token")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            requeue: parse_opt_bool(args, "requeue")?.unwrap_or(true),
+            id: required_str(args, "id")?,
+            lease_token: str_arg(args, "lease_token"),
+            requeue: args["requeue"].as_bool().unwrap_or(true),
         },
         "mailbox_dead_letters" => Command::MailboxDeadLetters {
-            agent: args
-                .get("agent")
-                .and_then(|v| v.as_str())
-                .map(AgentAddr::named),
+            agent: str_arg(args, "agent").map(AgentAddr::named),
         },
         "mailbox_dead_letter_replay" => Command::MailboxDeadLetterReplay {
-            id: args
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("id required"))?
-                .to_string(),
-            dry_run: parse_opt_bool(args, "dry_run")?.unwrap_or(false),
+            id: required_str(args, "id")?,
+            dry_run: args["dry_run"].as_bool().unwrap_or(false),
         },
         "agent_list" => Command::AgentList {
-            group: args
-                .get("group")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            group: str_arg(args, "group"),
         },
         "swarm_launch" => {
-            let spec = if let Some(toml) = args.get("toml").and_then(|v| v.as_str()) {
-                SwarmSpec::from_toml_str(toml).map_err(|e| anyhow::anyhow!("{e}"))?
+            let mut spec = if let Some(toml) = args["toml"].as_str() {
+                SwarmSpec::from_toml_str(toml).map_err(|e| anyhow::anyhow!("`toml`: {e}"))?
             } else if let Some(obj) = args.get("spec") {
-                serde_json::from_value::<SwarmSpec>(obj.clone())?
+                serde_json::from_value::<SwarmSpec>(obj.clone()).context("`spec`")?
             } else {
                 anyhow::bail!("either `toml` or `spec` is required")
             };
+            for agent in &mut spec.agents {
+                if let Some(cwd) = agent.cwd.take() {
+                    agent.cwd = Some(absolute_dir(Some(cwd))?);
+                }
+            }
             Command::SwarmLaunch { spec }
         }
         "harness_spawn" => Command::HarnessSpawn {
-            kind: HarnessKind::parse(args.get("kind").and_then(|v| v.as_str()).unwrap_or("shell")),
+            kind: HarnessKind::parse(args["kind"].as_str().unwrap_or("shell")),
             opts: HarnessOpts {
-                cwd: args
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
+                cwd: Some(absolute_dir(str_arg(args, "cwd"))?),
                 agent_meta: AgentMeta {
-                    agent_id: args
-                        .get("agent_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    group: args
-                        .get("group")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    role: args
-                        .get("role")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    parent: args
-                        .get("parent")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    restart_policy: args
-                        .get("restart_policy")
-                        .and_then(|v| v.as_str())
+                    agent_id: str_arg(args, "agent_id"),
+                    group: str_arg(args, "group"),
+                    role: str_arg(args, "role"),
+                    parent: str_arg(args, "parent"),
+                    restart_policy: args["restart_policy"]
+                        .as_str()
                         .map(AgentRestartPolicy::parse)
-                        .transpose()
-                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .transpose()?
                         .unwrap_or_default(),
                     ..Default::default()
                 },
@@ -669,12 +648,8 @@ fn build_command(name: &str, args: &Value) -> Result<Command> {
             },
         },
         "harness_signal" => Command::HarnessSignal {
-            id: parse_id(args.get("id"))?,
-            signal: HarnessSignal::parse(
-                args.get("signal")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("restart"),
-            )?,
+            id: uuid_arg(args, "id")?,
+            signal: HarnessSignal::parse(args["signal"].as_str().unwrap_or("restart"))?,
         },
         "harness_list" => Command::HarnessList,
         other => anyhow::bail!("unknown tool: {other}"),
@@ -695,13 +670,6 @@ async fn dispatch_command(client: &mut Client, cmd: Command) -> Result<ToolOutpu
 async fn dispatch_tool(client: &mut Client, name: &str, args: Value) -> Result<ToolOutput> {
     let cmd = build_command(name, &args)?;
     dispatch_command(client, cmd).await
-}
-
-fn parse_id(v: Option<&Value>) -> Result<SessionId> {
-    let s = v
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("id required"))?;
-    Ok(s.parse()?)
 }
 
 #[cfg(test)]
@@ -838,7 +806,7 @@ mod tests {
         assert!(bad_mode["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("unknown layout mode"));
+            .contains("`mode` must be one of"));
     }
 
     #[tokio::test]
@@ -1114,5 +1082,268 @@ mod tests {
             .contains("99"));
 
         mock.await.unwrap();
+    }
+
+    fn build_err(name: &str, args: Value) -> String {
+        build_command(name, &args).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn arguments_that_break_the_schema_are_named() {
+        let sid = SessionId::new().to_string();
+        for (name, args, expected) in [
+            (
+                "session_create",
+                json!({ "cwd": 5 }),
+                "`cwd` must be of type string",
+            ),
+            (
+                "session_create",
+                json!({ "cwd": "" }),
+                "`cwd` must have at least 1",
+            ),
+            (
+                "session_create",
+                json!({ "cols": 1001 }),
+                "`cols` must be at most 1000",
+            ),
+            (
+                "session_create",
+                json!({ "colums": 80 }),
+                "unknown argument `colums`",
+            ),
+            (
+                "session_write",
+                json!({ "id": sid }),
+                "missing required argument `data`",
+            ),
+            (
+                "session_screen",
+                json!({ "id": "junk" }),
+                "`id` must be a UUID",
+            ),
+            (
+                "session_list",
+                json!([]),
+                "`arguments` must be of type object",
+            ),
+            (
+                "daemon_status",
+                json!({ "x": 1 }),
+                "unknown argument `x` (expected: none)",
+            ),
+            (
+                "layout_auto",
+                json!({ "mode": "spiral" }),
+                "`mode` must be one of",
+            ),
+            (
+                "mailbox_send",
+                json!({ "to": null }),
+                "`to` must be of type string (got null)",
+            ),
+            (
+                "mailbox_recv",
+                json!({ "lease_ms": 0 }),
+                "`lease_ms` must be at least 1",
+            ),
+            (
+                "mailbox_nack",
+                json!({ "id": "a", "requeue": 1 }),
+                "`requeue` must be of type boolean",
+            ),
+            (
+                "checkpoint_create",
+                json!({ "id": sid }),
+                "missing required argument `session_id`",
+            ),
+            (
+                "harness_spawn",
+                json!({ "kind": "grok" }),
+                "`kind` must be one of",
+            ),
+            (
+                "swarm_launch",
+                json!({ "spec": { "agents": [{ "id": "a", "restart_polcy": "always" }] } }),
+                "unknown argument `spec.agents[0].restart_polcy`",
+            ),
+            (
+                "swarm_launch",
+                json!({ "spec": { "agents": [{ "id": "a", "count": 0 }] } }),
+                "`spec.agents[0].count` must be at least 1",
+            ),
+            (
+                "swarm_launch",
+                json!({ "spec": { "agents": [{ "id": "a", "env": [["K"]] }] } }),
+                "`spec.agents[0].env[0]` has the wrong number of items",
+            ),
+        ] {
+            let err = build_err(name, args.clone());
+            assert!(err.contains(expected), "{name} {args}: {err}");
+        }
+    }
+
+    #[test]
+    fn every_tool_accepts_its_documented_arguments() {
+        let id = SessionId::new().to_string();
+        let calls = [
+            ("daemon_status", json!({})),
+            ("daemon_health", Value::Null),
+            ("help", json!({})),
+            (
+                "session_create",
+                json!({ "cwd": "/", "cols": 80, "rows": 24, "shell": "/bin/sh" }),
+            ),
+            ("session_list", json!({})),
+            ("session_screen", json!({ "id": id })),
+            ("session_write", json!({ "id": id, "data": "ls\n" })),
+            ("session_kill", json!({ "id": id })),
+            ("layout_get", json!({})),
+            ("layout_auto", json!({ "mode": "stack" })),
+            ("layout_save", json!({ "name": "n" })),
+            ("layout_load", json!({ "name": "n" })),
+            (
+                "checkpoint_create",
+                json!({ "session_id": id, "label": "l" }),
+            ),
+            ("checkpoint_list", json!({ "session_id": id })),
+            ("checkpoint_restore", json!({ "id": id })),
+            (
+                "checkpoint_gc",
+                json!({ "max_per_session": 1, "max_age_secs": 1 }),
+            ),
+            (
+                "mailbox_send",
+                json!({ "to": "a", "subject": "s", "body": "b", "ttl_secs": 1, "max_deliveries": 1 }),
+            ),
+            (
+                "mailbox_recv",
+                json!({ "agent": "a", "wait_ms": 0, "lease_ms": 1 }),
+            ),
+            ("mailbox_ack", json!({ "id": id, "lease_token": "t" })),
+            (
+                "mailbox_nack",
+                json!({ "id": id, "lease_token": "t", "requeue": false }),
+            ),
+            ("mailbox_dead_letters", json!({ "agent": "a" })),
+            (
+                "mailbox_dead_letter_replay",
+                json!({ "id": id, "dry_run": true }),
+            ),
+            ("agent_list", json!({ "group": "g" })),
+            (
+                "swarm_launch",
+                json!({ "toml": "[[agents]]\nid = \"a\"\n" }),
+            ),
+            (
+                "swarm_launch",
+                json!({ "spec": {
+                "name": "s", "stagger_ms": 0, "layout": "grid",
+                "agents": [{ "id": "a", "harness": "cursor_agent", "role": "r", "group": "g",
+                    "parent": "p", "cwd": "/", "args": ["-l"], "env": [["K", "V"]],
+                    "cols": 80, "rows": 24, "restart_policy": "on_failure", "count": 2 }]
+            } }),
+            ),
+            (
+                "harness_spawn",
+                json!({ "kind": "cursor-agent", "cwd": "/", "agent_id": "a",
+                "group": "g", "role": "r", "parent": "p", "restart_policy": "always" }),
+            ),
+            ("harness_signal", json!({ "id": id, "signal": "pause" })),
+            ("harness_list", json!({})),
+        ];
+        for (name, args) in &calls {
+            build_command(name, args).unwrap_or_else(|e| panic!("{name} {args}: {e}"));
+        }
+        for tool in tool_defs() {
+            let name = tool["name"].as_str().unwrap();
+            for key in tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+            {
+                assert!(
+                    calls
+                        .iter()
+                        .any(|(n, a)| *n == name && a.get(key).is_some()),
+                    "no accepted call covers {name}.{key}"
+                );
+            }
+            assert!(calls.iter().any(|(n, _)| *n == name), "no call for {name}");
+        }
+    }
+
+    #[test]
+    fn tool_schemas_use_only_implemented_keywords() {
+        fn walk(node: &Value, at: &str) {
+            for (key, value) in node
+                .as_object()
+                .unwrap_or_else(|| panic!("{at}: not a schema"))
+            {
+                assert!(
+                    schema::KEYWORDS.contains(&key.as_str()),
+                    "{at}: keyword {key}"
+                );
+                match key.as_str() {
+                    "type" => assert!(
+                        ["object", "array", "string", "integer", "boolean"]
+                            .iter()
+                            .any(|t| value == t),
+                        "{at}: type {value}"
+                    ),
+                    "properties" => {
+                        assert_eq!(node["additionalProperties"], false, "{at}");
+                        for (name, child) in value.as_object().unwrap() {
+                            walk(child, &format!("{at}.{name}"));
+                        }
+                    }
+                    "additionalProperties" => assert_eq!(value, false, "{at}"),
+                    "items" => walk(value, &format!("{at}[]")),
+                    _ => {}
+                }
+            }
+        }
+        for tool in tool_defs() {
+            walk(&tool["inputSchema"], tool["name"].as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn working_directories_are_sent_absolute() {
+        let here = std::env::current_dir().unwrap();
+        let text = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let session = |args| match build_command("session_create", &args).unwrap() {
+            Command::SessionCreate { cwd, .. } => cwd,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            session(json!({ "cwd": "sub/dir" })),
+            text(&here.join("sub/dir"))
+        );
+        assert_eq!(session(json!({ "cwd": "." })), text(&here));
+        assert_eq!(session(json!({ "cwd": "/srv" })), "/srv");
+
+        let harness = |args| match build_command("harness_spawn", &args).unwrap() {
+            Command::HarnessSpawn { opts, .. } => opts.cwd,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(harness(json!({})), Some(text(&here)));
+        assert_eq!(
+            harness(json!({ "cwd": "sub" })),
+            Some(text(&here.join("sub")))
+        );
+
+        let toml = "[[agents]]\nid = \"a\"\ncwd = \"sub\"\n[[agents]]\nid = \"b\"\n";
+        for args in [
+            json!({ "toml": toml }),
+            json!({ "spec": { "agents": [{ "id": "a", "cwd": "sub" }, { "id": "b" }] } }),
+        ] {
+            let Command::SwarmLaunch { spec } = build_command("swarm_launch", &args).unwrap()
+            else {
+                panic!("not a swarm launch");
+            };
+            assert_eq!(spec.agents[0].cwd, Some(text(&here.join("sub"))));
+            assert_eq!(spec.agents[1].cwd, None);
+        }
     }
 }

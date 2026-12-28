@@ -4,7 +4,7 @@ use aibterm_client::{ssh_tunnel_command, Client, ConnectOpts};
 use aibterm_core::*;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -327,6 +327,8 @@ async fn main() -> Result<()> {
         tcp: cli.tcp,
         auth_token: cli.token,
     };
+    // Whether the daemon may be on another machine.
+    let remote = opts.tcp.is_some();
 
     match cli.cmd {
         Commands::Help => {
@@ -391,10 +393,13 @@ async fn main() -> Result<()> {
                         rows,
                         shell,
                     } => Command::SessionCreate {
-                        cwd: cwd
-                            .unwrap_or_else(|| std::env::current_dir().unwrap())
-                            .display()
-                            .to_string(),
+                        cwd: match cwd {
+                            Some(dir) => from_caller_dir(&dir)?,
+                            // This machine's directory means nothing to a
+                            // daemon elsewhere: name none, it uses home.
+                            None if remote => String::new(),
+                            None => std::env::current_dir()?.display().to_string(),
+                        },
                         cols,
                         rows,
                         shell,
@@ -493,8 +498,16 @@ async fn main() -> Result<()> {
                 Commands::Swarm { action } => match action {
                     SwarmCmd::Launch { file } => {
                         let text = std::fs::read_to_string(&file)?;
-                        let spec =
+                        let mut spec =
                             SwarmSpec::from_toml_str(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+                        // Relative to where the command is run, not to the spec file.
+                        for agent in &mut spec.agents {
+                            agent.cwd = match agent.cwd.as_deref() {
+                                Some(dir) => Some(from_caller_dir(Path::new(dir))?),
+                                None if remote => None,
+                                None => Some(from_caller_dir(Path::new("."))?),
+                            };
+                        }
                         Command::SwarmLaunch { spec }
                     }
                     SwarmCmd::List { group } => Command::AgentList { group },
@@ -504,7 +517,11 @@ async fn main() -> Result<()> {
                     HarnessCmd::Spawn { kind, cwd } => Command::HarnessSpawn {
                         kind: HarnessKind::parse(&kind),
                         opts: HarnessOpts {
-                            cwd: cwd.map(|p| p.display().to_string()),
+                            cwd: match cwd.as_deref() {
+                                Some(dir) => Some(from_caller_dir(dir)?),
+                                None if remote => None,
+                                None => Some(from_caller_dir(Path::new("."))?),
+                            },
                             ..Default::default()
                         },
                     },
@@ -518,6 +535,13 @@ async fn main() -> Result<()> {
             print_result(client.call(cmd).await?)
         }
     }
+}
+
+/// The daemon has its own current directory, so it is only sent absolute paths.
+fn from_caller_dir(dir: &Path) -> Result<String> {
+    let abs = std::path::absolute(dir)
+        .map_err(|e| anyhow::anyhow!("working directory `{}`: {e}", dir.display()))?;
+    Ok(abs.display().to_string())
 }
 
 fn print_result(r: CommandResult) -> Result<()> {
@@ -828,7 +852,7 @@ async fn cmd_daemon(action: DaemonCmd, opts: ConnectOpts) -> Result<()> {
             let pid = daemon::start(&opts, listen.as_deref(), T).await?;
             println!("started aibtermd pid {pid}");
         }
-        DaemonCmd::Status => match daemon::status(&opts).await {
+        DaemonCmd::Status => match daemon::status(&opts).await? {
             Some(s) => println!(
                 "running: pid {} v{} sessions {} uptime {}s socket {}{}",
                 s.pid,
@@ -1032,7 +1056,7 @@ async fn cmd_health(opts: ConnectOpts, json: bool) -> Result<()> {
 /// Sessions die with the daemon, so require consent when any are running.
 async fn confirm_if_sessions(opts: &ConnectOpts, yes: bool, verb: &str) -> Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
-    let Some(s) = aibterm_client::daemon::status(opts).await else {
+    let Some(s) = aibterm_client::daemon::status(opts).await? else {
         return Ok(());
     };
     if s.session_count == 0 || yes {

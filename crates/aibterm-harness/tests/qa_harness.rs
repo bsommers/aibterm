@@ -87,7 +87,7 @@ fn present_stubs_resolve_to_their_path_with_args_and_cwd() {
             let (prog, args, cwd) = Registry::new().resolve_spawn(&kind, &opts).unwrap();
             assert_eq!(prog, dir.join(kind.as_str()));
             assert_eq!(args, opts.args);
-            assert_eq!(cwd, Path::new("/"));
+            assert_eq!(cwd.as_deref(), Some(Path::new("/")));
         }
     });
 }

@@ -191,3 +191,17 @@ fn a_child_that_ignores_hangup_is_still_killed() {
     let script = "trap '' HUP; echo ready; exec sleep 30";
     assert_eq!(cycles(script, 5, true), (0, 0));
 }
+
+#[test]
+fn missing_cwd_is_an_error() {
+    let _g = serial();
+    let got = PtySession::spawn(
+        Path::new("/no/such/dir"),
+        "/bin/sh",
+        &["-c", "true"],
+        80,
+        24,
+        &[],
+    );
+    assert!(got.is_err(), "spawned in a directory that does not exist");
+}

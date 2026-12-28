@@ -556,7 +556,11 @@ async fn sigterm_removes_socket() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!guard.sock.exists(), "socket should be removed on SIGTERM");
-    let _ = guard.child.wait();
+    let status = guard.child.wait().expect("wait for the daemon");
+    assert!(
+        status.success(),
+        "daemon exit status after SIGTERM: {status}"
+    );
 }
 
 #[tokio::test]

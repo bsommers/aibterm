@@ -138,7 +138,7 @@ def test_invalid_arguments_are_tool_errors(mcp):
     assert mcp.ok("session_list")["sessions"] == []
 
 
-# Arguments of the wrong type or outside the range of the field.
+# Arguments of the wrong type, outside the range of the field, or missing.
 OUT_OF_SCHEMA = [
     ("session_create", {"cols": 65536}),
     ("session_create", {"cols": -1}),
@@ -148,11 +148,21 @@ OUT_OF_SCHEMA = [
     ("mailbox_send", {"to": "a", "ttl_secs": -5}),
     ("mailbox_recv", {"wait_ms": -1}),
     ("checkpoint_gc", {"max_per_session": -1}),
+    ("session_create", {"cwd": 5}),
+    ("session_write", {"id": "$sid"}),  # required `data` missing
+    ("session_write", {"id": "$sid", "data": 5}),
+    ("layout_save", {"name": 5}),
+    ("mailbox_send", {"to": 5, "body": "private"}),
+    ("harness_spawn", {"kind": 5}),
+    ("harness_signal", {"id": "$sid", "signal": 5}),
 ]
 
 
 @pytest.mark.parametrize("name,args", OUT_OF_SCHEMA, ids=lambda v: str(v)[:40])
 def test_schema_violations_are_rejected(mcp, name, args):
+    if "$sid" in args.values():
+        sid = mcp.ok("session_create")["id"]
+        args = {k: sid if v == "$sid" else v for k, v in args.items()}
     failed, text = mcp.tool(name, args)
     assert failed, text[:200]
 
@@ -178,6 +188,17 @@ def test_malformed_lines_do_not_kill_the_server(mcp_factory):
         seen = client.recv()
 
 
+def test_non_utf8_line_does_not_kill_the_server(mcp_factory):
+    client = mcp_factory()
+    client.initialize()
+    client.send(b"\xff\xfe")
+    client.send({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+    reply = client.recv(10)
+    if reply.get("id") is None:
+        reply = client.recv(10)
+    assert reply["id"] == 99
+
+
 def test_lazy_connect_starts_the_daemon_and_survives_restart(sandbox, mcp_factory):
     client = mcp_factory()
     client.initialize()
@@ -188,3 +209,16 @@ def test_lazy_connect_starts_the_daemon_and_survives_restart(sandbox, mcp_factor
     assert client.ok("session_list")["sessions"][0]["id"] == sid
     sandbox.cli("daemon", "stop", "-y", check=True)
     assert client.ok("daemon_status")["session_count"] == 1
+
+
+def test_server_recovers_after_a_daemon_stall(daemon, mcp_factory):
+    client = mcp_factory()
+    client.initialize()
+    client.ok("daemon_status")
+    daemon.stall()
+    try:
+        failed, text = client.tool("daemon_status", timeout=60)  # 30s client limit
+    finally:
+        daemon.resume()
+    assert failed and "timed out" in text
+    client.ok("daemon_status")

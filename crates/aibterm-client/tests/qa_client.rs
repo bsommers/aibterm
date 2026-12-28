@@ -1,6 +1,6 @@
 //! QA: the client against a misbehaving fake daemon on a temporary socket.
 
-use aibterm_client::{Backoff, Busy, Client, ConnectOpts};
+use aibterm_client::{daemon, Backoff, Busy, Client, ConnectOpts};
 use aibterm_core::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -186,4 +186,127 @@ fn backoff_delays_stay_within_bounds() {
     let mut b = Backoff::new(base, max);
     let hint = Busy { retry_ms: u64::MAX };
     assert_eq!(b.busy_delay(hint), Duration::from_millis(u64::MAX));
+}
+
+#[tokio::test]
+async fn a_client_recovers_after_a_timed_out_call() {
+    let sock = Sock::new();
+    let listener = sock.listen();
+    let server = tokio::spawn(async move {
+        let mut stalled = Peer::accept(&listener).await;
+        let first = stalled.request().await;
+        let mut fresh = Peer::accept(&listener).await;
+        let second = fresh.request().await;
+        // The late reply arrives after the client has moved on.
+        stalled.reply(first.id, CommandResult::Empty).await;
+        fresh.reply(second.id, CommandResult::MailEmpty).await;
+        std::future::pending::<()>().await;
+    });
+    let mut client = Client::connect(sock.opts())
+        .await
+        .unwrap()
+        .with_timeout(Duration::from_millis(300));
+    let err = client.call(Command::Help).await.unwrap_err();
+    assert!(
+        err.to_string().contains("may still have been carried out"),
+        "{err:#}"
+    );
+    let second = client.call(Command::Help).await;
+    server.abort();
+    assert_eq!(
+        second.map_err(|e| e.to_string()),
+        Ok(CommandResult::MailEmpty)
+    );
+}
+
+#[tokio::test]
+async fn a_mismatched_reply_retires_the_connection() {
+    let sock = Sock::new();
+    let listener = sock.listen();
+    let server = tokio::spawn(async move {
+        let mut bad = Peer::accept(&listener).await;
+        let first = bad.request().await;
+        bad.reply(first.id + 1000, CommandResult::Empty).await;
+        let mut fresh = Peer::accept(&listener).await;
+        let second = fresh.request().await;
+        fresh.reply(second.id, CommandResult::MailEmpty).await;
+        std::future::pending::<()>().await;
+    });
+    let mut client = Client::connect(sock.opts())
+        .await
+        .unwrap()
+        .with_timeout(Duration::from_secs(5));
+    assert!(client.call(Command::Help).await.is_err());
+    let second = client.call(Command::Help).await;
+    server.abort();
+    assert_eq!(
+        second.map_err(|e| e.to_string()),
+        Ok(CommandResult::MailEmpty)
+    );
+}
+
+#[tokio::test]
+async fn a_long_poll_is_given_the_wait_it_asks_for() {
+    let sock = Sock::new();
+    let listener = sock.listen();
+    let server = tokio::spawn(async move {
+        let mut peer = Peer::accept(&listener).await;
+        let req = peer.request().await;
+        // Longer than the base timeout, well inside base plus requested wait.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        peer.reply(req.id, CommandResult::MailEmpty).await;
+        std::future::pending::<()>().await;
+    });
+    let mut client = Client::connect(sock.opts())
+        .await
+        .unwrap()
+        .with_timeout(Duration::from_millis(400));
+    let got = client
+        .call(Command::MailboxRecv {
+            agent: AgentAddr::named("a"),
+            wait_ms: Some(5_000),
+            lease_ms: None,
+        })
+        .await;
+    server.abort();
+    assert_eq!(got.map_err(|e| e.to_string()), Ok(CommandResult::MailEmpty));
+}
+
+#[tokio::test]
+async fn connect_retry_deadline_covers_a_server_that_never_replies() {
+    let sock = Sock::new();
+    let listener = sock.listen();
+    let server = tokio::spawn(async move {
+        let _held = Peer::accept(&listener).await;
+        std::future::pending::<()>().await;
+    });
+    let got = tokio::time::timeout(
+        Duration::from_secs(4),
+        Client::connect_retry(sock.opts(), Duration::from_millis(500)),
+    )
+    .await;
+    server.abort();
+    assert!(got.is_ok(), "still waiting 4s after a 500ms deadline");
+}
+
+#[tokio::test]
+async fn a_daemon_that_refuses_is_not_reported_absent() {
+    let sock = Sock::new();
+    assert!(matches!(daemon::status(&sock.opts()).await, Ok(None)));
+    let listener = sock.listen();
+    let server = tokio::spawn(async move {
+        loop {
+            let mut peer = Peer::accept(&listener).await;
+            let req = peer.request().await;
+            let message = "authentication failed".into();
+            peer.reply(req.id, CommandResult::Error { message }).await;
+        }
+    });
+    let err = daemon::status(&sock.opts()).await.unwrap_err();
+    assert!(err.to_string().contains("is running"), "{err:#}");
+    let err = daemon::stop(&sock.opts(), Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("authentication"), "{err:#}");
+    server.abort();
 }

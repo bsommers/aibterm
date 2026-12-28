@@ -102,21 +102,36 @@ impl GuiApp {
         }
     }
 
+    /// Directory for a new session: where the focused session is, if that is
+    /// a directory here. The daemon refuses a directory that does not exist,
+    /// and a session can report one that is gone or that is on another host
+    /// (a shell inside `ssh`), so those fall back to the session's starting
+    /// directory, then to this process's directory, then to home.
     fn default_cwd(&self, snap: &RpcSnapshot) -> String {
-        if let Some(id) = self.focused {
-            if let Some(s) = snap.sessions.iter().find(|s| s.id == id) {
-                if let Some(pwd) = &s.pwd {
-                    if !pwd.is_empty() {
-                        return pwd.clone();
-                    }
-                }
-                if !s.cwd.is_empty() {
-                    return s.cwd.clone();
-                }
-            }
+        let focused = self
+            .focused
+            .and_then(|id| snap.sessions.iter().find(|s| s.id == id));
+        if aibterm_client::ConnectOpts::default().tcp.is_some() {
+            // The daemon is elsewhere: its directories cannot be checked from
+            // here. Pass the session's on, or none (the daemon then uses home).
+            return focused
+                .and_then(|s| s.pwd.clone().filter(|p| !p.is_empty()))
+                .or_else(|| focused.map(|s| s.cwd.clone()))
+                .unwrap_or_default();
         }
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
+        let from_session = focused
+            .into_iter()
+            .flat_map(|s| [s.pwd.clone(), Some(s.cwd.clone())])
+            .flatten()
+            .map(PathBuf::from);
+        let fallbacks = [
+            std::env::current_dir().ok(),
+            std::env::var_os("HOME").map(PathBuf::from),
+        ];
+        from_session
+            .chain(fallbacks.into_iter().flatten())
+            .find(|dir| dir.is_absolute() && dir.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/"))
             .display()
             .to_string()
     }
