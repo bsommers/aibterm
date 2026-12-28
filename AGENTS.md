@@ -62,7 +62,7 @@ aibterm remote ssh user@host   # SSH -L tunnel helper
 
 Daemon flags: `aibtermd --scoped-token readonly:<tok>` (repeatable; `admin|agent|readonly`, or `AIBTERM_SCOPED_TOKENS`), `--auth-token-file PATH` / `--scoped-tokens-file PATH` (private `0600` files; or `AIBTERM_TOKEN_FILE` / `AIBTERM_SCOPED_TOKENS_FILE`; clients do not read them), `--autocheckpoint-secs 300` (`0` disables), `--autocheckpoint-keep 20` (`0` removes nothing), `--pty-backend direct|shim` (default `direct`, or `AIBTERM_PTY_BACKEND`; opt-in live PTY survival across `kill -9` on macOS/Linux via `aibterm-shim`).
 
-Limits: 128 sessions, ended ones included (`AIBTERM_MAX_SESSIONS`); mail body 512 KiB, subject 1 KiB, 1,000 waiting messages per recipient, lifetime 30 days; 500 checkpoints of at most 16 MiB. A request over a limit fails with an error that names it. Details: [sessions](docs/usermanual/02-daemon-and-sessions.md#session-lifecycle), [checkpoints and mail](docs/usermanual/04-checkpoints-and-mailbox.md).
+Limits: 128 sessions, ended ones included (`AIBTERM_MAX_SESSIONS`); mail body 512 KiB, subject 1 KiB, 1,000 waiting messages per recipient, lifetime 30 days; 500 checkpoints of at most 16 MiB. A request over a limit fails with an error that names it, except that a full checkpoint store replaces its oldest automatic checkpoint. Details: [sessions](docs/usermanual/02-daemon-and-sessions.md#session-lifecycle), [checkpoints and mail](docs/usermanual/04-checkpoints-and-mailbox.md).
 
 ## SSH remote
 
