@@ -75,6 +75,15 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let max_sessions = match std::env::var("AIBTERM_MAX_SESSIONS") {
+        Ok(v) => v.parse().ok().filter(|n| *n > 0).with_context(|| {
+            format!("AIBTERM_MAX_SESSIONS must be a positive integer, not `{v}`")
+        })?,
+        Err(std::env::VarError::NotPresent) => aibterm_core::MAX_SESSIONS,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("AIBTERM_MAX_SESSIONS must be a positive integer")
+        }
+    };
     ensure_data_dirs()?;
     let log_target = if args.no_log_file {
         None
@@ -171,6 +180,7 @@ fn main() -> Result<()> {
             conns.clone(),
             active_log.map(|p| p.display().to_string()),
         )?));
+        state.lock().await.max_sessions = max_sessions;
 
         if !args.no_restore {
             let restored = state::restore_from_journal(&state).await;

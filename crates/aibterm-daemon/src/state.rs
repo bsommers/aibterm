@@ -1,4 +1,4 @@
-use crate::checkpoint::{base64_decode, CheckpointOrigin, CheckpointStore};
+use crate::checkpoint::{base64_decode, CheckpointOrigin, CheckpointStore, StoreFull};
 use crate::journal::{
     JournalLoad, JournalStore, SessionJournal, SessionRecord, JOURNAL_SCHEMA_VERSION,
 };
@@ -11,13 +11,16 @@ use aibterm_harness::Registry;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
 pub struct DaemonState {
     pub sessions: HashMap<SessionId, Session>,
+    /// See `reserve_sessions`.
+    pub max_sessions: usize,
+    pending_sessions: Arc<AtomicUsize>,
     pub layout: LayoutSpec,
     pub mailbox: Mailbox,
     pub mailbox_notify: Arc<Notify>,
@@ -71,13 +74,17 @@ impl DaemonState {
         log_file: Option<String>,
     ) -> anyhow::Result<Self> {
         ensure_data_dirs()?;
+        let mut checkpoints = CheckpointStore::new()?;
+        checkpoints.automatic_keep = autocheckpoint_keep;
         Ok(Self {
             sessions: HashMap::new(),
+            max_sessions: MAX_SESSIONS,
+            pending_sessions: Arc::default(),
             layout: LayoutSpec::default(),
             mailbox: Mailbox::new()?,
             mailbox_notify: Arc::new(Notify::new()),
             mailbox_io_lock: Arc::new(Mutex::new(())),
-            checkpoints: CheckpointStore::new()?,
+            checkpoints,
             journal: JournalStore::new(),
             journal_seq: 0,
             journal_write_lock: Arc::new(Mutex::new(0)),
@@ -102,6 +109,32 @@ impl DaemonState {
             shutdown: Arc::new(Notify::new()),
             kill_on_exit: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Takes `n` places for programs about to be started, or refuses. Checking
+    /// and taking happen under the state lock, so concurrent requests cannot
+    /// pass the limit together. Drop the slots once the sessions are inserted
+    /// (under the same lock) or the start has failed.
+    fn reserve_sessions(&self, n: usize) -> AibResult<Slots> {
+        let used = self.sessions.values().filter(|s| occupies_slot(s)).count()
+            + self.pending_sessions.load(Ordering::SeqCst);
+        if used.saturating_add(n) > self.max_sessions {
+            return Err(AibError::msg(format!(
+                "session limit reached: at most {} live sessions ({used} in use, {n} more \
+                 requested); stop a session, or set AIBTERM_MAX_SESSIONS and restart the daemon",
+                self.max_sessions
+            )));
+        }
+        Ok(self.hold_sessions(n))
+    }
+
+    /// As `reserve_sessions` without the check, for a program that replaces one.
+    fn hold_sessions(&self, n: usize) -> Slots {
+        self.pending_sessions.fetch_add(n, Ordering::SeqCst);
+        Slots {
+            pending: self.pending_sessions.clone(),
+            n,
+        }
     }
 
     /// Marks the start of shutdown; call it before the last journal write.
@@ -142,17 +175,63 @@ impl DaemonState {
     }
 }
 
+/// A running program, or one the supervisor is going to start again.
+fn occupies_slot(s: &Session) -> bool {
+    s.is_alive()
+        || (!matches!(
+            s.agent_meta.status,
+            AgentStatus::CrashLoop | AgentStatus::Paused
+        ) && match s.agent_meta.restart_policy {
+            AgentRestartPolicy::Never => false,
+            AgentRestartPolicy::Always => true,
+            AgentRestartPolicy::OnFailure => {
+                !s.ended().and_then(|e| e.exit).is_some_and(|x| x.success)
+            }
+        })
+}
+
+/// Places held under the session limit for programs that are being started.
+struct Slots {
+    pending: Arc<AtomicUsize>,
+    n: usize,
+}
+
+impl Slots {
+    /// Splits off one place.
+    fn one(&mut self) -> Slots {
+        debug_assert!(self.n > 0);
+        self.n -= 1;
+        Slots {
+            pending: self.pending.clone(),
+            n: 1,
+        }
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.n, Ordering::SeqCst);
+    }
+}
+
+pub enum AutoCheckpoint {
+    Saved,
+    NoSession,
+    /// Skipped: the store holds its limit of checkpoints.
+    StoreFull,
+}
+
 /// Snapshot a single session into `CheckpointStore` off-lock.
 pub async fn autocheckpoint_one(
     state: &Arc<Mutex<DaemonState>>,
     session_id: SessionId,
     label: &str,
     timeout: Duration,
-) -> Result<Option<CheckpointInfo>, AibError> {
+) -> Result<AutoCheckpoint, AibError> {
     let (snap_rx, text, cols, rows, cwd, argv, env, agent_meta, checkpoints, current_gen) = {
         let st = state.lock().await;
         let Some(s) = st.sessions.get(&session_id) else {
-            return Ok(None);
+            return Ok(AutoCheckpoint::NoSession);
         };
         let snap_rx = s
             .request_snapshot()
@@ -177,32 +256,37 @@ pub async fn autocheckpoint_one(
         .map_err(|_| AibError::msg("session worker dead"))?
         .ok_or_else(|| AibError::msg("snapshot failed"))?;
     let label_s = label.to_string();
-    let info = run_blocking(move || {
-        checkpoints
-            .create(
-                CheckpointOrigin::Automatic,
-                session_id,
-                label_s,
-                agent_meta,
-                cwd,
-                argv,
-                env,
-                cols,
-                rows,
-                text,
-                snap,
-            )
-            .map_err(|e| AibError::msg(e.to_string()))
+    let saved = run_blocking(move || {
+        match checkpoints.create(
+            CheckpointOrigin::Automatic,
+            session_id,
+            label_s,
+            agent_meta,
+            cwd,
+            argv,
+            env,
+            cols,
+            rows,
+            text,
+            snap,
+        ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.is::<StoreFull>() => Ok(false),
+            Err(e) => Err(AibError::msg(e.to_string())),
+        }
     })
     .await?;
+    if !saved {
+        return Ok(AutoCheckpoint::StoreFull);
+    }
     if let Some(s) = state.lock().await.sessions.get_mut(&session_id) {
         s.last_checkpoint_gen = current_gen;
     }
-    Ok(Some(info))
+    Ok(AutoCheckpoint::Saved)
 }
 
 /// Checkpoint every session whose screen generation changed since its last
-/// checkpoint, then run retention GC when `autocheckpoint_keep > 0`.
+/// checkpoint, then run retention: the per-session count and the age limit.
 pub async fn autocheckpoint_changed_sessions(
     state: &Arc<Mutex<DaemonState>>,
     label: &str,
@@ -219,22 +303,33 @@ pub async fn autocheckpoint_changed_sessions(
         (ids, st.checkpoints.clone(), st.autocheckpoint_keep)
     };
     let mut count = 0usize;
+    let mut skipped = 0usize;
     for id in dirty_ids {
         match autocheckpoint_one(state, id, label, timeout_per_session).await {
-            Ok(Some(_)) => count += 1,
-            Ok(None) => {}
+            Ok(AutoCheckpoint::Saved) => count += 1,
+            Ok(AutoCheckpoint::NoSession) => {}
+            Ok(AutoCheckpoint::StoreFull) => skipped += 1,
             Err(e) => {
                 tracing::warn!(session_id = %id, label, error = %e, "autocheckpoint failed");
             }
         }
     }
-    if count > 0 && keep > 0 {
-        let _ = run_blocking(move || {
-            checkpoints
-                .gc_automatic(keep)
-                .map_err(|e| AibError::msg(e.to_string()))
-        })
-        .await;
+    // Also when nothing was saved: checkpoints expire in an idle daemon too.
+    let retention = run_blocking(move || {
+        checkpoints
+            .gc_automatic(keep)
+            .map_err(|e| AibError::msg(e.to_string()))
+    })
+    .await;
+    if let Err(e) = retention {
+        tracing::warn!(error = %e, "checkpoint retention failed");
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            limit = MAX_CHECKPOINTS,
+            "checkpoint store is full, automatic checkpoints skipped; see `aibterm checkpoint gc`"
+        );
     }
     count
 }
@@ -1003,7 +1098,10 @@ async fn dispatch_inner(
             let program = shell
                 .or_else(|| std::env::var("SHELL").ok())
                 .unwrap_or_else(|| "/bin/zsh".into());
-            let backend = state.lock().await.pty_backend;
+            let (slot, backend) = {
+                let st = state.lock().await;
+                (st.reserve_sessions(1)?, st.pty_backend)
+            };
             let sess = run_blocking(move || {
                 // An empty directory means that the client named none: a
                 // client on another machine has no directory to offer.
@@ -1037,6 +1135,7 @@ async fn dispatch_inner(
                 let mut st = state.lock().await;
                 st.sessions.insert(id, sess);
                 st.layout.add_session(id);
+                drop(slot);
             }
             persist_journal(state).await;
             CommandResult::Session(info)
@@ -1405,6 +1504,7 @@ async fn dispatch_inner(
                 (st.checkpoints.clone(), st.pty_backend)
             };
             let rec = run_blocking(move || checkpoints.load(checkpoint_id)).await?;
+            let slot = state.lock().await.reserve_sessions(1)?;
             let sess = run_blocking(move || {
                 let plan = aibterm_harness::Registry::new().resolve_resume(
                     rec.info.agent_meta.harness.as_ref(),
@@ -1445,6 +1545,7 @@ async fn dispatch_inner(
                 let mut st = state.lock().await;
                 st.sessions.insert(id, sess);
                 st.layout.add_session(id);
+                drop(slot);
             }
             persist_journal(state).await;
             CommandResult::Session(info)
@@ -1652,13 +1753,13 @@ async fn dispatch_inner(
             CommandResult::MailReplay(prepared.result)
         }
         Command::HarnessSpawn { kind, opts } => {
-            let ((program, args, cwd), backend) = {
+            let ((program, args, cwd), slot, backend) = {
                 let st = state.lock().await;
                 let resolved = st
                     .harnesses
                     .resolve_spawn(&kind, &opts)
                     .map_err(AibError::HarnessUnavailable)?;
-                (resolved, st.pty_backend)
+                (resolved, st.reserve_sessions(1)?, st.pty_backend)
             };
             let cols = opts.cols.unwrap_or(80);
             let rows = opts.rows.unwrap_or(24);
@@ -1691,6 +1792,7 @@ async fn dispatch_inner(
                 let mut st = state.lock().await;
                 st.sessions.insert(id, sess);
                 st.layout.add_session(id);
+                drop(slot);
             }
             persist_journal(state).await;
             CommandResult::Session(info)
@@ -1818,6 +1920,8 @@ async fn dispatch_inner(
                     .collect::<AibResult<Vec<_>>>()
             })
             .await?;
+            // All agents or none: their places are taken before the first starts.
+            let mut slots = state.lock().await.reserve_sessions(launches.len())?;
             let names: Vec<String> = launches.iter().map(|(name, ..)| name.clone()).collect();
             let mut spawned_ids = Vec::with_capacity(names.len());
             let mut spawned_infos = Vec::with_capacity(names.len());
@@ -1863,6 +1967,7 @@ async fn dispatch_inner(
                     let mut st = state.lock().await;
                     st.sessions.insert(id, sess);
                     st.layout.add_session(id);
+                    drop(slots.one());
                 }
                 spawned_ids.push(id);
                 spawned_infos.push(info);
@@ -1941,10 +2046,20 @@ async fn dispatch_inner(
                 .await?;
                 let keep = state.lock().await.autocheckpoint_keep;
                 if keep > 0 {
-                    let _ =
-                        autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await;
+                    match autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await
+                    {
+                        Ok(AutoCheckpoint::StoreFull) => tracing::warn!(
+                            session_id = %id,
+                            limit = MAX_CHECKPOINTS,
+                            "checkpoint store is full, pre-restart checkpoint skipped"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(session_id = %id, error = %e, "pre-restart checkpoint failed")
+                        }
+                    }
                 }
-                let (mut old, agent_meta, cwd, cols, rows, argv, env) = {
+                let (mut old, slot, agent_meta, cwd, cols, rows, argv, env) = {
                     let mut st = state.lock().await;
                     let s = st
                         .sessions
@@ -1955,7 +2070,9 @@ async fn dispatch_inner(
                     let (cols, rows) = (s.cols, s.rows);
                     let argv = s.argv.clone();
                     let env = s.env.clone();
-                    (s, agent_meta, cwd, cols, rows, argv, env)
+                    // The place stays taken while the new program starts.
+                    let slot = st.hold_sessions(1);
+                    (s, slot, agent_meta, cwd, cols, rows, argv, env)
                 };
                 let res = run_blocking(move || {
                     old.kill();
@@ -1986,6 +2103,7 @@ async fn dispatch_inner(
                         {
                             let mut st = state.lock().await;
                             st.sessions.insert(new_id, sess);
+                            drop(slot);
                             if !st.layout.replace_session(id, new_id) {
                                 st.layout.add_session(new_id);
                             }
