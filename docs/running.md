@@ -85,7 +85,7 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_SCOPED_TOKENS_FILE` | Daemon only: private file of `SCOPE:TOKEN` entries; see [token files](#token-files) |
 | `AIBTERM_AUTOCHECKPOINT_SECS` | Periodic autocheckpoint interval in seconds (default `300`, `0` disables) |
 | `AIBTERM_AUTOCHECKPOINT_KEEP` | Automatic checkpoints kept per session by the background cleanup, which also removes those older than 30 days (default `20`; `0` removes nothing) |
-| `AIBTERM_MAX_SESSIONS` | Daemon only: most sessions the daemon holds, running or ended (default `128`). A value that is not a positive integer stops the start |
+| `AIBTERM_MAX_SESSIONS` | Daemon only: most sessions the daemon holds, running or ended (default `128`). A value that is not a positive integer is refused at the start; `aibterm daemon start` and `restart` check it in their own environment before they stop or start anything |
 | `AIBTERM_CRASH_LOOP_MAX` | Max restarts within crash-loop window before tripping (default `5`) |
 | `AIBTERM_CRASH_LOOP_WINDOW_SECS` | Crash-loop breaker window in seconds (default `60`) |
 | `RUST_LOG` | Tracing filter for daemon |
