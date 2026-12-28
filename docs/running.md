@@ -74,6 +74,7 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_MAX_CONNECTIONS` | Positive concurrent connection limit for each listener (Unix socket and TCP), default 256 |
 | `AIBTERM_TCP` | Client TCP address (`127.0.0.1:7422`) |
 | `AIBTERM_TOKEN` | Primary auth token, also used by local clients when authentication is enabled |
+| `AIBTERM_TOKEN_FILE` | Path to a private (`0600`) file containing the primary auth token (avoids exposing it in process arguments) |
 | `AIBTERM_LOG_FILE` | Daemon rotating log file path (default `~/.aibterm/aibtermd.log`) |
 | `AIBTERM_LOG_FORMAT` | Daemon log file format: `json` (default) or `text` |
 | `AIBTERM_NO_RESTORE` | Set to `true`/`1` to skip restoring `sessions.json` on startup |
@@ -81,6 +82,7 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_SHIM_BIN` | Optional explicit path to `aibterm-shim` binary |
 | `AIBTERM_SHIM_RING_BYTES` | Per-shim output ring buffer size in bytes (default `1048576`, minimum `1024`) |
 | `AIBTERM_SCOPED_TOKENS` | Comma-separated `SCOPE:TOKEN` entries (`admin`, `agent`, `readonly`) |
+| `AIBTERM_SCOPED_TOKENS_FILE` | Path to a private (`0600`) file of `SCOPE:TOKEN` entries, one per line (`#` comments ignored) |
 | `AIBTERM_AUTOCHECKPOINT_SECS` | Periodic autocheckpoint interval in seconds (default `300`, `0` disables) |
 | `AIBTERM_AUTOCHECKPOINT_KEEP` | Checkpoints retained per session by autocheckpoint GC (default `20`) |
 | `AIBTERM_CRASH_LOOP_MAX` | Max restarts within crash-loop window before tripping (default `5`) |

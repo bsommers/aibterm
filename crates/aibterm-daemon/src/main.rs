@@ -28,6 +28,10 @@ struct Args {
     #[arg(long, env = "AIBTERM_TOKEN")]
     auth_token: Option<String>,
 
+    /// Path to a private (0600) file containing the primary auth token
+    #[arg(long, env = "AIBTERM_TOKEN_FILE", conflicts_with = "auth_token")]
+    auth_token_file: Option<std::path::PathBuf>,
+
     /// Log level filter
     #[arg(long, default_value = "info", env = "RUST_LOG")]
     log: String,
@@ -51,6 +55,10 @@ struct Args {
     /// Scoped token entry `SCOPE:TOKEN` (repeatable; scope is admin|agent|readonly)
     #[arg(long = "scoped-token")]
     scoped_tokens: Vec<String>,
+
+    /// Path to a private (0600) file of `SCOPE:TOKEN` entries (one per line)
+    #[arg(long, env = "AIBTERM_SCOPED_TOKENS_FILE")]
+    scoped_tokens_file: Option<std::path::PathBuf>,
 
     /// Periodic autocheckpoint interval in seconds (0 disables)
     #[arg(long, default_value_t = 300, env = "AIBTERM_AUTOCHECKPOINT_SECS")]
@@ -98,8 +106,19 @@ fn main() -> Result<()> {
             )
         };
 
+        let explicit_auth = if let Some(path) = &args.auth_token_file {
+            let text = server::read_private_token_file(path)?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("auth token file {} must not be empty", path.display());
+            }
+            Some(trimmed.to_string())
+        } else {
+            args.auth_token.clone()
+        };
+
         let auth = if args.listen.is_some() {
-            let token = args.auth_token.clone().unwrap_or_else(|| {
+            let token = explicit_auth.unwrap_or_else(|| {
                 let t = uuid::Uuid::new_v4().to_string();
                 if let Err(e) = aibterm_core::atomic_write(&auth_token_path(), t.as_bytes()) {
                     tracing::error!("could not write auth token: {e}");
@@ -109,12 +128,15 @@ fn main() -> Result<()> {
             });
             Some(token)
         } else {
-            args.auth_token
+            explicit_auth
         };
 
         let mut scoped_tokens = Vec::new();
         for raw in &args.scoped_tokens {
             scoped_tokens.push(server::parse_scoped_token_entry(raw)?);
+        }
+        if let Some(path) = &args.scoped_tokens_file {
+            scoped_tokens.extend(server::parse_scoped_tokens_file(path)?);
         }
         if let Ok(env_list) = std::env::var("AIBTERM_SCOPED_TOKENS") {
             for part in env_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {

@@ -77,13 +77,84 @@ impl AuthScope {
 
 pub fn parse_scoped_token_entry(raw: &str) -> Result<(AuthScope, String)> {
     let Some((scope_s, token)) = raw.split_once(':') else {
-        bail!("invalid scoped token `{raw}` (expected SCOPE:TOKEN)");
+        bail!("invalid scoped token entry (expected SCOPE:TOKEN)");
     };
     let token = token.trim();
     if token.is_empty() {
         bail!("scoped token for `{scope_s}` must not be empty");
     }
     Ok((AuthScope::parse(scope_s.trim())?, token.to_string()))
+}
+
+const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+
+/// Read a private token file (regular file, owned by current euid, no group/other
+/// bits (e.g. 0600), no symlink follow, bounded size).
+pub fn read_private_token_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| anyhow::anyhow!("open token file {}: {e}", path.display()))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| anyhow::anyhow!("stat token file {}: {e}", path.display()))?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            bail!(
+                "refusing token file {}: must be a regular file owned by you with no group/other bits (e.g. 0600)",
+                path.display()
+            );
+        }
+        f
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if std::fs::symlink_metadata(path)
+            .map_err(|e| anyhow::anyhow!("stat token file {}: {e}", path.display()))?
+            .file_type()
+            .is_symlink()
+        {
+            bail!("refusing symlink token file {}", path.display());
+        }
+        std::fs::File::open(path)
+            .map_err(|e| anyhow::anyhow!("open token file {}: {e}", path.display()))?
+    };
+    let mut text = String::new();
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| anyhow::anyhow!("read token file {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        bail!(
+            "refusing token file {}: exceeds {MAX_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
+    Ok(text)
+}
+
+pub fn parse_scoped_tokens_file(path: &std::path::Path) -> Result<Vec<(AuthScope, String)>> {
+    let text = read_private_token_file(path)?;
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let entry = parse_scoped_token_entry(trimmed).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid scoped token entry on line {} of {}: {e}",
+                idx + 1,
+                path.display()
+            )
+        })?;
+        out.push(entry);
+    }
+    Ok(out)
 }
 
 /// Maximum simultaneous client connections per listener.
@@ -462,6 +533,66 @@ mod tests {
         assert_eq!(sc, AuthScope::Readonly);
         assert_eq!(tok, "abc-123");
         assert!(parse_scoped_token_entry("badentry").is_err());
+        let secret_err = parse_scoped_token_entry("super-secret-value")
+            .unwrap_err()
+            .to_string();
+        assert!(!secret_err.contains("super-secret-value"), "{secret_err}");
         assert!(parse_scoped_token_entry("agent:").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_enforces_private_regular_file_and_parses_scoped_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.token");
+        let chmod = |p: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        std::fs::write(&path, "secret-token\n").unwrap();
+        chmod(&path, 0o600);
+        assert_eq!(
+            read_private_token_file(&path).unwrap().trim(),
+            "secret-token"
+        );
+
+        for mode in [0o640, 0o604, 0o620] {
+            chmod(&path, mode);
+            assert!(read_private_token_file(&path).is_err(), "{mode:o}");
+        }
+        chmod(&path, 0o600);
+
+        let link = dir.path().join("auth.link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_private_token_file(&link).is_err());
+        assert!(read_private_token_file(dir.path()).is_err());
+
+        let big = dir.path().join("big.token");
+        std::fs::write(&big, vec![b'a'; (MAX_TOKEN_FILE_BYTES + 1) as usize]).unwrap();
+        chmod(&big, 0o600);
+        assert!(read_private_token_file(&big).is_err());
+
+        let scoped = dir.path().join("scoped.tokens");
+        std::fs::write(&scoped, "# comment\n\nreadonly:ro-1\nagent:ag-2\n").unwrap();
+        chmod(&scoped, 0o600);
+        let parsed = parse_scoped_tokens_file(&scoped).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                (AuthScope::Readonly, "ro-1".to_string()),
+                (AuthScope::Agent, "ag-2".to_string()),
+            ]
+        );
+
+        let bad_scoped = dir.path().join("bad.tokens");
+        std::fs::write(&bad_scoped, "# ok\nnot-a-valid-secret-line\n").unwrap();
+        chmod(&bad_scoped, 0o600);
+        let err = parse_scoped_tokens_file(&bad_scoped)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(!err.contains("not-a-valid-secret-line"), "{err}");
     }
 }

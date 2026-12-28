@@ -20,6 +20,19 @@ pub enum RestartPolicy {
     SignalResume,
 }
 
+/// Maximum byte length accepted for a harness `--resume` session identifier.
+pub const MAX_RESUME_ID_LEN: usize = 128;
+
+/// Returns `true` if `id` is safe to pass as the value of a harness `--resume`
+/// flag: non-empty, bounded length, does not start with `-`, and contains no
+/// whitespace or control characters.
+pub fn is_valid_resume_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_RESUME_ID_LEN
+        && !id.starts_with('-')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumePlan {
     pub program: String,
@@ -267,9 +280,19 @@ impl Registry {
             Vec::new()
         };
 
+        let non_empty_resume_id = resume_id.filter(|s| !s.is_empty());
+        let invalid_resume_id = non_empty_resume_id.is_some_and(|id| !is_valid_resume_id(id));
+        let valid_resume_id = non_empty_resume_id.filter(|id| is_valid_resume_id(id));
+        let invalid_warning = || {
+            invalid_resume_id.then(|| {
+                "ignoring invalid resume_id (must not start with '-', contain whitespace/control chars, or exceed 128 bytes)"
+                    .to_string()
+            })
+        };
+
         match kind {
             Some(HarnessKind::Claude) => {
-                if let Some(id) = resume_id.filter(|s| !s.is_empty()) {
+                if let Some(id) = valid_resume_id {
                     if probe(&program, "--resume") {
                         return ResumePlan {
                             program,
@@ -284,17 +307,19 @@ impl Registry {
                         program,
                         args: vec!["--continue".into()],
                         strategy: "claude-continue".into(),
-                        warning: None,
+                        warning: invalid_warning(),
                     }
                 } else {
+                    let msg = if invalid_resume_id {
+                        "ignored invalid resume_id and claude binary does not advertise --resume/--continue; relaunching without resume flag"
+                    } else {
+                        "claude binary does not advertise --resume/--continue; relaunching without resume flag"
+                    };
                     ResumePlan {
                         program,
                         args: base_args,
                         strategy: "relaunch-fallback".into(),
-                        warning: Some(
-                            "claude binary does not advertise --resume/--continue; relaunching without resume flag"
-                                .into(),
-                        ),
+                        warning: Some(msg.into()),
                     }
                 }
             }
@@ -320,7 +345,7 @@ impl Registry {
             }
             Some(HarnessKind::CursorAgent) => {
                 if probe(&program, "--resume") {
-                    let args = if let Some(id) = resume_id.filter(|s| !s.is_empty()) {
+                    let args = if let Some(id) = valid_resume_id {
                         vec!["--resume".into(), id.to_string()]
                     } else {
                         vec!["--resume".into()]
@@ -329,17 +354,19 @@ impl Registry {
                         program,
                         args,
                         strategy: "cursor-agent-resume".into(),
-                        warning: None,
+                        warning: invalid_warning(),
                     }
                 } else {
+                    let msg = if invalid_resume_id {
+                        "ignored invalid resume_id and cursor-agent binary does not advertise --resume; relaunching without resume flag"
+                    } else {
+                        "cursor-agent binary does not advertise --resume; relaunching without resume flag"
+                    };
                     ResumePlan {
                         program,
                         args: base_args,
                         strategy: "relaunch-fallback".into(),
-                        warning: Some(
-                            "cursor-agent binary does not advertise --resume; relaunching without resume flag"
-                                .into(),
-                        ),
+                        warning: Some(msg.into()),
                     }
                 }
             }
@@ -509,5 +536,52 @@ mod tests {
         assert_eq!(p.args, vec!["-l"]);
         assert_eq!(p.strategy, "cwd-only");
         assert!(p.warning.is_none());
+    }
+
+    #[test]
+    fn resume_id_validation_rejects_unsafe_values() {
+        assert!(is_valid_resume_id("sess-42"));
+        assert!(is_valid_resume_id("abc_123.def:9"));
+        let max_ok = "a".repeat(MAX_RESUME_ID_LEN);
+        assert!(is_valid_resume_id(&max_ok));
+
+        let too_long = "a".repeat(MAX_RESUME_ID_LEN + 1);
+        let invalid = [
+            "",
+            "-c",
+            "--resume",
+            "--exec=sh",
+            "id with space",
+            "id\twith\ttab",
+            "id\nnewline",
+            "id\rreturn",
+            "id\x1b[31m",
+            "id\x00nul",
+            "id\x7fdel",
+            too_long.as_str(),
+        ];
+        let reg = Registry::new();
+        for bad in invalid {
+            assert!(!is_valid_resume_id(bad), "expected invalid: {bad:?}");
+            let p = reg.resolve_resume_with_probe(
+                Some(&HarnessKind::Claude),
+                &["claude".into()],
+                Some(bad),
+                |_, flag| flag == "--resume" || flag == "--continue",
+            );
+            assert_eq!(p.args, vec!["--continue"], "claude for {bad:?}");
+            assert_eq!(p.strategy, "claude-continue");
+            assert_eq!(p.warning.is_some(), !bad.is_empty());
+
+            let p = reg.resolve_resume_with_probe(
+                Some(&HarnessKind::CursorAgent),
+                &["agent".into()],
+                Some(bad),
+                |_, flag| flag == "--resume",
+            );
+            assert_eq!(p.args, vec!["--resume"], "cursor-agent for {bad:?}");
+            assert_eq!(p.strategy, "cursor-agent-resume");
+            assert_eq!(p.warning.is_some(), !bad.is_empty());
+        }
     }
 }
