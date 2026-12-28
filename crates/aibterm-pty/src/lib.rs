@@ -266,8 +266,13 @@ pub fn is_inherited_session_marker(name: &str) -> bool {
     EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
 }
 
-/// Environment variables that carry a token for the daemon.
-pub const CREDENTIAL_ENV_VARS: &[&str] = &["AIBTERM_TOKEN", "AIBTERM_SCOPED_TOKENS"];
+/// Environment variables that carry a token for the daemon, or name its file.
+pub const CREDENTIAL_ENV_VARS: &[&str] = &[
+    "AIBTERM_TOKEN",
+    "AIBTERM_TOKEN_FILE",
+    "AIBTERM_SCOPED_TOKENS",
+    "AIBTERM_SCOPED_TOKENS_FILE",
+];
 
 fn is_credential_env(name: &str) -> bool {
     CREDENTIAL_ENV_VARS.contains(&name)

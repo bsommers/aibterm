@@ -1737,8 +1737,15 @@ async fn dispatch_inner(
                 if let Some(r) = agent_meta.role {
                     s.agent_meta.role = Some(r);
                 }
+                if let Some(ref rid) = agent_meta.resume_id {
+                    if !rid.is_empty() && !aibterm_harness::is_valid_resume_id(rid) {
+                        return Err(AibError::msg(
+                            "invalid resume_id (must not start with '-', contain whitespace/control chars, or exceed 128 bytes)",
+                        ));
+                    }
+                }
                 if let Some(rid) = agent_meta.resume_id {
-                    s.agent_meta.resume_id = Some(rid);
+                    s.agent_meta.resume_id = (!rid.is_empty()).then_some(rid);
                 }
                 if let Some(policy) = agent_meta.restart_policy {
                     s.agent_meta.restart_policy = policy;
@@ -1961,6 +1968,9 @@ async fn dispatch_inner(
                 CommandResult::Layout(layout)
             }
             UiAction::DropPaths { session_id, paths } => {
+                if paths.iter().any(|p| p.chars().any(char::is_control)) {
+                    return Err(AibError::msg("dropped path contains control characters"));
+                }
                 let st = state.lock().await;
                 let s = st
                     .sessions

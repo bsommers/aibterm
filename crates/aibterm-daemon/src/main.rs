@@ -7,7 +7,7 @@ mod session;
 mod state;
 
 use aibterm_core::{auth_token_path, daemon_log_path, ensure_data_dirs, socket_path};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use state::DaemonState;
 use std::sync::Arc;
@@ -25,8 +25,12 @@ struct Args {
     listen: Option<String>,
 
     /// Auth token required for TCP (and optional for Unix). Auto-generated if listen set.
-    #[arg(long, env = "AIBTERM_TOKEN")]
+    #[arg(long, env = "AIBTERM_TOKEN", hide_env_values = true)]
     auth_token: Option<String>,
+
+    /// Private (0600) file whose only non-empty line is the primary auth token
+    #[arg(long, env = "AIBTERM_TOKEN_FILE", conflicts_with = "auth_token")]
+    auth_token_file: Option<std::path::PathBuf>,
 
     /// Log level filter
     #[arg(long, default_value = "info", env = "RUST_LOG")]
@@ -51,6 +55,10 @@ struct Args {
     /// Scoped token entry `SCOPE:TOKEN` (repeatable; scope is admin|agent|readonly)
     #[arg(long = "scoped-token")]
     scoped_tokens: Vec<String>,
+
+    /// Private (0600) file of `SCOPE:TOKEN` entries, one per line, at least one
+    #[arg(long, env = "AIBTERM_SCOPED_TOKENS_FILE")]
+    scoped_tokens_file: Option<std::path::PathBuf>,
 
     /// Periodic autocheckpoint interval in seconds (0 disables)
     #[arg(long, default_value_t = 300, env = "AIBTERM_AUTOCHECKPOINT_SECS")]
@@ -98,8 +106,17 @@ fn main() -> Result<()> {
             )
         };
 
+        let explicit_auth = if let Some(path) = &args.auth_token_file {
+            Some(
+                server::read_auth_token_file(path)
+                    .context("--auth-token-file (AIBTERM_TOKEN_FILE)")?,
+            )
+        } else {
+            args.auth_token.clone()
+        };
+
         let auth = if args.listen.is_some() {
-            let token = args.auth_token.clone().unwrap_or_else(|| {
+            let token = explicit_auth.unwrap_or_else(|| {
                 let t = uuid::Uuid::new_v4().to_string();
                 if let Err(e) = aibterm_core::atomic_write(&auth_token_path(), t.as_bytes()) {
                     tracing::error!("could not write auth token: {e}");
@@ -109,16 +126,37 @@ fn main() -> Result<()> {
             });
             Some(token)
         } else {
-            args.auth_token
+            explicit_auth
         };
 
         let mut scoped_tokens = Vec::new();
-        for raw in &args.scoped_tokens {
-            scoped_tokens.push(server::parse_scoped_token_entry(raw)?);
+        for (i, raw) in args.scoped_tokens.iter().enumerate() {
+            let entry = server::parse_scoped_token_entry(raw)
+                .with_context(|| format!("--scoped-token number {}", i + 1))?;
+            scoped_tokens.push(entry);
         }
-        if let Ok(env_list) = std::env::var("AIBTERM_SCOPED_TOKENS") {
-            for part in env_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                scoped_tokens.push(server::parse_scoped_token_entry(part)?);
+        if let Some(path) = &args.scoped_tokens_file {
+            scoped_tokens.extend(
+                server::parse_scoped_tokens_file(path)
+                    .context("--scoped-tokens-file (AIBTERM_SCOPED_TOKENS_FILE)")?,
+            );
+        }
+        let env_list = match std::env::var("AIBTERM_SCOPED_TOKENS") {
+            Ok(list) => Some(list),
+            Err(std::env::VarError::NotPresent) => None,
+            // Ignoring it would start a daemon without the tokens the operator configured.
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("AIBTERM_SCOPED_TOKENS is not valid UTF-8")
+            }
+        };
+        if let Some(env_list) = env_list {
+            for (i, part) in env_list.split(',').map(str::trim).enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                let entry = server::parse_scoped_token_entry(part)
+                    .with_context(|| format!("AIBTERM_SCOPED_TOKENS entry {}", i + 1))?;
+                scoped_tokens.push(entry);
             }
         }
 

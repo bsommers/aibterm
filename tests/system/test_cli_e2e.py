@@ -53,6 +53,14 @@ def test_help_and_guide_need_no_daemon(sandbox):
     sandbox.cli("no-such-command", check=False)
 
 
+def test_help_does_not_print_a_token_from_the_environment(sandbox):
+    secret = "very-secret-value"
+    for flag in ("--help", "-h"):
+        done = sandbox.cli(flag, env={"AIBTERM_TOKEN": secret}, check=True)
+        assert secret not in done.stdout + done.stderr, flag
+    assert "AIBTERM_TOKEN" in sandbox.cli("--help", check=True).stdout
+
+
 def test_session_lifecycle(daemon):
     session = daemon.json("session", "create", "--cols", "100", "--rows", "30")
     sid = session["id"]
