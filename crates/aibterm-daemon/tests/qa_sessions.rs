@@ -372,13 +372,24 @@ async fn unusable_directories_are_refused_and_start_nothing() {
     let mut c = d.client().await;
     let file = tempfile::NamedTempFile::new().unwrap();
     let file = file.path().to_str().unwrap();
-    // `.` exists in the daemon's own directory and must still be refused.
-    for (cwd, why) in [
+    // A directory that exists but cannot be entered (except by root).
+    let locked = tempfile::tempdir().unwrap();
+    let locked_path = locked.path().to_str().unwrap();
+    std::fs::set_permissions(
+        locked_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    let mut cases = vec![
+        // `.` exists in the daemon's own directory and must still be refused.
         (".", "absolute"),
-        ("", "absolute"),
         ("/no/such/dir", "cannot be used"),
         (file, "not a directory"),
-    ] {
+    ];
+    if unsafe { libc::geteuid() } != 0 {
+        cases.push((locked_path, "cannot be entered"));
+    }
+    for (cwd, why) in cases {
         let create = Command::SessionCreate {
             cwd: cwd.into(),
             cols: 80,
@@ -411,9 +422,19 @@ async fn harness_without_a_directory_starts_in_the_home_directory() {
     let home = home.path().to_str().unwrap();
     let d = Daemon::start_with(&[("HOME", home)]);
     let mut c = d.client().await;
-    match call(&mut c, harness_cmd(None)).await {
-        CommandResult::Session(s) => assert_eq!(s.cwd, home),
-        other => panic!("{other:?}"),
+    // A client on another machine names no directory: absent, or empty where
+    // the request has no way to leave it out.
+    let create = Command::SessionCreate {
+        cwd: String::new(),
+        cols: 80,
+        rows: 24,
+        shell: Some("/bin/sh".into()),
+    };
+    for cmd in [harness_cmd(None), harness_cmd(Some("")), create] {
+        match call(&mut c, cmd).await {
+            CommandResult::Session(s) => assert_eq!(s.cwd, home),
+            other => panic!("{other:?}"),
+        }
     }
 }
 
