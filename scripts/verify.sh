@@ -87,9 +87,10 @@ run_stage() {
         cmd=(cargo test -q --workspace --lib --bins --no-fail-fast)
         [ -n "$m" ] && cmd+=(-- "$m")
         ;;
-      integration:shim_survival)
+      integration:shim_survival | integration:qa_session_env)
+        # These tests start `aibterm-shim`, which a test run of the daemon crate does not build.
         cargo build -q -p aibterm-shim || return $?
-        cmd=(cargo test -q -p aibterm-daemon --test shim_survival --no-fail-fast)
+        cmd=(cargo test -q -p aibterm-daemon --test "$name" --no-fail-fast)
         [ -n "$m" ] && cmd+=(-- "$m")
         ;;
       *:*)
