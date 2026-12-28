@@ -48,9 +48,11 @@ Everything else is left out: the prompt and other positional arguments, options 
 
 Arguments are read the way each CLI reads them. With `claude` and `cursor-agent`, an option with a required value takes the next word whatever it looks like, so in `--model --dangerously-skip-permissions` the second word is a model name and gives no permission. In some cases none of the arguments is kept: the session gets only the resume option, as it did before this list existed, and the warning says so. That happens when:
 
-- the arguments cannot be read with certainty: combined short options such as `-pc`, a required value that is followed by `--`, a value given to a `claude` or `cursor-agent` switch that takes none (`--plan=no`), or an `opencode` directory that cannot be told from the value of an option;
-- the arguments start one of the CLI's subcommands, such as `opencode run`;
-- the saved working directory no longer exists, so that relative paths among the arguments would point elsewhere.
+- the arguments cannot be read with certainty: combined short options such as `-pc`, a required value that is followed by `--`, a value given to a `claude` or `cursor-agent` switch that takes none (`--plan=no`), an `opencode` directory that cannot be told from the value of an option, or an `opencode` argument after `--`;
+- the arguments start one of the CLI's subcommands, such as `opencode run`, or a `claude --cloud` session, which did not run on this machine;
+- the saved working directory no longer exists, so that relative paths among the arguments would point elsewhere. The program then starts in the daemon's data directory (`~/.aibterm`).
+
+**Restrictions are lost too in these cases:** a session that was started with, for example, `--restricted` or `--sandbox enabled` resumes with the CLI's own defaults. Check the daemon log for the warning after you restore such a session, or start a new session with the options you need.
 
 Nothing after a `--` is kept.
 

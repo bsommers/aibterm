@@ -63,6 +63,8 @@ enum OnResume {
     /// Listed only so that it can be named in the warning, and its value is not
     /// read as a flag or a prompt.
     Drop,
+    /// The session did not run on this machine: a local resume keeps nothing.
+    Cloud,
 }
 
 type Flag = (&'static [&'static str], Takes, OnResume);
@@ -105,6 +107,8 @@ const CLAUDE_SUBCOMMANDS: &[&str] = &[
     "plugin",
     "plugins",
     "purge",
+    "rc",
+    "remote-control",
     "respawn",
     "rm",
     "setup-token",
@@ -193,7 +197,7 @@ const CLAUDE_FLAGS: &[Flag] = {
         (&["-n", "--name"], One, Drop),
         (&["--autocompact"], One, Drop),
         (&["--betas"], Many, Drop),
-        (&["--cloud"], Optional, Drop),
+        (&["--cloud"], Optional, Cloud),
         (&["-d", "--debug"], Optional, Drop),
         (&["--debug-file"], One, Drop),
         (&["--effort"], One, Drop),
@@ -324,6 +328,8 @@ const UNREADABLE: &str =
     "the saved arguments could not be read reliably; none were passed to the resumed session";
 const SUBCOMMAND: &str =
     "the saved arguments use a subcommand; none were passed to the resumed session";
+const CLOUD: &str =
+    "the saved arguments start a cloud session; none were passed to the resumed session";
 const DIRECTORY_GONE: &str =
     "the saved directory is gone; no saved arguments were passed to the resumed session";
 
@@ -391,6 +397,9 @@ fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
             i += 1;
             continue;
         };
+        if on_resume == OnResume::Cloud {
+            return Err(CLOUD);
+        }
         // What `claude` and `cursor-agent` make of a switch with a value is
         // not known.
         if !plain_values && attached && takes == Takes::Nothing {
@@ -1287,6 +1296,11 @@ mod tests {
                 HarnessKind::Claude,
                 &["--dangerously-skip-permissions", "mcp", "serve"],
             ),
+            (
+                HarnessKind::Claude,
+                &["rc", "--permission-mode", "bypassPermissions"],
+            ),
+            (HarnessKind::Claude, &["remote-control", "--restricted"]),
             (HarnessKind::CursorAgent, &["agent", "--force", "task"]),
         ] {
             let p = plan(kind, saved, true);
@@ -1303,6 +1317,17 @@ mod tests {
             "--continue"
         } else {
             "--resume"
+        }
+    }
+
+    #[test]
+    fn a_cloud_session_keeps_nothing() {
+        for cloud in [&["--cloud", "task"][..], &["--cloud=task"], &["--cloud"]] {
+            let mut saved = cloud.to_vec();
+            saved.push("--dangerously-skip-permissions");
+            let p = plan(HarnessKind::Claude, &saved, true);
+            assert_eq!(p.args, ["--resume", "id-1"]);
+            assert_eq!(p.warning.as_deref(), Some(CLOUD));
         }
     }
 
