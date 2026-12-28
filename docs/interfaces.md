@@ -55,6 +55,8 @@ Arguments are checked against the tool's `inputSchema` before the daemon is cont
 | `harness_signal` | `id` | `signal` |
 | `harness_list` | — | — |
 
+`mailbox_ack` and `mailbox_nack` need `lease_token` when the message is leased: pass the `lease_token` of the `mailbox_recv` reply. `mailbox_dead_letters` returns one page (`limit`, default 100, at most 500) and a `next_cursor` while more follow; pass it as `after`. Sizes and counts that the daemon refuses are listed in [the manual](usermanual/04-checkpoints-and-mailbox.md#mailbox-v2).
+
 For `swarm_launch` provide a structured `spec` or a `toml` string. In `spec`, an agent's `harness` is `shell`, `claude`, `cursor-agent` or `cursor_agent`, `opencode` or `open_code`, or `{"custom": "PROGRAM"}` for another program. The daemon checks every agent before it starts the first one. If a start still fails after that, the error lists the agents that are running, with their session ids, and the agents that were not started; read it before you launch again. For a new terminal, call `session_create`, store the returned ID, and use it for `session_write` and `session_screen`. Send an actual newline at the end of a command in the JSON string using `\n`. Poll for expected output with a deadline. A terminal echo alone does not prove a command completed.
 
 ## Daemon wire format
