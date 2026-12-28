@@ -74,7 +74,7 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_MAX_CONNECTIONS` | Positive concurrent connection limit for each listener (Unix socket and TCP), default 256 |
 | `AIBTERM_TCP` | Client TCP address (`127.0.0.1:7422`) |
 | `AIBTERM_TOKEN` | Primary auth token, also used by local clients when authentication is enabled |
-| `AIBTERM_TOKEN_FILE` | Path to a private (`0600`) file containing the primary auth token (avoids exposing it in process arguments) |
+| `AIBTERM_TOKEN_FILE` | Daemon only: private file holding the primary auth token; see [token files](#token-files) |
 | `AIBTERM_LOG_FILE` | Daemon rotating log file path (default `~/.aibterm/aibtermd.log`) |
 | `AIBTERM_LOG_FORMAT` | Daemon log file format: `json` (default) or `text` |
 | `AIBTERM_NO_RESTORE` | Set to `true`/`1` to skip restoring `sessions.json` on startup |
@@ -82,22 +82,35 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_SHIM_BIN` | Optional explicit path to `aibterm-shim` binary |
 | `AIBTERM_SHIM_RING_BYTES` | Per-shim output ring buffer size in bytes (default `1048576`, minimum `1024`) |
 | `AIBTERM_SCOPED_TOKENS` | Comma-separated `SCOPE:TOKEN` entries (`admin`, `agent`, `readonly`) |
-| `AIBTERM_SCOPED_TOKENS_FILE` | Path to a private (`0600`) file of `SCOPE:TOKEN` entries, one per line (`#` comments ignored) |
+| `AIBTERM_SCOPED_TOKENS_FILE` | Daemon only: private file of `SCOPE:TOKEN` entries; see [token files](#token-files) |
 | `AIBTERM_AUTOCHECKPOINT_SECS` | Periodic autocheckpoint interval in seconds (default `300`, `0` disables) |
 | `AIBTERM_AUTOCHECKPOINT_KEEP` | Checkpoints retained per session by autocheckpoint GC (default `20`) |
 | `AIBTERM_CRASH_LOOP_MAX` | Max restarts within crash-loop window before tripping (default `5`) |
 | `AIBTERM_CRASH_LOOP_WINDOW_SECS` | Crash-loop breaker window in seconds (default `60`) |
 | `RUST_LOG` | Tracing filter for daemon |
 
-Programs that the daemon starts (sessions, harnesses, swarm agents, restarted and restored sessions, and resume probes) do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS`, with either PTY backend. `aibterm health` lists the names of withheld variables, never their values. Sessions kept alive by `aibterm-shim` from an older daemon keep the environment they were started with. See [access and data boundaries](interfaces.md#access-and-data-boundaries) for what token scopes do and do not protect.
+Programs that the daemon starts (sessions, harnesses, swarm agents, restarted and restored sessions, and resume probes) do not inherit `AIBTERM_TOKEN`, `AIBTERM_SCOPED_TOKENS`, `AIBTERM_TOKEN_FILE` or `AIBTERM_SCOPED_TOKENS_FILE`, with either PTY backend. `aibterm health` lists the names of withheld variables, never their values. Sessions kept alive by `aibterm-shim` from an older daemon keep the environment they were started with. See [access and data boundaries](interfaces.md#access-and-data-boundaries) for what token scopes do and do not protect.
 
 An `aibterm` or `aibterm-mcp` client that runs inside a session therefore no longer gets the daemon's token from its environment. Whether it can still log in depends on how the daemon got its token:
 
 - No token configured: nothing changes.
 - `--listen` without a token: the daemon generates one and writes `auth.token`, which a local client reads by itself.
-- A token given with `--auth-token` or `AIBTERM_TOKEN`: there is no token file, so a client inside a session is refused until it is given a token. Name one in the `env` of the request that starts the session (harness options or a swarm agent's `env`), preferably a `readonly` or `agent` token from `--scoped-token`. A token named this way is kept in memory only: it survives a supervisor restart, and it is gone when the daemon restores the session after its own restart.
+- A token given with `--auth-token`, `AIBTERM_TOKEN`, `--auth-token-file` or `AIBTERM_TOKEN_FILE`: the daemon writes no `auth.token`, so a client inside a session is refused until it is given a token. Name one in the `env` of the request that starts the session (harness options or a swarm agent's `env`), preferably a `readonly` or `agent` token from `--scoped-token`. A token named this way is kept in memory only: it survives a supervisor restart, and it is gone when the daemon restores the session after its own restart.
 
 With `--listen`, a TCP connection that has not sent a request with a valid token within 10 seconds is closed. The deadline does not apply to the Unix socket, which only the daemon's user can open. TCP and the Unix socket each have their own limit of 256 connections (`AIBTERM_MAX_CONNECTIONS` changes both), so TCP peers cannot use up the local slots. `aibterm health` reports the sum of both.
+
+### Token files
+
+`aibtermd --auth-token-file PATH` (`AIBTERM_TOKEN_FILE`) reads the primary token from a file, and `--scoped-tokens-file PATH` (`AIBTERM_SCOPED_TOKENS_FILE`) reads scoped tokens, so that no token appears in the process list. The daemon reads each file once, at start.
+
+On Unix a token file must be a regular file (not a symlink or FIFO), owned by the daemon's user, with no permission bits for group or others (for example `0600`), at most 4096 bytes of UTF-8 text.
+
+- Primary token file: exactly one non-empty line, the token. Surrounding whitespace and blank lines are ignored. There are no comments: a `#` line counts as a line.
+- Scoped tokens file: one `SCOPE:TOKEN` entry per line (`admin`, `agent` or `readonly`), at least one. Blank lines and lines starting with `#` are ignored. The entries are added to those from `--scoped-token` and `AIBTERM_SCOPED_TOKENS`.
+
+The daemon refuses to start if a named file fails these rules, even when other tokens are configured. It also refuses `--auth-token-file` or `AIBTERM_TOKEN_FILE` together with `--auth-token` or `AIBTERM_TOKEN`; this includes an `AIBTERM_TOKEN` exported for the clients in the same shell.
+
+Clients do not read `AIBTERM_TOKEN_FILE`, and with a primary token file the daemon writes no `auth.token`, also with `--listen`. Give a client the token with `AIBTERM_TOKEN` or `--token`. Otherwise it uses an `auth.token` it finds in `AIBTERM_HOME`: one left from an earlier run holds another token, and the daemon refuses it with `auth failed`. Delete that file, or name `auth.token` itself (holding the token) as the primary token file, and local clients read it. `aibterm daemon start` passes `AIBTERM_TOKEN_FILE` on to the daemon, but reports an error if it cannot log in to it, although the daemon keeps running.
 
 ## CLI reference
 

@@ -3,7 +3,7 @@ use aibterm_core::{
     decode_line, encode_line, AibError, Command, CommandResult, Request, Response, MAX_LINE_BYTES,
     PROTOCOL_VERSION,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,11 +79,16 @@ pub fn parse_scoped_token_entry(raw: &str) -> Result<(AuthScope, String)> {
     let Some((scope_s, token)) = raw.split_once(':') else {
         bail!("invalid scoped token entry (expected SCOPE:TOKEN)");
     };
+    // The errors name neither half: in a swapped or unfinished entry either one
+    // may be the token.
     let token = token.trim();
     if token.is_empty() {
-        bail!("scoped token for `{scope_s}` must not be empty");
+        bail!("the token in a scoped token entry is empty (expected SCOPE:TOKEN)");
     }
-    Ok((AuthScope::parse(scope_s.trim())?, token.to_string()))
+    let Ok(scope) = AuthScope::parse(scope_s.trim()) else {
+        bail!("unknown scope in a scoped token entry (expected SCOPE:TOKEN with SCOPE admin, agent, or readonly)");
+    };
+    Ok((scope, token.to_string()))
 }
 
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
@@ -137,6 +142,20 @@ pub fn read_private_token_file(path: &std::path::Path) -> Result<String> {
     Ok(text)
 }
 
+/// The primary token in `path`: its only non-empty line.
+pub fn read_auth_token_file(path: &std::path::Path) -> Result<String> {
+    let text = read_private_token_file(path)?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    match (lines.next(), lines.next()) {
+        (Some(token), None) => Ok(token.to_string()),
+        (None, _) => bail!("auth token file {} must not be empty", path.display()),
+        _ => bail!(
+            "auth token file {} must hold exactly one non-empty line",
+            path.display()
+        ),
+    }
+}
+
 pub fn parse_scoped_tokens_file(path: &std::path::Path) -> Result<Vec<(AuthScope, String)>> {
     let text = read_private_token_file(path)?;
     let mut out = Vec::new();
@@ -145,14 +164,13 @@ pub fn parse_scoped_tokens_file(path: &std::path::Path) -> Result<Vec<(AuthScope
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let entry = parse_scoped_token_entry(trimmed).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid scoped token entry on line {} of {}: {e}",
-                idx + 1,
-                path.display()
-            )
-        })?;
+        let entry = parse_scoped_token_entry(trimmed)
+            .with_context(|| format!("line {} of {}", idx + 1, path.display()))?;
         out.push(entry);
+    }
+    // A configured file that yields nothing must not leave the daemon open.
+    if out.is_empty() {
+        bail!("scoped tokens file {} holds no entry", path.display());
     }
     Ok(out)
 }

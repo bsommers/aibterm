@@ -7,7 +7,7 @@ mod session;
 mod state;
 
 use aibterm_core::{auth_token_path, daemon_log_path, ensure_data_dirs, socket_path};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use state::DaemonState;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ struct Args {
     #[arg(long, env = "AIBTERM_TOKEN")]
     auth_token: Option<String>,
 
-    /// Path to a private (0600) file containing the primary auth token
+    /// Private (0600) file whose only non-empty line is the primary auth token
     #[arg(long, env = "AIBTERM_TOKEN_FILE", conflicts_with = "auth_token")]
     auth_token_file: Option<std::path::PathBuf>,
 
@@ -56,7 +56,7 @@ struct Args {
     #[arg(long = "scoped-token")]
     scoped_tokens: Vec<String>,
 
-    /// Path to a private (0600) file of `SCOPE:TOKEN` entries (one per line)
+    /// Private (0600) file of `SCOPE:TOKEN` entries, one per line, at least one
     #[arg(long, env = "AIBTERM_SCOPED_TOKENS_FILE")]
     scoped_tokens_file: Option<std::path::PathBuf>,
 
@@ -107,12 +107,7 @@ fn main() -> Result<()> {
         };
 
         let explicit_auth = if let Some(path) = &args.auth_token_file {
-            let text = server::read_private_token_file(path)?;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                anyhow::bail!("auth token file {} must not be empty", path.display());
-            }
-            Some(trimmed.to_string())
+            Some(server::read_auth_token_file(path)?)
         } else {
             args.auth_token.clone()
         };
@@ -132,15 +127,22 @@ fn main() -> Result<()> {
         };
 
         let mut scoped_tokens = Vec::new();
-        for raw in &args.scoped_tokens {
-            scoped_tokens.push(server::parse_scoped_token_entry(raw)?);
+        for (i, raw) in args.scoped_tokens.iter().enumerate() {
+            let entry = server::parse_scoped_token_entry(raw)
+                .with_context(|| format!("--scoped-token number {}", i + 1))?;
+            scoped_tokens.push(entry);
         }
         if let Some(path) = &args.scoped_tokens_file {
             scoped_tokens.extend(server::parse_scoped_tokens_file(path)?);
         }
         if let Ok(env_list) = std::env::var("AIBTERM_SCOPED_TOKENS") {
-            for part in env_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                scoped_tokens.push(server::parse_scoped_token_entry(part)?);
+            for (i, part) in env_list.split(',').map(str::trim).enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                let entry = server::parse_scoped_token_entry(part)
+                    .with_context(|| format!("AIBTERM_SCOPED_TOKENS entry {}", i + 1))?;
+                scoped_tokens.push(entry);
             }
         }
 
