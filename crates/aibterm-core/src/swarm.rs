@@ -357,9 +357,9 @@ fn parse_toml_string(val: &str, line_no: usize) -> AibResult<String> {
                     Some('t') => out.push('\t'),
                     Some('\\') => out.push('\\'),
                     Some('"') => out.push('"'),
-                    Some(other) => {
+                    Some(_) => {
                         return Err(AibError::msg(format!(
-                            "swarm.toml line {line_no}: unsupported escape `\\{other}`"
+                            "swarm.toml line {line_no}: unsupported escape in a string (use \\n, \\r, \\t, \\\\ or \\\")"
                         )));
                     }
                     None => {
@@ -393,7 +393,7 @@ fn parse_toml_string(val: &str, line_no: usize) -> AibResult<String> {
 fn parse_toml_u64(val: &str, line_no: usize) -> AibResult<u64> {
     val.replace('_', "").parse::<u64>().map_err(|_| {
         AibError::msg(format!(
-            "swarm.toml line {line_no}: expected non-negative integer, got `{val}`"
+            "swarm.toml line {line_no}: expected a non-negative integer"
         ))
     })
 }

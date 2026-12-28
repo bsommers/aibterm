@@ -223,6 +223,8 @@ fn parse_errors_do_not_repeat_values() {
         r#"env = ["very-secret"]"#,
         r#"env = [very-secret]"#,
         r#"env = "TOKEN=very-secret""#,
+        r#"args = ["very-secret\q"]"#,
+        r#"cols = very-secret"#,
     ] {
         let err = agent(line).unwrap_err().to_string();
         assert!(!err.contains("very-secret"), "{line}: {err}");

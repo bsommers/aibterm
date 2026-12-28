@@ -1758,8 +1758,13 @@ async fn dispatch_inner(
         Command::SwarmLaunch { spec } => {
             let expanded = spec.expand_agents()?;
             // Refuse the whole launch before any agent is started.
+            // Every refusal names its agent: a swarm can have 64 of them.
+            fn named(id: &str, e: impl std::fmt::Display) -> AibError {
+                AibError::msg(format!("swarm agent `{id}`: {e}"))
+            }
             for agent in &expanded {
-                aibterm_core::validate_size(agent.cols.unwrap_or(80), agent.rows.unwrap_or(24))?;
+                aibterm_core::validate_size(agent.cols.unwrap_or(80), agent.rows.unwrap_or(24))
+                    .map_err(|e| named(&agent.id, e))?;
             }
             let stagger = Duration::from_millis(spec.stagger_ms);
             let backend = state.lock().await.pty_backend;
@@ -1767,7 +1772,8 @@ async fn dispatch_inner(
             // started. The checks read the file system, so they run without the state lock.
             let launches = run_blocking(move || {
                 for agent in &expanded {
-                    requested_cwd_or_home(agent.cwd.as_ref().map(PathBuf::from))?;
+                    requested_cwd_or_home(agent.cwd.as_ref().map(PathBuf::from))
+                        .map_err(|e| named(&agent.id, e))?;
                 }
                 let harnesses = aibterm_harness::Registry::new();
                 expanded
@@ -1802,11 +1808,11 @@ async fn dispatch_inner(
                                         agent.id
                                     ))
                                 })?;
-                        let dir = requested_cwd_or_home(resolved.2.clone())?;
+                        let dir = requested_cwd_or_home(resolved.2.clone())
+                            .map_err(|e| named(&agent.id, e))?;
                         let program = resolved.0.display().to_string();
-                        aibterm_pty::resolve_program(&program, &dir, &opts.env).map_err(|e| {
-                            AibError::msg(format!("swarm agent `{}`: {e}", agent.id))
-                        })?;
+                        aibterm_pty::resolve_program(&program, &dir, &opts.env)
+                            .map_err(|e| named(&agent.id, e))?;
                         Ok((agent.id, resolved, opts))
                     })
                     .collect::<AibResult<Vec<_>>>()

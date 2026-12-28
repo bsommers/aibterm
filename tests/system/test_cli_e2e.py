@@ -314,12 +314,17 @@ def test_daemon_start_passes_the_token_flag_to_the_daemon(sandbox):
 
 def test_swarm_with_an_unusable_agent_starts_nothing(daemon):
     spec = daemon.work / "swarm.toml"
-    for harness in ("grok", "./no-such-program"):
-        spec.write_text(f'[[agents]]\nid = "a"\n[[agents]]\nid = "b"\nharness = "{harness}"\n')
+    for fault in (
+        'harness = "grok"',
+        'harness = "./no-such-program"',
+        'cwd = "/no/such/directory"',
+        "cols = 5000",
+    ):
+        spec.write_text(f'[[agents]]\nid = "a"\n[[agents]]\nid = "b"\n{fault}\n')
         result = daemon.cli("swarm", "launch", str(spec))
-        assert result.returncode != 0 and "`b`" in result.stderr, (harness, result.stderr)
+        assert result.returncode != 0 and "`b`" in result.stderr, (fault, result.stderr)
         started = daemon.json("session", "list")["sessions"]
-        assert started == [], (harness, result.stderr)
+        assert started == [], (fault, result.stderr)
 
 
 def test_swarm_partial_failure_names_what_started(daemon):
@@ -330,7 +335,7 @@ def test_swarm_partial_failure_names_what_started(daemon):
     tool.chmod(0o755)
     spec = daemon.work / "swarm.toml"
     spec.write_text(
-        "[swarm]\nstagger_ms = 2000\n"
+        "[swarm]\nstagger_ms = 3000\n"
         '[[agents]]\nid = "first"\nharness = "/bin/sh"\n'
         f"args = [\"-c\", \"rm -f '{tool}'; exec sleep 300\"]\n"
         f'[[agents]]\nid = "broken"\nharness = "{tool}"\n'
