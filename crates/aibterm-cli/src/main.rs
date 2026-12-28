@@ -2,7 +2,7 @@ mod service;
 
 use aibterm_client::{ssh_tunnel_command, Client, ConnectOpts};
 use aibterm_core::*;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
@@ -502,8 +502,13 @@ async fn main() -> Result<()> {
                             SwarmSpec::from_toml_str(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
                         // Relative to where the command is run, not to the spec file.
                         for agent in &mut spec.agents {
-                            agent.cwd = match agent.cwd.as_deref() {
-                                Some(dir) => Some(from_caller_dir(Path::new(dir))?),
+                            // An empty directory means that none was named, as for the daemon.
+                            let named = agent.cwd.as_deref().filter(|dir| !dir.is_empty());
+                            agent.cwd = match named {
+                                Some(dir) => Some(
+                                    from_caller_dir(Path::new(dir))
+                                        .with_context(|| format!("swarm agent `{}`", agent.id))?,
+                                ),
                                 None if remote => None,
                                 None => Some(from_caller_dir(Path::new("."))?),
                             };

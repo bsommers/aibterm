@@ -153,7 +153,8 @@ impl SwarmSpec {
             }
             if line.starts_with('[') && line.ends_with(']') {
                 return Err(AibError::msg(format!(
-                    "swarm.toml line {line_no}: unsupported section `{line}`"
+                    "swarm.toml line {line_no}: unsupported section (only `[swarm]` and \
+                     `[[agents]]` are read, each on a line of its own)"
                 )));
             }
 

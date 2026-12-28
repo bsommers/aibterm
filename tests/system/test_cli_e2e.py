@@ -327,6 +327,14 @@ def test_swarm_with_an_unusable_agent_starts_nothing(daemon):
         assert started == [], (fault, result.stderr)
 
 
+def test_swarm_agent_with_an_empty_cwd_is_started(daemon):
+    spec = daemon.work / "swarm.toml"
+    spec.write_text('[[agents]]\nid = "a"\ncwd = ""\n')
+    daemon.cli("swarm", "launch", str(spec), check=True)
+    (session,) = daemon.json("session", "list")["sessions"]
+    assert session["agent_meta"]["agent_id"] == "a"
+
+
 def test_swarm_partial_failure_names_what_started(daemon):
     # The second program passes the check before the launch and is gone when its turn
     # comes: the first agent removes it during the pause between the two.
