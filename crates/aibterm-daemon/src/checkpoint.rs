@@ -1,6 +1,7 @@
 use aibterm_core::{
     checkpoints_dir, ensure_private_dir, AgentMeta, AibError, CheckpointGcResult, CheckpointId,
-    CheckpointInfo, GitRef, SessionId,
+    CheckpointInfo, GitRef, SessionId, AUTOMATIC_CHECKPOINT_MAX_AGE_SECS, MAX_CHECKPOINTS,
+    MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_LABEL_BYTES,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
@@ -41,9 +44,37 @@ fn schema_v1() -> u32 {
     1
 }
 
+/// An automatic checkpoint was not written: the store is full.
+#[derive(Debug)]
+pub struct StoreFull;
+
+impl std::fmt::Display for StoreFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the checkpoint store is full")
+    }
+}
+
+impl std::error::Error for StoreFull {}
+
+/// What background retention needs to know about one file, so that it does not
+/// read unchanged files again.
+struct Seen {
+    stamp: (u64, SystemTime),
+    /// Session and creation time of an automatic checkpoint; `None` for a
+    /// file that background retention leaves alone.
+    automatic: Option<(SessionId, String)>,
+}
+
 #[derive(Clone)]
 pub struct CheckpointStore {
     dir: PathBuf,
+    max_record_bytes: usize,
+    max_records: usize,
+    /// Automatic checkpoints kept per session when the store is full.
+    pub automatic_keep: usize,
+    /// Held while counting and writing, so that the count limit holds.
+    write_lock: Arc<Mutex<()>>,
+    seen: Arc<Mutex<HashMap<PathBuf, Seen>>>,
 }
 
 impl CheckpointStore {
@@ -53,7 +84,14 @@ impl CheckpointStore {
 
     pub fn new_in(dir: PathBuf) -> anyhow::Result<Self> {
         ensure_private_dir(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            max_record_bytes: MAX_CHECKPOINT_BYTES,
+            max_records: MAX_CHECKPOINTS,
+            automatic_keep: 0,
+            write_lock: Arc::default(),
+            seen: Arc::default(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -71,6 +109,15 @@ impl CheckpointStore {
         screen_text: String,
         vt_snapshot: Vec<u8>,
     ) -> anyhow::Result<CheckpointInfo> {
+        if label.len() > MAX_CHECKPOINT_LABEL_BYTES {
+            anyhow::bail!(
+                "checkpoint label is {} bytes; the limit is {MAX_CHECKPOINT_LABEL_BYTES}",
+                label.len()
+            );
+        }
+        if label.chars().any(char::is_control) {
+            anyhow::bail!("checkpoint label must not contain control characters");
+        }
         let id = CheckpointId::new();
         let git_ref = capture_git_ref(Path::new(&cwd));
         let info = CheckpointInfo {
@@ -95,8 +142,70 @@ impl CheckpointStore {
             vt_snapshot_b64: base64_encode(&vt_snapshot),
         };
         let path = self.dir.join(format!("{id}.json"));
-        aibterm_core::atomic_write(&path, &serde_json::to_vec_pretty(&rec)?)?;
+        let data = serde_json::to_vec_pretty(&rec)?;
+        if data.len() > self.max_record_bytes {
+            anyhow::bail!(
+                "checkpoint is {} bytes; the limit is {} bytes per checkpoint",
+                data.len(),
+                self.max_record_bytes
+            );
+        }
+
+        let _writing = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut replaces_oldest = false;
+        if self.count()? >= self.max_records {
+            if origin == CheckpointOrigin::Manual {
+                anyhow::bail!(
+                    "the checkpoint store holds its limit of {} checkpoints; remove some with \
+                     `aibterm checkpoint gc --keep N` (the newest N per session stay) or \
+                     `aibterm checkpoint gc --max-age-secs S` (older than S seconds go); \
+                     without these only checkpoints beyond 20 per session are removed",
+                    self.max_records
+                );
+            }
+            self.gc_automatic(self.automatic_keep)?;
+            if self.count()? >= self.max_records {
+                // A session that already has its full share gives up its
+                // oldest one for the new one, so the total does not grow.
+                replaces_oldest =
+                    self.automatic_keep > 0 && self.automatic_of(session_id) >= self.automatic_keep;
+                if !replaces_oldest {
+                    return Err(StoreFull.into());
+                }
+            }
+        }
+        aibterm_core::atomic_write(&path, &data)?;
+        if replaces_oldest {
+            // The new checkpoint is saved; the next pass retries a failure.
+            if let Err(e) = self.gc_automatic(self.automatic_keep) {
+                tracing::warn!("checkpoint retention failed: {e}");
+            }
+        }
         Ok(info)
+    }
+
+    /// Files in the store, counted without reading them.
+    fn count(&self) -> std::io::Result<usize> {
+        let mut n = 0;
+        for entry in fs::read_dir(&self.dir)? {
+            if entry?.path().extension().and_then(|s| s.to_str()) == Some("json") {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Automatic checkpoints of a session, as of the last background retention.
+    fn automatic_of(&self, session_id: SessionId) -> usize {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|s| matches!(&s.automatic, Some((id, _)) if *id == session_id))
+            .count()
     }
 
     pub fn list(&self, session_id: Option<SessionId>) -> anyhow::Result<Vec<CheckpointInfo>> {
@@ -157,7 +266,15 @@ impl CheckpointStore {
 
     /// Background retention applies only to checkpoints the daemon marked automatic.
     pub fn gc_automatic(&self, keep: usize) -> anyhow::Result<CheckpointGcResult> {
-        self.gc_inner(keep, None, true)
+        if keep == 0 {
+            // Keep all: nothing is deleted automatically, by count or by age.
+            return Ok(CheckpointGcResult {
+                kept: self.count()?,
+                removed: 0,
+                corrupt_removed: 0,
+            });
+        }
+        self.gc_inner(keep, Some(AUTOMATIC_CHECKPOINT_MAX_AGE_SECS), true)
     }
 
     /// Explicit GC applies quotas to all supported checkpoints.
@@ -176,15 +293,34 @@ impl CheckpointStore {
         automatic_only: bool,
     ) -> anyhow::Result<CheckpointGcResult> {
         let mut kept = 0usize;
-        let mut by_session: HashMap<SessionId, Vec<(CheckpointInfo, PathBuf)>> = HashMap::new();
+        let mut by_session: HashMap<SessionId, Vec<(String, PathBuf)>> = HashMap::new();
         let mut corrupt_removed = 0usize;
         let now = Utc::now();
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen_now = HashMap::new();
 
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
+            }
+            let stamp = entry
+                .metadata()
+                .ok()
+                .and_then(|m| Some((m.len(), m.modified().ok()?)));
+            if automatic_only {
+                if let Some(hit) = seen.remove(&path).filter(|s| Some(s.stamp) == stamp) {
+                    match &hit.automatic {
+                        Some((sid, created)) => by_session
+                            .entry(*sid)
+                            .or_default()
+                            .push((created.clone(), path.clone())),
+                        None => kept += 1,
+                    }
+                    seen_now.insert(path, hit);
+                    continue;
+                }
             }
             let data = match fs::read(&path) {
                 Ok(bytes) => bytes,
@@ -194,7 +330,16 @@ impl CheckpointStore {
                     continue;
                 }
             };
-            match serde_json::from_slice::<CheckpointRecord>(&data) {
+            let parsed = serde_json::from_slice::<CheckpointRecord>(&data);
+            if let Some(stamp) = stamp.filter(|_| automatic_only) {
+                let automatic = parsed.as_ref().ok().and_then(|rec| {
+                    (rec.schema_version == SUPPORTED_SCHEMA_VERSION
+                        && rec.origin == CheckpointOrigin::Automatic)
+                        .then(|| (rec.info.session_id, rec.info.created_at.clone()))
+                });
+                seen_now.insert(path.clone(), Seen { stamp, automatic });
+            }
+            match parsed {
                 Ok(rec)
                     if rec.schema_version == SUPPORTED_SCHEMA_VERSION
                         && (!automatic_only || rec.origin == CheckpointOrigin::Automatic) =>
@@ -202,7 +347,7 @@ impl CheckpointStore {
                     by_session
                         .entry(rec.info.session_id)
                         .or_default()
-                        .push((rec.info, path));
+                        .push((rec.info.created_at, path));
                 }
                 // A future schema may not even deserialize as CheckpointRecord.
                 // Only explicit GC may remove syntactically broken JSON.
@@ -223,23 +368,22 @@ impl CheckpointStore {
         let mut removed = 0usize;
 
         for (_sid, mut items) in by_session {
-            items.sort_by(|a, b| b.0.created_at.cmp(&a.0.created_at));
-            for (idx, (info, path)) in items.into_iter().enumerate() {
+            items.sort_by(|a, b| b.0.cmp(&a.0));
+            for (idx, (created_at, path)) in items.into_iter().enumerate() {
                 let over_count = max_per_session > 0 && idx >= max_per_session;
                 let too_old = max_age_secs
                     .and_then(|secs| i64::try_from(secs).ok())
                     .and_then(|max_s| {
-                        DateTime::parse_from_rfc3339(&info.created_at)
-                            .ok()
-                            .map(|dt| {
-                                now.signed_duration_since(dt.with_timezone(&Utc))
-                                    .num_seconds()
-                                    > max_s
-                            })
+                        DateTime::parse_from_rfc3339(&created_at).ok().map(|dt| {
+                            now.signed_duration_since(dt.with_timezone(&Utc))
+                                .num_seconds()
+                                > max_s
+                        })
                     })
                     .unwrap_or(false);
                 if over_count || too_old {
                     if fs::remove_file(&path).is_ok() {
+                        seen_now.remove(&path);
                         removed += 1;
                     } else {
                         kept += 1;
@@ -248,6 +392,12 @@ impl CheckpointStore {
                     kept += 1;
                 }
             }
+        }
+
+        // Explicit GC leaves what background retention knows as it is: a
+        // changed or removed file no longer matches its entry.
+        if automatic_only {
+            *seen = seen_now;
         }
 
         Ok(CheckpointGcResult {
@@ -745,7 +895,8 @@ mod tests {
                 )
                 .unwrap();
             let mut rec = store.load(info.id).unwrap();
-            rec.info.created_at = format!("2020-01-0{day}T00:00:00Z");
+            rec.info.created_at =
+                (Utc::now() - chrono::Duration::days(10 - i64::from(day))).to_rfc3339();
             let path = dir.path().join(format!("{}.json", info.id));
             fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
             path
@@ -1004,5 +1155,173 @@ mod tests {
         fs::write(&over, "x".repeat(GIT_SMALL_FILE_MAX as usize + 1)).unwrap();
         assert!(read_small_file(&over).is_none());
         assert!(read_small_file(dir.path()).is_none(), "a directory");
+    }
+
+    fn add(
+        store: &CheckpointStore,
+        origin: CheckpointOrigin,
+        session_id: SessionId,
+        label: &str,
+        vt: Vec<u8>,
+    ) -> anyhow::Result<CheckpointInfo> {
+        store.create(
+            origin,
+            session_id,
+            label.into(),
+            AgentMeta::default(),
+            "/".into(),
+            vec![],
+            vec![],
+            80,
+            24,
+            String::new(),
+            vt,
+        )
+    }
+
+    fn temp_store() -> (tempfile::TempDir, CheckpointStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new_in(dir.path().to_path_buf()).unwrap();
+        (dir, store)
+    }
+
+    fn files(dir: &tempfile::TempDir) -> usize {
+        fs::read_dir(dir.path()).unwrap().count()
+    }
+
+    fn age(store: &CheckpointStore, id: CheckpointId, days: i64) {
+        let mut rec = store.load(id).unwrap();
+        rec.info.created_at = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let path = store.dir.join(format!("{id}.json"));
+        fs::write(path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn labels_are_bounded_and_have_no_control_characters() {
+        let (dir, store) = temp_store();
+        let sid = SessionId::new();
+        for bad in [
+            "x".repeat(MAX_CHECKPOINT_LABEL_BYTES + 1),
+            "\u{e9}".repeat(MAX_CHECKPOINT_LABEL_BYTES / 2 + 1),
+            "a\nb".into(),
+            "a\u{1b}[2J".into(),
+        ] {
+            let e = add(&store, CheckpointOrigin::Manual, sid, &bad, vec![]).unwrap_err();
+            assert!(e.to_string().contains("label"), "{e}");
+        }
+        assert_eq!(files(&dir), 0);
+        let longest = "x".repeat(MAX_CHECKPOINT_LABEL_BYTES);
+        add(&store, CheckpointOrigin::Manual, sid, &longest, vec![]).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_record_leaves_nothing_on_disk() {
+        let (dir, mut store) = temp_store();
+        store.max_record_bytes = 4096;
+        let e = add(
+            &store,
+            CheckpointOrigin::Manual,
+            SessionId::new(),
+            "big",
+            vec![0; 4096],
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("limit is 4096"), "{e}");
+        assert_eq!(files(&dir), 0);
+    }
+
+    #[test]
+    fn a_new_store_refuses_records_over_the_published_size() {
+        let (dir, store) = temp_store();
+        // Base64 makes this just longer than the limit.
+        let vt = vec![0; MAX_CHECKPOINT_BYTES / 4 * 3];
+        let e = add(
+            &store,
+            CheckpointOrigin::Manual,
+            SessionId::new(),
+            "big",
+            vt,
+        )
+        .unwrap_err();
+        let limit = format!("limit is {MAX_CHECKPOINT_BYTES}");
+        assert!(e.to_string().contains(&limit), "{e}");
+        assert_eq!(files(&dir), 0);
+    }
+
+    #[test]
+    fn a_full_store_refuses_manual_and_skips_automatic_checkpoints() {
+        let (dir, mut store) = temp_store();
+        store.max_records = 3;
+        store.automatic_keep = 2;
+        let sid = SessionId::new();
+        for label in ["a", "b"] {
+            add(&store, CheckpointOrigin::Manual, sid, label, vec![]).unwrap();
+        }
+        // A file that cannot be decoded takes a place too: nothing is read.
+        fs::write(dir.path().join("junk.json"), b"{").unwrap();
+
+        let e = add(&store, CheckpointOrigin::Manual, sid, "c", vec![]).unwrap_err();
+        for hint in ["checkpoint gc --keep N", "--max-age-secs S"] {
+            assert!(e.to_string().contains(hint), "{e}");
+        }
+        let e = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap_err();
+        assert!(e.is::<StoreFull>(), "{e}");
+        assert_eq!(files(&dir), 3);
+    }
+
+    #[test]
+    fn a_full_store_runs_retention_before_it_skips() {
+        let (dir, mut store) = temp_store();
+        store.max_records = 3;
+        store.automatic_keep = 2;
+        let (sid, other) = (SessionId::new(), SessionId::new());
+        let manual = add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).unwrap();
+        let old = add(&store, CheckpointOrigin::Automatic, other, "auto", vec![]).unwrap();
+        let first = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
+        age(&store, old.id, 31);
+
+        // The expired one makes room.
+        let second = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
+        assert!(store.load(old.id).is_err());
+        // The session has its two: the newest replaces the oldest.
+        let third = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
+        assert!(store.load(first.id).is_err());
+        for id in [manual.id, second.id, third.id] {
+            store.load(id).unwrap();
+        }
+        assert_eq!(files(&dir), 3);
+    }
+
+    #[test]
+    fn background_retention_expires_only_old_automatic_checkpoints() {
+        let (_dir, store) = temp_store();
+        let sid = SessionId::new();
+        let old = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
+        let young = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
+        let manual = add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).unwrap();
+        age(&store, young.id, 29);
+        age(&store, manual.id, 400);
+        assert_eq!(store.gc_automatic(10).unwrap().removed, 0);
+        // Changed since the last pass: it has to be read again.
+        age(&store, old.id, 31);
+        assert_eq!(store.gc_automatic(10).unwrap().removed, 1);
+        assert!(store.load(old.id).is_err());
+        store.load(young.id).unwrap();
+        store.load(manual.id).unwrap();
+    }
+
+    #[test]
+    fn keep_zero_removes_no_automatic_checkpoint() {
+        let (dir, mut store) = temp_store();
+        store.max_records = 2;
+        let sid = SessionId::new();
+        for _ in 0..2 {
+            let cp = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
+            age(&store, cp.id, 400);
+        }
+        assert_eq!(store.gc_automatic(0).unwrap().removed, 0);
+        let e = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap_err();
+        assert!(e.is::<StoreFull>(), "{e}");
+        assert_eq!(files(&dir), 2);
     }
 }
