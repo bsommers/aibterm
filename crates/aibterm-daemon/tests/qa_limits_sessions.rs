@@ -1,4 +1,4 @@
-//! Limits on live sessions and on the checkpoint store.
+//! Limits on sessions and on the checkpoint store.
 
 mod qa_common;
 
@@ -65,22 +65,33 @@ async fn every_way_to_add_a_session_is_limited() {
 }
 
 #[tokio::test]
-async fn an_ended_program_and_a_failed_start_free_their_place() {
-    let d = Daemon::start_with(&[(MAX, "1")]);
+async fn an_ended_session_keeps_its_place_until_it_is_killed() {
+    let d = Daemon::start_with(&[(MAX, "2")]);
     let mut c = d.client().await;
+    // A failed start takes no place.
     let r = call(&mut c, create_cmd("/no/such/shell", 80, 24)).await;
     assert!(is_error(&r), "{r:?}");
-    let id = shell(&mut c).await;
-    write(&mut c, id, "exit\n").await;
+    let quits = script(d.path(), "quits", "exit 0");
+    let ended = match call(&mut c, create_cmd(&quits, 80, 24)).await {
+        CommandResult::Session(s) => s.id,
+        other => panic!("create: {other:?}"),
+    };
     let deadline = Instant::now() + LIMIT;
-    loop {
-        let r = call(&mut c, create_cmd("/bin/sh", 80, 24)).await;
-        if matches!(r, CommandResult::Session(_)) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{r:?}");
+    while sessions(&mut c).await.iter().any(|s| s.alive) {
+        assert!(Instant::now() < deadline, "the program did not end");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    shell(&mut c).await;
+    let r = call(&mut c, create_cmd("/bin/sh", 80, 24)).await;
+    refused(&r);
+    assert!(
+        matches!(&r, CommandResult::Error { message, .. }
+            if message.contains("2 held, 1 of them ended")
+                && message.contains("aibterm session kill <id>")),
+        "{r:?}"
+    );
+    call(&mut c, Command::SessionKill { id: ended }).await;
+    shell(&mut c).await;
 }
 
 #[tokio::test]
@@ -168,6 +179,28 @@ fn stored(d: &Daemon) -> usize {
         .count()
 }
 
+async fn wait_full_warning(d: &Daemon) {
+    let log = d.path().join("aibtermd.log");
+    let deadline = Instant::now() + LIMIT;
+    while !std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("checkpoint store is full")
+    {
+        assert!(Instant::now() < deadline, "no warning");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn old_automatic_record() -> String {
+    format!(
+        r#"{{"origin":"automatic","schema_version":1,"info":{{"id":"{}","session_id":"{}",
+        "label":"auto","created_at":"2020-01-01T00:00:00Z","agent_meta":{{}},"git_ref":null}},
+        "cwd":"/","argv":[],"env":[],"cols":80,"rows":24,"screen_text":"","vt_snapshot_b64":""}}"#,
+        CheckpointId::new(),
+        SessionId::new()
+    )
+}
+
 #[tokio::test]
 async fn a_full_checkpoint_store_refuses_and_warns() {
     let d = Daemon::start_in(
@@ -187,33 +220,19 @@ async fn a_full_checkpoint_store_refuses_and_warns() {
     .await;
     assert!(
         matches!(&r, CommandResult::Error { message, .. }
-            if message.contains("500") && message.contains("aibterm checkpoint gc")),
+            if message.contains("500") && message.contains("checkpoint gc --keep N")
+                && message.contains("--max-age-secs S")),
         "{r:?}"
     );
     write(&mut c, session_id, "echo changed\n").await;
-    let log = d.path().join("aibtermd.log");
-    let deadline = Instant::now() + LIMIT;
-    while !std::fs::read_to_string(&log)
-        .unwrap_or_default()
-        .contains("checkpoint store is full")
-    {
-        assert!(Instant::now() < deadline, "no warning");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_full_warning(&d).await;
     assert_eq!(stored(&d), MAX_CHECKPOINTS);
 }
 
 #[tokio::test]
 async fn an_idle_daemon_expires_old_automatic_checkpoints() {
-    let record = format!(
-        r#"{{"origin":"automatic","schema_version":1,"info":{{"id":"{}","session_id":"{}",
-        "label":"auto","created_at":"2020-01-01T00:00:00Z","agent_meta":{{}},"git_ref":null}},
-        "cwd":"/","argv":[],"env":[],"cols":80,"rows":24,"screen_text":"","vt_snapshot_b64":""}}"#,
-        CheckpointId::new(),
-        SessionId::new()
-    );
     let d = Daemon::start_in(
-        seeded_store(1, &record),
+        seeded_store(1, &old_automatic_record()),
         &[("AIBTERM_AUTOCHECKPOINT_SECS", "1")],
     );
     let deadline = Instant::now() + LIMIT;
@@ -221,4 +240,21 @@ async fn an_idle_daemon_expires_old_automatic_checkpoints() {
         assert!(Instant::now() < deadline, "not expired");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn keep_zero_expires_nothing_even_when_the_store_is_full() {
+    let d = Daemon::start_in(
+        seeded_store(MAX_CHECKPOINTS, &old_automatic_record()),
+        &[
+            ("AIBTERM_AUTOCHECKPOINT_SECS", "1"),
+            ("AIBTERM_AUTOCHECKPOINT_KEEP", "0"),
+            ("RUST_LOG", "warn"),
+        ],
+    );
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    write(&mut c, id, "echo changed\n").await;
+    wait_full_warning(&d).await;
+    assert_eq!(stored(&d), MAX_CHECKPOINTS);
 }

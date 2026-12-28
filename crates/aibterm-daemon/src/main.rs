@@ -64,7 +64,8 @@ struct Args {
     #[arg(long, default_value_t = 300, env = "AIBTERM_AUTOCHECKPOINT_SECS")]
     autocheckpoint_secs: u64,
 
-    /// Number of checkpoints retained per session by autocheckpoint GC
+    /// Automatic checkpoints kept per session; those older than 30 days are also
+    /// removed. 0 keeps all of them
     #[arg(long, default_value_t = 20, env = "AIBTERM_AUTOCHECKPOINT_KEEP")]
     autocheckpoint_keep: usize,
 

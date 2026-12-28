@@ -11,7 +11,7 @@ pub const MAX_RESPONSE_LINE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SCREENS_READ: usize = 256;
 /// Largest terminal width or height, in cells, that the daemon accepts.
 pub const MAX_TERM_CELLS: u16 = 1000;
-/// Live sessions the daemon accepts unless `AIBTERM_MAX_SESSIONS` says otherwise.
+/// Sessions, running or ended, the daemon holds before it refuses new ones, unless `AIBTERM_MAX_SESSIONS` says otherwise.
 pub const MAX_SESSIONS: usize = 128;
 /// Longest checkpoint label, in bytes.
 pub const MAX_CHECKPOINT_LABEL_BYTES: usize = 256;

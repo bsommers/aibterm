@@ -116,12 +116,16 @@ impl DaemonState {
     /// pass the limit together. Drop the slots once the sessions are inserted
     /// (under the same lock) or the start has failed.
     fn reserve_sessions(&self, n: usize) -> AibResult<Slots> {
-        let used = self.sessions.values().filter(|s| occupies_slot(s)).count()
-            + self.pending_sessions.load(Ordering::SeqCst);
+        // An ended session stays in memory until it is killed, so it counts.
+        let held = self.sessions.len();
+        let starting = self.pending_sessions.load(Ordering::SeqCst);
+        let used = held + starting;
         if used.saturating_add(n) > self.max_sessions {
+            let ended = self.sessions.values().filter(|s| !s.is_alive()).count();
             return Err(AibError::msg(format!(
-                "session limit reached: at most {} live sessions ({used} in use, {n} more \
-                 requested); stop a session, or set AIBTERM_MAX_SESSIONS and restart the daemon",
+                "session limit reached: at most {} sessions ({held} held, {ended} of them ended, \
+                 {starting} starting, {n} more requested); free a place with \
+                 `aibterm session kill <id>`, or set AIBTERM_MAX_SESSIONS and restart the daemon",
                 self.max_sessions
             )));
         }
@@ -173,21 +177,6 @@ impl DaemonState {
         }
         Err(AibError::AuthFailed)
     }
-}
-
-/// A running program, or one the supervisor is going to start again.
-fn occupies_slot(s: &Session) -> bool {
-    s.is_alive()
-        || (!matches!(
-            s.agent_meta.status,
-            AgentStatus::CrashLoop | AgentStatus::Paused
-        ) && match s.agent_meta.restart_policy {
-            AgentRestartPolicy::Never => false,
-            AgentRestartPolicy::Always => true,
-            AgentRestartPolicy::OnFailure => {
-                !s.ended().and_then(|e| e.exit).is_some_and(|x| x.success)
-            }
-        })
 }
 
 /// Places held under the session limit for programs that are being started.

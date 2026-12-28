@@ -160,7 +160,9 @@ impl CheckpointStore {
             if origin == CheckpointOrigin::Manual {
                 anyhow::bail!(
                     "the checkpoint store holds its limit of {} checkpoints; remove some with \
-                     `aibterm checkpoint gc` (see --keep and --max-age-secs)",
+                     `aibterm checkpoint gc --keep N` (the newest N per session stay) or \
+                     `aibterm checkpoint gc --max-age-secs S` (older than S seconds go); \
+                     without these only checkpoints beyond 20 per session are removed",
                     self.max_records
                 );
             }
@@ -264,6 +266,14 @@ impl CheckpointStore {
 
     /// Background retention applies only to checkpoints the daemon marked automatic.
     pub fn gc_automatic(&self, keep: usize) -> anyhow::Result<CheckpointGcResult> {
+        if keep == 0 {
+            // Keep all: nothing is deleted automatically, by count or by age.
+            return Ok(CheckpointGcResult {
+                kept: self.count()?,
+                removed: 0,
+                corrupt_removed: 0,
+            });
+        }
         self.gc_inner(keep, Some(AUTOMATIC_CHECKPOINT_MAX_AGE_SECS), true)
     }
 
@@ -1251,7 +1261,9 @@ mod tests {
         fs::write(dir.path().join("junk.json"), b"{").unwrap();
 
         let e = add(&store, CheckpointOrigin::Manual, sid, "c", vec![]).unwrap_err();
-        assert!(e.to_string().contains("aibterm checkpoint gc"), "{e}");
+        for hint in ["checkpoint gc --keep N", "--max-age-secs S"] {
+            assert!(e.to_string().contains(hint), "{e}");
+        }
         let e = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap_err();
         assert!(e.is::<StoreFull>(), "{e}");
         assert_eq!(files(&dir), 3);
@@ -1289,12 +1301,27 @@ mod tests {
         let manual = add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).unwrap();
         age(&store, young.id, 29);
         age(&store, manual.id, 400);
-        assert_eq!(store.gc_automatic(0).unwrap().removed, 0);
+        assert_eq!(store.gc_automatic(10).unwrap().removed, 0);
         // Changed since the last pass: it has to be read again.
         age(&store, old.id, 31);
-        assert_eq!(store.gc_automatic(0).unwrap().removed, 1);
+        assert_eq!(store.gc_automatic(10).unwrap().removed, 1);
         assert!(store.load(old.id).is_err());
         store.load(young.id).unwrap();
         store.load(manual.id).unwrap();
+    }
+
+    #[test]
+    fn keep_zero_removes_no_automatic_checkpoint() {
+        let (dir, mut store) = temp_store();
+        store.max_records = 2;
+        let sid = SessionId::new();
+        for _ in 0..2 {
+            let cp = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
+            age(&store, cp.id, 400);
+        }
+        assert_eq!(store.gc_automatic(0).unwrap().removed, 0);
+        let e = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap_err();
+        assert!(e.is::<StoreFull>(), "{e}");
+        assert_eq!(files(&dir), 2);
     }
 }
