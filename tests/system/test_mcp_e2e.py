@@ -16,7 +16,7 @@ TOOLS = {
     "session_kill", "layout_get", "layout_auto", "layout_save", "layout_load",
     "checkpoint_create", "checkpoint_list", "checkpoint_restore",
     "checkpoint_gc", "mailbox_send", "mailbox_recv", "mailbox_ack",
-    "mailbox_nack", "mailbox_dead_letters", "mailbox_dead_letter_replay",
+    "mailbox_nack", "mailbox_dead_letters", "mailbox_dead_letter_replay", "mailbox_dead_letter_purge",
     "agent_list", "swarm_launch",
     "harness_spawn", "harness_signal", "harness_list",
 }  # fmt: skip
@@ -35,7 +35,7 @@ def test_handshake_and_tool_catalogue(mcp_factory, sandbox):
     assert info["serverInfo"]["name"] == "aibterm" and "tools" in info["capabilities"]
     assert client.request("ping")["result"] == {}
     tools = client.request("tools/list")["result"]["tools"]
-    assert sorted(t["name"] for t in tools) == sorted(TOOLS) and len(tools) == 27
+    assert sorted(t["name"] for t in tools) == sorted(TOOLS) and len(tools) == 28
     types = {"string", "integer", "boolean", "object", "array", "number"}
     for tool in tools:
         schema = tool["inputSchema"]
@@ -81,6 +81,7 @@ def test_every_tool_with_valid_arguments(mcp, daemon):
     assert [m["id"] for m in dead] == [leased["id"]]
     ok("mailbox_dead_letter_replay", {"id": leased["id"], "dry_run": True})
     assert len(ok("mailbox_dead_letters", {"agent": "a"})["messages"]) == 1
+    assert ok("mailbox_dead_letter_purge", {"agent": "a"})["removed"] == 1
     ok("mailbox_send", {"to": "a", "subject": "s2", "body": "b"})
     leased = ok("mailbox_recv", {"agent": "a", "lease_ms": 30000})
     ok("mailbox_ack", {"id": leased["id"], "lease_token": leased["lease_token"]})

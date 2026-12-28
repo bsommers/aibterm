@@ -46,7 +46,8 @@ Arguments are checked against the tool's `inputSchema` before the daemon is cont
 | `mailbox_recv` | — | `agent`, `lease_ms`, `wait_ms` |
 | `mailbox_ack` | `id` | `lease_token` |
 | `mailbox_nack` | `id` | `lease_token`, `requeue` |
-| `mailbox_dead_letters` | — | `agent` |
+| `mailbox_dead_letters` | — | `after`, `agent`, `limit` |
+| `mailbox_dead_letter_purge` | — | `agent` |
 | `mailbox_dead_letter_replay` | `id` | `dry_run` |
 | `agent_list` | — | `group` |
 | `swarm_launch` | — | `spec`, `toml` |
@@ -70,9 +71,9 @@ The response echoes `id` and includes `v` and `result`. The `result.ok` discrimi
 
 | Scope | Allowed operations |
 |---|---|
-| `readonly` | Hello, help, status, health, session and screen reads, current layout, checkpoint, harness, agent and dead-letter listings, dead-letter replay preview (`dry_run: true`) |
-| `agent` | Read operations plus session creation, attachment, input, resizing and scrolling, checkpoint creation, mailbox operations (except live dead-letter replay), metadata updates and UI requests |
-| `admin` | All commands, including shutdown, session kill, restore, garbage collection, live dead-letter replay and swarm launch |
+| `readonly` | Hello, help, status, health, session and screen reads, current layout, checkpoint, harness and agent listings |
+| `agent` | Read operations plus session creation, attachment, input, resizing and scrolling, checkpoint creation, mailbox operations including dead-letter listing and replay preview (not live replay or purge), metadata updates and UI requests |
+| `admin` | All commands, including shutdown, session kill, restore, garbage collection, live dead-letter replay, dead-letter purge and swarm launch |
 
 See [the permission match](../crates/aibterm-daemon/src/server.rs). Scopes limit which commands a token may send. They protect against mistakes by a well-meaning caller. They are not a security boundary against a hostile one:
 

@@ -45,8 +45,6 @@ impl AuthScope {
                     | Command::CheckpointList { .. }
                     | Command::HarnessList
                     | Command::AgentList { .. }
-                    | Command::MailboxDeadLetters { .. }
-                    | Command::MailboxDeadLetterReplay { dry_run: true, .. }
             ),
             Self::Agent => {
                 Self::Readonly.allows(cmd)
@@ -67,6 +65,8 @@ impl AuthScope {
                             | Command::MailboxRecv { .. }
                             | Command::MailboxAck { .. }
                             | Command::MailboxNack { .. }
+                            | Command::MailboxDeadLetters { .. }
+                            | Command::MailboxDeadLetterReplay { dry_run: true, .. }
                             | Command::AgentMetaUpdate { .. }
                             | Command::Ui { .. }
                     )
@@ -515,7 +515,7 @@ mod tests {
         }));
         assert!(!AuthScope::Readonly.allows(&Command::DaemonShutdown));
         assert!(
-            AuthScope::Readonly.allows(&Command::MailboxDeadLetterReplay {
+            !AuthScope::Readonly.allows(&Command::MailboxDeadLetterReplay {
                 id: "dl-1".into(),
                 dry_run: true,
             })

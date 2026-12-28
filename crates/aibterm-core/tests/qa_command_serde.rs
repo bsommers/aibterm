@@ -161,7 +161,12 @@ fn all_commands() -> Vec<Command> {
             lease_token: Some("t".into()),
             requeue: false,
         },
-        Command::MailboxDeadLetters { agent: None },
+        Command::MailboxDeadLetters {
+            agent: None,
+            limit: Some(1),
+            after: Some("1:2:x".into()),
+        },
+        Command::MailboxDeadLetterPurge { agent: None },
         Command::AgentList {
             group: Some("g".into()),
         },
@@ -241,6 +246,7 @@ fn all_results() -> Vec<CommandResult> {
         dead_letter_reason: Some("ttl".into()),
         replayed_from: Some("old".into()),
         replayed_to: Some("new".into()),
+        dead_lettered_at: None,
     };
     vec![
         CommandResult::Empty,
@@ -338,7 +344,9 @@ fn all_results() -> Vec<CommandResult> {
         CommandResult::Mail(mail.clone()),
         CommandResult::MailList {
             messages: vec![mail],
+            next_cursor: Some("1:2:x".into()),
         },
+        CommandResult::MailPurged { removed: 1 },
         CommandResult::MailEmpty,
         CommandResult::HarnessList {
             harnesses: vec![HarnessListEntry {
@@ -375,7 +383,7 @@ fn every_command_variant_roundtrips_as_a_single_line() {
         tags.insert(v["cmd"].as_str().unwrap().to_string());
     }
     // Bump together with all_commands() when a variant is added.
-    assert_eq!(tags.len(), 40, "{tags:?}");
+    assert_eq!(tags.len(), 41, "{tags:?}");
 }
 
 #[test]
@@ -388,7 +396,7 @@ fn every_result_variant_roundtrips() {
         let v = serde_json::to_value(&result).unwrap();
         tags.insert(v["ok"].as_str().unwrap().to_string());
     }
-    assert_eq!(tags.len(), 21, "{tags:?}");
+    assert_eq!(tags.len(), 22, "{tags:?}");
 }
 
 #[test]

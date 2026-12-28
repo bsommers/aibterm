@@ -467,15 +467,14 @@ async fn scoped_tokens_enforce_replay_preview_vs_live() {
         .await
         .unwrap();
 
-    // Readonly allows dry_run preview and rejects live replay.
+    // Readonly rejects both the dry_run preview and live replay.
     let ro_preview = ro
         .call(Command::MailboxDeadLetterReplay {
             id: sent.id.clone(),
             dry_run: true,
         })
-        .await
-        .unwrap();
-    assert!(matches!(ro_preview, CommandResult::MailReplay(r) if r.dry_run));
+        .await;
+    assert!(ro_preview.is_err() || matches!(ro_preview, Ok(CommandResult::Error { .. })));
 
     let ro_live = ro
         .call(Command::MailboxDeadLetterReplay {

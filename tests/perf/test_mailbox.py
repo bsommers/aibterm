@@ -40,7 +40,7 @@ def _prefill(box, agent: str, count: int, **extra) -> None:
             "from": None,
             "subject": "s",
             "body": "b" * 200,
-            "created_at": f"2026-01-01T00:00:00.{i:06d}+00:00",
+            "created_at": f"{time.strftime('%Y-%m-%d', time.gmtime())}T00:00:00.{i:06d}+00:00",
             "delivery_count": 0,
             "max_deliveries": 3,
             **extra,

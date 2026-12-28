@@ -593,6 +593,9 @@ pub struct MailEnvelope {
     pub replayed_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replayed_to: Option<String>,
+    /// When the message became a dead letter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_lettered_at: Option<String>,
 }
 
 /// Read-only mailbox queue counts and persistence health.
@@ -843,6 +846,17 @@ pub enum Command {
     MailboxDeadLetters {
         #[serde(default)]
         agent: Option<AgentAddr>,
+        /// Page size (default 100, at most 500).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        /// `next_cursor` of the previous page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+    },
+    /// Delete the dead letters of one recipient, or all of them.
+    MailboxDeadLetterPurge {
+        #[serde(default)]
+        agent: Option<AgentAddr>,
     },
     MailboxDeadLetterReplay {
         id: String,
@@ -935,6 +949,12 @@ pub enum CommandResult {
     Mail(MailEnvelope),
     MailList {
         messages: Vec<MailEnvelope>,
+        /// Present when more dead letters follow this page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+    },
+    MailPurged {
+        removed: u64,
     },
     MailReplay(MailReplayResult),
     MailEmpty,
@@ -1077,7 +1097,10 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&gc).unwrap()).unwrap();
         assert_eq!(gc_back, gc);
 
-        let list = CommandResult::MailList { messages: vec![] };
+        let list = CommandResult::MailList {
+            messages: vec![],
+            next_cursor: None,
+        };
         let list_back: CommandResult =
             serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
         assert_eq!(list_back, list);

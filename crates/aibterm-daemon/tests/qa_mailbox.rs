@@ -25,11 +25,13 @@ async fn dead(c: &mut Client, agent: Option<&str>) -> Vec<MailEnvelope> {
         c,
         Command::MailboxDeadLetters {
             agent: agent.map(to),
+            limit: None,
+            after: None,
         },
     )
     .await
     {
-        CommandResult::MailList { messages } => messages,
+        CommandResult::MailList { messages, .. } => messages,
         other => panic!("{other:?}"),
     }
 }
@@ -495,4 +497,115 @@ async fn racing_nack_and_receive_leave_disk_matching_memory() {
     for e in &held {
         assert_eq!(ack(&mut c, e).await, CommandResult::Empty, "missing {e:?}");
     }
+}
+
+async fn page(
+    c: &mut Client,
+    limit: Option<u32>,
+    after: Option<String>,
+) -> (Vec<String>, Option<String>) {
+    let cmd = Command::MailboxDeadLetters {
+        agent: None,
+        limit,
+        after,
+    };
+    match call(c, cmd).await {
+        CommandResult::MailList {
+            messages,
+            next_cursor,
+        } => (messages.into_iter().map(|e| e.id).collect(), next_cursor),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 66 bodies of 512 KiB are more than one reply line may carry.
+#[tokio::test]
+async fn large_dead_letter_queue_is_still_listable() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let body = "b".repeat(MAIL_MAX_BODY_BYTES);
+    let mut sent = Vec::new();
+    for _ in 0..66 {
+        let mut m = msg("big", &body);
+        m.ttl_secs = Some(0);
+        sent.push(send_msg(&mut c, "a", m).await.id);
+    }
+    let (mut got, mut next) = page(&mut c, None, None).await;
+    assert!(
+        next.is_some(),
+        "one page cannot hold {} letters",
+        sent.len()
+    );
+    while let Some(cursor) = next {
+        let (more, after) = page(&mut c, Some(500), Some(cursor)).await;
+        assert!(!more.is_empty());
+        got.extend(more);
+        next = after;
+    }
+    assert_eq!(got, sent);
+}
+
+#[tokio::test]
+async fn sends_over_a_size_limit_are_refused_and_store_nothing() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let long = "x".repeat(MAIL_MAX_BODY_BYTES + 1);
+    for (name, m, limit) in [
+        ("a", msg("s", &long), "524288"),
+        ("a", msg(&long[..MAIL_MAX_SUBJECT_BYTES + 1], "b"), "1024"),
+        ("a\tb", msg("s", "b"), "control characters"),
+    ] {
+        let r = call(
+            &mut c,
+            Command::MailboxSend {
+                to: to(name),
+                msg: m,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&r, CommandResult::Error { message } if message.contains(limit)),
+            "{r:?}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(d.path().join("mail")).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn a_leased_message_is_not_settled_without_its_token() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    send(&mut c, "a", "one").await;
+    let e = recv(&mut c, "a", Some(60_000)).await.unwrap();
+    let mut anonymous = e.clone();
+    anonymous.lease_token = None;
+    assert!(is_error(&ack(&mut c, &anonymous).await));
+    assert!(is_error(&nack(&mut c, &anonymous, false).await));
+    assert_eq!(ack(&mut c, &e).await, CommandResult::Empty);
+}
+
+#[tokio::test]
+async fn dead_letters_are_paged_and_purged() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let mut sent = Vec::new();
+    for name in ["a", "b", "b"] {
+        let mut m = msg("s", "b");
+        m.ttl_secs = Some(0);
+        sent.push(send_msg(&mut c, name, m).await.id);
+    }
+    let (first, next) = page(&mut c, Some(2), None).await;
+    assert_eq!(first, sent[..2]);
+    let (rest, end) = page(&mut c, Some(2), next).await;
+    assert_eq!((rest.as_slice(), end), (&sent[2..], None));
+    for (agent, removed) in [(Some("b"), 2), (None, 1), (None, 0)] {
+        let cmd = Command::MailboxDeadLetterPurge {
+            agent: agent.map(to),
+        };
+        assert_eq!(
+            call(&mut c, cmd).await,
+            CommandResult::MailPurged { removed }
+        );
+    }
+    assert!(dead(&mut c, None).await.is_empty());
 }

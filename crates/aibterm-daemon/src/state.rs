@@ -522,6 +522,36 @@ pub struct Unconfirmed {
     delete: MailDiskOp,
 }
 
+/// Apply mailbox disk ops off the state lock. The caller holds
+/// `mailbox_io_lock`.
+async fn apply_mail_ops(
+    state: &Arc<Mutex<DaemonState>>,
+    ops: Vec<MailDiskOp>,
+) -> Result<(), AibError> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let (mail_dir, dl_dir) = {
+        let st = state.lock().await;
+        (
+            st.mailbox.dir().to_path_buf(),
+            st.mailbox.dead_letter_dir().to_path_buf(),
+        )
+    };
+    let res = run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops)).await;
+    if res.is_err() {
+        state.lock().await.mailbox.record_persistence_failure();
+    }
+    res
+}
+
+/// Move expired mail out of the queues before acting on them. The caller holds
+/// `mailbox_io_lock`.
+async fn reclaim_mail(state: &Arc<Mutex<DaemonState>>) -> Result<(), AibError> {
+    let ops = state.lock().await.mailbox.reclaim_expired();
+    apply_mail_ops(state, ops).await
+}
+
 /// Receive for `agent`, waiting up to `wait_ms`. When `gone` resolves the wait
 /// ends and nothing is taken. `gone` is only raced against the wait, never
 /// against disk work, so disk operations cannot be abandoned half way.
@@ -1450,15 +1480,14 @@ async fn dispatch_inner(
             CommandResult::Session(info)
         }
         Command::MailboxSend { to, msg } => {
-            if to.0.trim().is_empty() {
-                return Err(AibError::msg("mail recipient must not be empty"));
-            }
+            let env = Mailbox::make_envelope(to, msg)?;
             let (mail_io, dir) = {
                 let st = state.lock().await;
                 (st.mailbox_io_lock.clone(), st.mailbox.dir().to_path_buf())
             };
             let _io_guard = mail_io.lock().await;
-            let env = Mailbox::make_envelope(to, msg)?;
+            reclaim_mail(state).await?;
+            state.lock().await.mailbox.check_capacity(&env)?;
             let env_fs = env.clone();
             if let Err(e) = run_blocking(move || {
                 Mailbox::persist_envelope(&dir, &env_fs).map_err(|e| AibError::msg(e.to_string()))
@@ -1517,13 +1546,18 @@ async fn dispatch_inner(
                     st.mailbox_notify.clone(),
                 )
             };
+            let committed = op.clone();
             if let Err(e) =
                 run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])).await
             {
                 state.lock().await.mailbox.record_persistence_failure();
                 return Err(e);
             }
-            let requeued = state.lock().await.mailbox.commit_nack(&id, requeue);
+            let (requeued, prune) = state.lock().await.mailbox.commit_nack(committed);
+            // The nack itself stands; say so if pruning old letters failed.
+            if let Err(e) = apply_mail_ops(state, prune).await {
+                return Err(AibError::msg(format!("dead-lettered, but {e}")));
+            }
             drop(_io_guard);
             if requeued {
                 notify.notify_waiters();
@@ -1536,28 +1570,35 @@ async fn dispatch_inner(
                 },
             }
         }
-        Command::MailboxDeadLetters { agent } => {
+        Command::MailboxDeadLetters {
+            agent,
+            limit,
+            after,
+        } => {
             let mail_io = state.lock().await.mailbox_io_lock.clone();
             let _io_guard = mail_io.lock().await;
-            let (messages, ops, mail_dir, dl_dir) = {
-                let mut st = state.lock().await;
-                let (messages, ops) = st.mailbox.dead_letters(agent.as_ref());
-                (
-                    messages,
-                    ops,
-                    st.mailbox.dir().to_path_buf(),
-                    st.mailbox.dead_letter_dir().to_path_buf(),
-                )
-            };
-            if !ops.is_empty() {
-                if let Err(e) =
-                    run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops)).await
-                {
-                    state.lock().await.mailbox.record_persistence_failure();
-                    return Err(e);
-                }
+            let (messages, next_cursor, ops) =
+                state
+                    .lock()
+                    .await
+                    .mailbox
+                    .dead_letters(agent.as_ref(), limit, after.as_deref())?;
+            apply_mail_ops(state, ops).await?;
+            CommandResult::MailList {
+                messages,
+                next_cursor,
             }
-            CommandResult::MailList { messages }
+        }
+        Command::MailboxDeadLetterPurge { agent } => {
+            let mail_io = state.lock().await.mailbox_io_lock.clone();
+            let _io_guard = mail_io.lock().await;
+            reclaim_mail(state).await?;
+            let (ids, ops) = state.lock().await.mailbox.prepare_purge(agent.as_ref())?;
+            apply_mail_ops(state, ops).await?;
+            state.lock().await.mailbox.commit_purge(&ids);
+            CommandResult::MailPurged {
+                removed: ids.len() as u64,
+            }
         }
         Command::MailboxDeadLetterReplay { id, dry_run } => {
             let mail_io = state.lock().await.mailbox_io_lock.clone();
@@ -1566,6 +1607,7 @@ async fn dispatch_inner(
                 let preview = state.lock().await.mailbox.preview_dead_letter_replay(&id)?;
                 return Ok(CommandResult::MailReplay(preview));
             }
+            reclaim_mail(state).await?;
             let (prepared, mail_dir, dl_dir, replayed_dir, notify) = {
                 let st = state.lock().await;
                 let prepared = st.mailbox.prepare_dead_letter_replay(&id)?;
@@ -1633,17 +1675,18 @@ async fn dispatch_inner(
             })
             .await;
 
-            {
+            let prune = {
                 let mut st = state.lock().await;
                 if removed.is_err() {
                     st.mailbox.record_persistence_failure();
                 }
-                st.mailbox.commit_dead_letter_replay(&prepared);
-            }
+                st.mailbox.commit_dead_letter_replay(&prepared)
+            };
+            let pruned = apply_mail_ops(state, prune).await;
             drop(_io_guard);
             notify.notify_waiters();
             // The replay itself stands; name the new message so it is not retried.
-            if let Err(e) = removed {
+            if let Err(e) = removed.and(pruned) {
                 return Err(AibError::msg(format!(
                     "replayed as {}, but {e}",
                     prepared.replayed.id
