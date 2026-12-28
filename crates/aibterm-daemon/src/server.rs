@@ -4,7 +4,9 @@ use aibterm_core::{
     PROTOCOL_VERSION,
 };
 use anyhow::{bail, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Mutex, Semaphore};
@@ -84,19 +86,47 @@ pub fn parse_scoped_token_entry(raw: &str) -> Result<(AuthScope, String)> {
     Ok((AuthScope::parse(scope_s.trim())?, token.to_string()))
 }
 
-/// Maximum simultaneous client connections (unix + tcp combined).
+/// Maximum simultaneous client connections per listener.
 pub const MAX_CONNECTIONS: usize = 256;
 
-pub type Conns = Arc<Semaphore>;
+/// How long a TCP connection may take to send a request with a valid token.
+/// Clients send one as soon as they connect, so this only has to cover a few
+/// round trips of a slow SSH tunnel, while idle peers lose their slot quickly.
+pub const TCP_AUTH_DEADLINE: Duration = Duration::from_secs(10);
 
-pub fn new_conns() -> (Conns, usize) {
-    // Overridable for tests / constrained hosts.
-    let max = std::env::var("AIBTERM_MAX_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(MAX_CONNECTIONS);
-    (Arc::new(Semaphore::new(max)), max)
+/// Connection permits. The Unix socket and TCP each have their own, so TCP
+/// peers cannot use up the slots of local clients.
+#[derive(Clone)]
+pub struct Conns {
+    unix: Arc<Semaphore>,
+    tcp: Arc<Semaphore>,
+    max: usize,
+}
+
+impl Conns {
+    pub fn from_env() -> Self {
+        // Overridable for tests / constrained hosts.
+        let max = std::env::var("AIBTERM_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(MAX_CONNECTIONS);
+        Self {
+            unix: Arc::new(Semaphore::new(max)),
+            tcp: Arc::new(Semaphore::new(max)),
+            max,
+        }
+    }
+
+    /// Active connections and their limit, over the listeners in use.
+    pub fn usage(&self, tcp: bool) -> (usize, usize) {
+        let used = |s: &Semaphore| self.max.saturating_sub(s.available_permits());
+        if tcp {
+            (used(&self.unix) + used(&self.tcp), self.max * 2)
+        } else {
+            (used(&self.unix), self.max)
+        }
+    }
 }
 
 /// Take an exclusive advisory lock next to the socket so only one daemon runs
@@ -161,7 +191,7 @@ pub async fn serve_unix(
     tracing::info!("listening on unix {}", path.display());
     loop {
         let (mut stream, _) = listener.accept().await?;
-        let Ok(permit) = conns.clone().try_acquire_owned() else {
+        let Ok(permit) = conns.unix.clone().try_acquire_owned() else {
             tracing::warn!("connection limit reached; shedding unix client");
             tokio::spawn(async move { shed_busy(&mut stream).await });
             continue;
@@ -169,7 +199,10 @@ pub async fn serve_unix(
         let state = state.clone();
         tokio::spawn(async move {
             let (r, w) = stream.into_split();
-            if let Err(e) = serve_conn(r, w, state).await {
+            // No authentication deadline: only the daemon's own user can open
+            // the socket, and TCP cannot take these slots.
+            let authed = AtomicBool::new(false);
+            if let Err(e) = serve_conn(r, w, state, &authed).await {
                 tracing::debug!("client ended: {e:#}");
             }
             drop(permit);
@@ -182,7 +215,7 @@ pub async fn serve_tcp(addr: &str, state: Arc<Mutex<DaemonState>>, conns: Conns)
     tracing::info!("listening on tcp {addr}");
     loop {
         let (mut stream, peer) = listener.accept().await?;
-        let Ok(permit) = conns.clone().try_acquire_owned() else {
+        let Ok(permit) = conns.tcp.clone().try_acquire_owned() else {
             tracing::warn!("connection limit reached; shedding tcp client {peer}");
             tokio::spawn(async move { shed_busy(&mut stream).await });
             continue;
@@ -191,11 +224,28 @@ pub async fn serve_tcp(addr: &str, state: Arc<Mutex<DaemonState>>, conns: Conns)
         let state = state.clone();
         tokio::spawn(async move {
             let (r, w) = stream.into_split();
-            if let Err(e) = serve_conn(r, w, state).await {
+            let authed = AtomicBool::new(false);
+            let conn = serve_conn(r, w, state, &authed);
+            if let Err(e) = with_auth_deadline(conn, &authed).await {
                 tracing::debug!("tcp client ended: {e:#}");
             }
             drop(permit);
         });
+    }
+}
+
+/// Run a connection, dropping it if `authed` is still unset at the deadline.
+/// That covers a silent peer, a half-sent line, repeated bad tokens and a peer
+/// that does not read its replies.
+async fn with_auth_deadline(
+    conn: impl std::future::Future<Output = Result<()>>,
+    authed: &AtomicBool,
+) -> Result<()> {
+    tokio::pin!(conn);
+    match tokio::time::timeout(TCP_AUTH_DEADLINE, &mut conn).await {
+        Ok(done) => done,
+        Err(_) if authed.load(Ordering::Relaxed) => conn.await,
+        Err(_) => bail!("no authenticated request within {TCP_AUTH_DEADLINE:?}"),
     }
 }
 
@@ -241,7 +291,12 @@ async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
     Ok(true)
 }
 
-async fn serve_conn<R, W>(r: R, mut w: W, state: Arc<Mutex<DaemonState>>) -> Result<()>
+async fn serve_conn<R, W>(
+    r: R,
+    mut w: W,
+    state: Arc<Mutex<DaemonState>>,
+    authed: &AtomicBool,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -249,7 +304,8 @@ where
     let mut reader = BufReader::new(r);
     let mut line = Vec::new();
     while read_capped_line(&mut reader, &mut line).await? {
-        let (resp, unconfirmed) = process_line(&line, &state, peer_closed(&mut reader)).await;
+        let gone = peer_closed(&mut reader);
+        let (resp, unconfirmed) = process_line(&line, &state, authed, gone).await;
         let write = async {
             let bytes = encode_line(&resp).map_err(|e| anyhow::anyhow!(e.to_string()))?;
             w.write_all(&bytes).await?;
@@ -288,6 +344,7 @@ async fn peer_closed<R: AsyncBufReadExt + Unpin>(reader: &mut R) {
 async fn process_line(
     line: &[u8],
     state: &Arc<Mutex<DaemonState>>,
+    authed: &AtomicBool,
     gone: impl std::future::Future<Output = ()>,
 ) -> (Response, Option<Unconfirmed>) {
     let req: Request = match decode_line(line) {
@@ -312,6 +369,7 @@ async fn process_line(
                 return (auth_failure(req.id, e).await, None);
             }
         };
+        authed.store(true, Ordering::Relaxed);
         if !scope.allows(&req.cmd) {
             drop(st);
             let e = AibError::msg(format!(
@@ -333,7 +391,7 @@ async fn process_line(
 
 /// Slow down credential guessing without holding the state lock.
 async fn auth_failure(id: u64, e: AibError) -> Response {
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     Response::err(id, e)
 }
 

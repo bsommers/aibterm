@@ -144,6 +144,10 @@ mod unix_client {
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
+            // The shim has no use for what its child must not see.
+            for name in &cfg.strip_env {
+                cmd.env_remove(name);
+            }
             // Run shim in its own session so terminal signals to the parent
             // daemon do not kill live PTY shims.
             unsafe {

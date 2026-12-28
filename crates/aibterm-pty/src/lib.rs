@@ -81,9 +81,11 @@ impl PtySession {
         }
         // The daemon outlives whoever started it. Drop per-session identity variables it
         // inherited (e.g. started from inside Claude Code) so child agents don't think
-        // they are nested in someone else's session. Explicit `env` below still wins.
+        // they are nested in someone else's session. Its tokens are dropped too, so a
+        // session program is not handed one by accident. Explicit `env` below still wins:
+        // a caller that names a token there hands over its own, on purpose.
         for (k, _) in std::env::vars_os() {
-            if k.to_str().is_some_and(is_inherited_session_marker) {
+            if k.to_str().is_some_and(is_scrubbed_env) {
                 cmd.env_remove(&k);
             }
         }
@@ -253,7 +255,19 @@ pub fn is_inherited_session_marker(name: &str) -> bool {
     EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
 }
 
-/// Return the sorted, deduplicated names of inherited session-marker environment
+/// Environment variables that carry a token for the daemon.
+pub const CREDENTIAL_ENV_VARS: &[&str] = &["AIBTERM_TOKEN", "AIBTERM_SCOPED_TOKENS"];
+
+fn is_credential_env(name: &str) -> bool {
+    CREDENTIAL_ENV_VARS.contains(&name)
+}
+
+/// Whether a variable inherited by the daemon is withheld from the programs it starts.
+fn is_scrubbed_env(name: &str) -> bool {
+    is_inherited_session_marker(name) || is_credential_env(name)
+}
+
+/// Return the sorted, deduplicated names of inherited session-marker and credential
 /// variables that [`PtySession::spawn`] strips from child processes.
 /// Only variable names are returned — never values or transcript paths.
 pub fn scrubbed_inherited_marker_names() -> Vec<String> {
@@ -265,7 +279,7 @@ fn scrubbed_marker_names_from(keys: impl IntoIterator<Item = std::ffi::OsString>
         .into_iter()
         .filter_map(|k| {
             let s = k.to_str()?;
-            is_inherited_session_marker(s).then(|| s.to_string())
+            is_scrubbed_env(s).then(|| s.to_string())
         })
         .collect();
     names.sort();
@@ -301,12 +315,15 @@ mod env_marker_tests {
             "HERDR_PANE_ID",
             "ANTHROPIC_API_KEY",
             "CLAUDE_CODE_SESSION_ID",
+            "AIBTERM_TOKEN",
+            "AIBTERM_HOME",
         ]
         .into_iter()
         .map(OsString::from);
         assert_eq!(
             scrubbed_marker_names_from(keys),
             vec![
+                "AIBTERM_TOKEN",
                 "CLAUDE_CODE_SESSION_ID",
                 "CODEX_THREAD_ID",
                 "HERDR_PANE_ID",

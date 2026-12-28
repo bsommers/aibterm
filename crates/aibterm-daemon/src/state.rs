@@ -4,6 +4,7 @@ use crate::journal::{
 };
 use crate::mailbox::{MailDiskOp, Mailbox};
 use crate::server::AuthScope;
+use crate::server::Conns;
 use crate::session::{cleanup_stale_shim_files, PtyBackendKind, Session, SpawnSpec};
 use aibterm_core::*;
 use aibterm_harness::Registry;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify};
 
 pub struct DaemonState {
     pub sessions: HashMap<SessionId, Session>,
@@ -46,8 +47,7 @@ pub struct DaemonState {
     pub scoped_tokens: Vec<(AuthScope, String)>,
     pub autocheckpoint_keep: usize,
     pub pty_backend: PtyBackendKind,
-    pub conns: Arc<Semaphore>,
-    pub max_connections: usize,
+    pub conns: Conns,
     pub log_file: Option<String>,
     /// Names only of inherited session-marker env vars scrubbed from child PTYs.
     pub scrubbed_env_markers: Vec<String>,
@@ -67,8 +67,7 @@ impl DaemonState {
         scoped_tokens: Vec<(AuthScope, String)>,
         autocheckpoint_keep: usize,
         pty_backend: PtyBackendKind,
-        conns: Arc<Semaphore>,
-        max_connections: usize,
+        conns: Conns,
         log_file: Option<String>,
     ) -> anyhow::Result<Self> {
         ensure_data_dirs()?;
@@ -98,7 +97,6 @@ impl DaemonState {
             autocheckpoint_keep,
             pty_backend,
             conns,
-            max_connections,
             log_file,
             scrubbed_env_markers: aibterm_pty::scrubbed_inherited_marker_names(),
             shutdown: Arc::new(Notify::new()),
@@ -958,9 +956,7 @@ async fn dispatch_inner(
             let sessions_total = st.sessions.len();
             let sessions_alive = st.sessions.values().filter(|s| s.is_alive()).count();
             let sessions_exited = sessions_total.saturating_sub(sessions_alive);
-            let connections_active = st
-                .max_connections
-                .saturating_sub(st.conns.available_permits());
+            let (connections_active, connections_limit) = st.conns.usage(st.tcp_listen.is_some());
             let journal_error = st
                 .last_journal_error
                 .clone()
@@ -979,7 +975,7 @@ async fn dispatch_inner(
                 sessions_exited,
                 restored_sessions: st.restored_sessions,
                 connections_active,
-                connections_limit: st.max_connections,
+                connections_limit,
                 journal_path: st.journal.path().display().to_string(),
                 journal_ok,
                 journal_error,

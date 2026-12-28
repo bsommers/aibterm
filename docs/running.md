@@ -71,7 +71,7 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_HOME` | Data root (default `~/.aibterm`) |
 | `AIBTERM_SOCK` | Unix socket path |
 | `AIBTERM_LISTEN` | Daemon TCP listen address, disabled by default |
-| `AIBTERM_MAX_CONNECTIONS` | Positive concurrent connection limit, default 256 |
+| `AIBTERM_MAX_CONNECTIONS` | Positive concurrent connection limit for each listener (Unix socket and TCP), default 256 |
 | `AIBTERM_TCP` | Client TCP address (`127.0.0.1:7422`) |
 | `AIBTERM_TOKEN` | Primary auth token, also used by local clients when authentication is enabled |
 | `AIBTERM_LOG_FILE` | Daemon rotating log file path (default `~/.aibterm/aibtermd.log`) |
@@ -86,6 +86,16 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_CRASH_LOOP_MAX` | Max restarts within crash-loop window before tripping (default `5`) |
 | `AIBTERM_CRASH_LOOP_WINDOW_SECS` | Crash-loop breaker window in seconds (default `60`) |
 | `RUST_LOG` | Tracing filter for daemon |
+
+Programs that the daemon starts (sessions, harnesses, swarm agents, restarted and restored sessions, and resume probes) do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS`, with either PTY backend. `aibterm health` lists the names of withheld variables, never their values. Sessions kept alive by `aibterm-shim` from an older daemon keep the environment they were started with. See [access and data boundaries](interfaces.md#access-and-data-boundaries) for what token scopes do and do not protect.
+
+An `aibterm` or `aibterm-mcp` client that runs inside a session therefore no longer gets the daemon's token from its environment. Whether it can still log in depends on how the daemon got its token:
+
+- No token configured: nothing changes.
+- `--listen` without a token: the daemon generates one and writes `auth.token`, which a local client reads by itself.
+- A token given with `--auth-token` or `AIBTERM_TOKEN`: there is no token file, so a client inside a session is refused until it is given a token. Name one in the `env` of the request that starts the session (harness options or a swarm agent's `env`), preferably a `readonly` or `agent` token from `--scoped-token`. A token named this way is kept in memory only: it survives a supervisor restart, and it is gone when the daemon restores the session after its own restart.
+
+With `--listen`, a TCP connection that has not sent a request with a valid token within 10 seconds is closed. The deadline does not apply to the Unix socket, which only the daemon's user can open. TCP and the Unix socket each have their own limit of 256 connections (`AIBTERM_MAX_CONNECTIONS` changes both), so TCP peers cannot use up the local slots. `aibterm health` reports the sum of both.
 
 ## CLI reference
 
