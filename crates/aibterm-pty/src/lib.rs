@@ -220,7 +220,18 @@ impl PtySession {
     pub fn kill(&mut self) -> PtyResult<()> {
         self.child
             .kill()
-            .map_err(|e| PtyError::Message(e.to_string()))
+            .map_err(|e| PtyError::Message(e.to_string()))?;
+        // Wait briefly so a child terminated by kill is reaped before drop
+        // instead of remaining a zombie.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        Ok(())
     }
 }
 

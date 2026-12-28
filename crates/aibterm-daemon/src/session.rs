@@ -933,8 +933,8 @@ impl Session {
             pwd: g.pwd.clone(),
             argv: self.argv.clone(),
             env: crate::checkpoint::scrub_env(self.env.clone()),
-            cols: g.cols,
-            rows: g.rows,
+            cols: self.cols,
+            rows: self.rows,
             agent_meta: self.agent_meta.clone(),
             created_at: self.created_at.clone(),
             shim_sock: self
@@ -1023,14 +1023,15 @@ impl Session {
         cell_height_px: u32,
     ) -> anyhow::Result<()> {
         aibterm_core::validate_size(cols, rows)?;
-        self.cols = cols;
-        self.rows = rows;
         self.send_ctrl(WorkerMsg::Resize {
             cols,
             rows,
             cell_width_px,
             cell_height_px,
-        })
+        })?;
+        self.cols = cols;
+        self.rows = rows;
+        Ok(())
     }
 
     pub fn scroll(&self, action: ScrollAction) -> anyhow::Result<()> {
@@ -1087,56 +1088,72 @@ impl Session {
     }
 
     pub fn kill(&mut self) {
+        self.begin_kill();
+        self.finish_stop(Instant::now() + WORKER_EXIT_TIMEOUT, true);
+    }
+
+    fn begin_kill(&mut self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.pty_gate.1.notify_all();
         let _ = self.tx.try_send(WorkerMsg::Kill);
-        if !self.join_worker() {
-            // The worker would have killed the child; do what can be done from here.
-            if let Some(killer) = self.killer.as_mut() {
-                let _ = killer.kill();
-            }
-        }
-        if let Ok(mut g) = self.screen.lock() {
-            g.alive = false;
-        }
     }
 
-    /// Waits for the worker thread, but not forever: a worker that does not
-    /// stop in time is left behind so that one session cannot hang the daemon.
-    /// Returns whether the worker stopped.
-    fn join_worker(&mut self) -> bool {
-        let Some(handle) = self.join.take() else {
-            return true;
-        };
-        let done = self
-            .worker_done
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            done.recv_timeout(WORKER_EXIT_TIMEOUT),
-            Err(RecvTimeoutError::Timeout)
-        ) {
-            tracing::error!(
-                session = %self.id,
-                "session worker did not stop within {WORKER_EXIT_TIMEOUT:?}; leaving it behind"
-            );
-            return false;
-        }
-        let _ = handle.join();
-        true
-    }
-
-    /// Detach from a shim-backed session without killing the shim or its child.
-    /// For direct in-process PTYs, behaves like `kill()`.
-    pub fn detach(&mut self) {
+    fn begin_detach(&mut self) {
         if self.shim_meta.is_none() {
-            self.kill();
+            self.begin_kill();
             return;
         }
         self.cancelled.store(true, Ordering::SeqCst);
         self.pty_gate.1.notify_all();
         let _ = self.tx.try_send(WorkerMsg::Detach);
-        self.join_worker();
+    }
+
+    /// Waits for the worker thread until `deadline`, leaving it behind on timeout
+    /// so that one session cannot hang the daemon.
+    fn finish_stop(&mut self, deadline: Instant, kill_if_stuck: bool) {
+        if let Some(handle) = self.join.take() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let done = self
+                .worker_done
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(done.recv_timeout(remaining), Err(RecvTimeoutError::Timeout)) {
+                tracing::error!(
+                    session = %self.id,
+                    "session worker did not stop within {WORKER_EXIT_TIMEOUT:?}; leaving it behind"
+                );
+                if kill_if_stuck {
+                    // The worker would have killed the child; do what can be done from here.
+                    if let Some(killer) = self.killer.as_mut() {
+                        let _ = killer.kill();
+                    }
+                }
+            } else {
+                let _ = handle.join();
+            }
+        }
+        if kill_if_stuck {
+            if let Ok(mut g) = self.screen.lock() {
+                g.alive = false;
+            }
+        }
+    }
+}
+
+/// Signals all sessions to stop first, then waits for their workers against a
+/// shared deadline so teardown time does not grow linearly with session count.
+pub fn stop_sessions(mut sessions: Vec<Session>, kill_on_exit: bool) {
+    for s in &mut sessions {
+        if kill_on_exit {
+            s.begin_kill();
+        } else {
+            s.begin_detach();
+        }
+    }
+    let deadline = Instant::now() + WORKER_EXIT_TIMEOUT;
+    for s in &mut sessions {
+        let kill_if_stuck = kill_on_exit || s.shim_meta.is_none();
+        s.finish_stop(deadline, kill_if_stuck);
     }
 }
 

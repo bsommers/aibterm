@@ -192,6 +192,14 @@ fn a_child_that_ignores_hangup_is_still_killed() {
     assert_eq!(cycles(script, 5, true), (0, 0));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn kill_then_drop_reaps_the_child() {
+    let _g = serial();
+    let script = "trap '' HUP; echo ready; exec sleep 30";
+    assert_eq!(cycles(script, 5, false), (0, 0));
+}
+
 #[test]
 fn missing_cwd_is_an_error() {
     let _g = serial();

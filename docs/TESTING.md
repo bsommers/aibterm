@@ -12,7 +12,7 @@ Install the [build prerequisites](running.md#prerequisites). Use `python3 -m ven
 ./scripts/verify.sh --quick
 ```
 
-Runs: `fmt` (`cargo fmt --check`), `lint` (`clippy -D warnings`), `smoke:smoke_core`, `unit` (`cargo test --workspace --lib --bins`), `unit:test_docs_assets` and `unit:test_verify_script`.
+Runs: `fmt` (`cargo fmt --check`), `lint` (`clippy -D warnings`), `smoke:smoke_core`, `unit` (`cargo test --workspace --lib --bins`), `unit:test_docs_assets`, `unit:test_verify_script` and `unit:test_ci_needs_gate`.
 
 ## Integration
 

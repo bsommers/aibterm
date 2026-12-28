@@ -286,13 +286,7 @@ fn main() -> Result<()> {
             .load(std::sync::atomic::Ordering::SeqCst);
         let drained = state.lock().await.take_sessions_for_exit();
         let _ = tokio::task::spawn_blocking(move || {
-            if kill_on_exit {
-                drop(drained);
-            } else {
-                for mut s in drained {
-                    s.detach();
-                }
-            }
+            session::stop_sessions(drained, kill_on_exit);
         })
         .await;
         let _ = std::fs::remove_file(&sock);

@@ -241,6 +241,33 @@ async fn journal_restore_preserves_identity_size_meta_and_layout() {
 }
 
 #[tokio::test]
+async fn resize_survives_sigkill() {
+    let mut d = Daemon::start();
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    call(
+        &mut c,
+        Command::SessionResize {
+            id,
+            cols: 111,
+            rows: 37,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        },
+    )
+    .await;
+    let deadline = std::time::Instant::now() + LIMIT;
+    while sessions(&mut c).await[0].cols != 111 {
+        assert!(std::time::Instant::now() < deadline, "resize never applied");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    d.restart(&[]);
+    let mut c = d.client().await;
+    let s = sessions(&mut c).await.remove(0);
+    assert_eq!((s.cols, s.rows), (111, 37));
+}
+
+#[tokio::test]
 async fn unusable_journal_does_not_block_startup() {
     for journal in ["", TRUNCATED, FUTURE, "\u{0}\u{1}garbage"] {
         let d = seeded(journal);

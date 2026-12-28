@@ -1178,13 +1178,20 @@ async fn dispatch_inner(
             cell_width_px,
             cell_height_px,
         } => {
-            let mut st = state.lock().await;
-            let s = st
-                .sessions
-                .get_mut(&id)
-                .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
-            s.resize_px(cols, rows, cell_width_px, cell_height_px)
-                .map_err(|e| AibError::msg(e.to_string()))?;
+            let changed = {
+                let mut st = state.lock().await;
+                let s = st
+                    .sessions
+                    .get_mut(&id)
+                    .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                let changed = (s.cols, s.rows) != (cols, rows);
+                s.resize_px(cols, rows, cell_width_px, cell_height_px)
+                    .map_err(|e| AibError::msg(e.to_string()))?;
+                changed
+            };
+            if changed {
+                persist_journal(state).await;
+            }
             CommandResult::Empty
         }
         Command::SessionScroll { id, action } => {

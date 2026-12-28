@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### CI
+- **The `verify` check reports on every pull request.** The workflow no longer filters pull requests by path, because a required check that never starts blocks the merge. For a pull request into `main` that changes only documentation (Markdown files, and `docs/` outside `docs/assets/`), `verify` now runs the documentation checks instead of the whole gate; before, such a pull request ran nothing. `scripts/ci-needs-gate.sh` decides, in the version on the base branch. `docs/interfaces.md` counts as code, because a test compiles it in. Any error in that decision runs the whole gate.
+
 ### Documentation and installation
 - Added the workspace guide, operations runbook and agent protocol reference. Updated the manual, Pages examples and built-in instructions to start the daemon before checking its reachability.
 - The installer now honors absolute and workspace-relative `CARGO_TARGET_DIR` values when locating release binaries.
@@ -28,6 +31,9 @@ All notable changes to this project are documented in this file.
 - **A session killed during a restart stays killed.** The replacement program was started with the state lock released and then inserted unconditionally. Each restart now carries an attempt number, checked under the lock before the new program replaces the session; otherwise the new program is stopped. Metadata and a terminal size changed during the restart are kept, and a policy set to `never` during it cancels the restart.
 - **Ended programs are not run again by a daemon restart.** The journal records sessions whose program had ended by itself and is rewritten when that happens. On start, such a program is run again only when its restart policy asks for it (`always`, or `on_failure` after a failure); otherwise the session is not restored and leaves the session list (its checkpoints remain; a shim session whose shim is still alive is attached as before). A program that ended during shutdown, or about a second or less before it began, is journalled as running, because whatever stops the daemon often stops its sessions at the same moment. The supervisor restarts nothing during shutdown, and a task that outlives the last journal write can no longer replace the journal with an empty one.
 - **A session that runs again is `Running`.** A restored session kept the `Exited`, `Paused` or `CrashLoop` status of its last run, and a restored `CrashLoop` session was never supervised again. A program started by the restore is now `Running` and supervised afresh; an attached shim session whose program is alive loses a stale `Exited` or `CrashLoop`.
+- **Killed PTY children are reaped.** `PtySession::kill` now waits briefly for the child to be reaped after signaling it, so killing and dropping a session whose program ignores `SIGHUP` does not leave a zombie.
+- **Session resizes are journalled.** `SessionResize` now records the new terminal size in `sessions.json` using the requested size rather than waiting for the worker thread, so a resize survives an immediate daemon kill and restart.
+- **Concurrent shutdown teardown.** On exit, the daemon now signals all sessions to stop before waiting on their workers against a shared deadline, avoiding linear teardown delay with many sessions.
 - **Partial metadata updates.** `AgentMetaUpdate` now takes an `AgentMetaPatch` in which every field is optional, so an update without `restart_policy` no longer resets the policy to `never`. A full `AgentMeta` object is still accepted on the wire. Rust callers that built the command from an `AgentMeta` need the new type.
 
 ### Resume and dropped paths
