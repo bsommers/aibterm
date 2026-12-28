@@ -1876,12 +1876,28 @@ async fn dispatch_inner(
                 CommandResult::Empty
             }
             HarnessSignal::Restart => {
+                // Checked first, with the session left where it is: a restart that cannot
+                // work must not touch the running program, nor add a checkpoint.
+                let (program, dir, env, backend) = {
+                    let st = state.lock().await;
+                    let s = st
+                        .sessions
+                        .get(&id)
+                        .ok_or_else(|| AibError::SessionNotFound(id.to_string()))?;
+                    let program = s.argv.first().cloned().unwrap_or_else(|| "/bin/zsh".into());
+                    (program, s.cwd.clone(), s.env.clone(), st.pty_backend)
+                };
+                run_blocking(move || {
+                    crate::session::check_program(&program, &respawn_dir(&dir), &env, backend)
+                        .map_err(|e| AibError::msg(e.to_string()))
+                })
+                .await?;
                 let keep = state.lock().await.autocheckpoint_keep;
                 if keep > 0 {
                     let _ =
                         autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await;
                 }
-                let (mut old, agent_meta, cwd, cols, rows, argv, env, backend) = {
+                let (mut old, agent_meta, cwd, cols, rows, argv, env) = {
                     let mut st = state.lock().await;
                     let s = st
                         .sessions
@@ -1892,8 +1908,7 @@ async fn dispatch_inner(
                     let (cols, rows) = (s.cols, s.rows);
                     let argv = s.argv.clone();
                     let env = s.env.clone();
-                    let backend = st.pty_backend;
-                    (s, agent_meta, cwd, cols, rows, argv, env, backend)
+                    (s, agent_meta, cwd, cols, rows, argv, env)
                 };
                 let res = run_blocking(move || {
                     old.kill();
@@ -1932,9 +1947,14 @@ async fn dispatch_inner(
                         return Ok(CommandResult::Session(info));
                     }
                     Err(e) => {
+                        // The old program is stopped and no new one runs: the session is
+                        // gone, as after a kill. Its checkpoints remain.
                         state.lock().await.layout.remove_session(id);
                         persist_journal(state).await;
-                        return Err(e);
+                        return Err(AibError::msg(format!(
+                            "restart failed after the running program was stopped, and \
+                             session {id} is gone (its checkpoints remain): {e}"
+                        )));
                     }
                 }
             }

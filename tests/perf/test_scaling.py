@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import statistics
 import time
 
@@ -48,3 +49,19 @@ def test_create_cost_does_not_grow_with_session_count(box, record):
     record("scale.create_at_125_to_150", late * 1000, "ms")
     record("scale.journal_bytes_150", (box.data / "sessions.json").stat().st_size, "B")
     assert late < 4 * early + 0.010
+
+
+def test_shutdown_with_100_sessions_is_prompt(box, record):
+    """SIGTERM ends a daemon with 100 sessions without tearing them down one by one."""
+    box.start()
+    with box.rpc(timeout=60) as rpc:
+        for _ in range(100):
+            box.new_session(rpc)
+    time.sleep(1.0)
+    start = time.perf_counter()
+    box.proc.send_signal(signal.SIGTERM)
+    box.proc.wait(timeout=60)
+    elapsed = time.perf_counter() - start
+    record("scale.shutdown_100_sessions", elapsed * 1000, "ms")
+    # Not scaled: one session after the other, each with a 50 ms pause, is 5 s on any machine.
+    assert elapsed < 2.5

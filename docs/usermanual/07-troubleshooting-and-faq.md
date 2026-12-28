@@ -15,6 +15,7 @@
 | Local login refused although `auth.token` exists | The file is a symlink, not yours, or readable by group or others, so the client ignores it | Restore a regular file with mode `0600`, or set `AIBTERM_TOKEN` |
 | `harness is detect-only` | grok/agy/pi/devin spawn | Use shell/claude/opencode/cursor-agent in Phase 1 |
 | `harness not available` | Binary not on PATH | Install agent CLI or use `shell` |
+| `cannot execute ...` | The program is not in the `PATH` the daemon runs it with, is not executable, or its `#!` interpreter is missing. A file of that name in the working directory is not used | Give a path with a slash (`./tool`, `/opt/bin/tool`), fix the file's mode, or pass a `PATH` in the request's environment |
 | Screen empty after write | Race / shell prompt | Sleep briefly; use `/bin/sh` + `printf` |
 | GUI won't start | Compile/connect error | `cargo build -p aibterm-gui`; ensure daemon up |
 | `help` clap panic (old builds) | Duplicate clap help subcommand | Upgrade; `disable_help_subcommand` is set |

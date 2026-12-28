@@ -134,6 +134,7 @@ version = "0.1.0"
 dependencies = [
  "aibterm-core",
  "aibterm-pty",
+ "libc",
  "which",
 ]
 
@@ -155,6 +156,7 @@ name = "aibterm-pty"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "portable-pty",
  "thiserror 2.0.21",
  "tracing",
