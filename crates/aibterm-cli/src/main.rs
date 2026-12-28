@@ -18,7 +18,7 @@ struct Cli {
     socket: Option<PathBuf>,
     #[arg(long, env = "AIBTERM_TCP")]
     tcp: Option<String>,
-    #[arg(long, env = "AIBTERM_TOKEN")]
+    #[arg(long, env = "AIBTERM_TOKEN", hide_env_values = true)]
     token: Option<String>,
     #[command(subcommand)]
     cmd: Commands,

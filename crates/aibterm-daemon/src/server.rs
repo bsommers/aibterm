@@ -93,6 +93,14 @@ pub fn parse_scoped_token_entry(raw: &str) -> Result<(AuthScope, String)> {
 
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
+/// The error for a token file that could not be opened. The path is not shown: when
+/// nothing can be opened under that name, it may be a token given where a path belongs.
+fn token_file_open_error(e: std::io::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "cannot open the token file: {e} (its path is not shown, in case it is a token)"
+    )
+}
+
 /// Read a private token file (regular file, owned by current euid, no group/other
 /// bits (e.g. 0600), no symlink follow, bounded size).
 pub fn read_private_token_file(path: &std::path::Path) -> Result<String> {
@@ -104,7 +112,7 @@ pub fn read_private_token_file(path: &std::path::Path) -> Result<String> {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
-            .map_err(|e| anyhow::anyhow!("open token file {}: {e}", path.display()))?;
+            .map_err(token_file_open_error)?;
         let meta = f
             .metadata()
             .map_err(|e| anyhow::anyhow!("stat token file {}: {e}", path.display()))?;
@@ -120,14 +128,13 @@ pub fn read_private_token_file(path: &std::path::Path) -> Result<String> {
     #[cfg(not(unix))]
     let file = {
         if std::fs::symlink_metadata(path)
-            .map_err(|e| anyhow::anyhow!("stat token file {}: {e}", path.display()))?
+            .map_err(token_file_open_error)?
             .file_type()
             .is_symlink()
         {
             bail!("refusing symlink token file {}", path.display());
         }
-        std::fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("open token file {}: {e}", path.display()))?
+        std::fs::File::open(path).map_err(token_file_open_error)?
     };
     let mut text = String::new();
     file.take(MAX_TOKEN_FILE_BYTES + 1)
@@ -139,7 +146,11 @@ pub fn read_private_token_file(path: &std::path::Path) -> Result<String> {
             path.display()
         );
     }
-    Ok(text)
+    // Some editors put a byte-order mark at the start of a file. It is not part of a token.
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
 }
 
 /// The primary token in `path`: its only non-empty line.

@@ -107,7 +107,10 @@ fn main() -> Result<()> {
         };
 
         let explicit_auth = if let Some(path) = &args.auth_token_file {
-            Some(server::read_auth_token_file(path)?)
+            Some(
+                server::read_auth_token_file(path)
+                    .context("--auth-token-file (AIBTERM_TOKEN_FILE)")?,
+            )
         } else {
             args.auth_token.clone()
         };
@@ -133,9 +136,20 @@ fn main() -> Result<()> {
             scoped_tokens.push(entry);
         }
         if let Some(path) = &args.scoped_tokens_file {
-            scoped_tokens.extend(server::parse_scoped_tokens_file(path)?);
+            scoped_tokens.extend(
+                server::parse_scoped_tokens_file(path)
+                    .context("--scoped-tokens-file (AIBTERM_SCOPED_TOKENS_FILE)")?,
+            );
         }
-        if let Ok(env_list) = std::env::var("AIBTERM_SCOPED_TOKENS") {
+        let env_list = match std::env::var("AIBTERM_SCOPED_TOKENS") {
+            Ok(list) => Some(list),
+            Err(std::env::VarError::NotPresent) => None,
+            // Ignoring it would start a daemon without the tokens the operator configured.
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("AIBTERM_SCOPED_TOKENS is not valid UTF-8")
+            }
+        };
+        if let Some(env_list) = env_list {
             for (i, part) in env_list.split(',').map(str::trim).enumerate() {
                 if part.is_empty() {
                     continue;

@@ -167,3 +167,95 @@ fn help_does_not_print_a_token_from_the_environment() {
     assert!(printed.contains("AIBTERM_TOKEN"), "{printed}");
     assert!(!printed.contains(SECRET), "{printed}");
 }
+
+#[test]
+fn a_token_given_as_a_file_name_is_not_printed() {
+    let home = tempfile::tempdir().unwrap();
+    for (args, env) in [
+        (vec!["--auth-token-file", SECRET], vec![]),
+        (vec!["--scoped-tokens-file", SECRET], vec![]),
+        (vec![], vec![("AIBTERM_TOKEN_FILE", SECRET)]),
+        (vec![], vec![("AIBTERM_SCOPED_TOKENS_FILE", SECRET)]),
+    ] {
+        let printed = refused(home.path(), &args, &env);
+        assert!(!printed.contains(SECRET), "{args:?} {env:?}: {printed}");
+        assert!(
+            printed.contains("token file"),
+            "{args:?} {env:?}: {printed}"
+        );
+    }
+}
+
+#[test]
+fn a_byte_order_mark_is_not_part_of_a_token() {
+    let home = tempfile::tempdir().unwrap();
+    // Nothing but the mark: no token at all.
+    let empty = private_file(home.path(), "bom-only", "\u{feff}\n");
+    let printed = refused(
+        home.path(),
+        &["--auth-token-file", empty.to_str().unwrap()],
+        &[],
+    );
+    assert!(printed.contains("must not be empty"), "{printed}");
+    // The mark before a comment line: still no entry.
+    let comments = private_file(home.path(), "bom-comment", "\u{feff}# none yet\n");
+    let printed = refused(
+        home.path(),
+        &["--scoped-tokens-file", comments.to_str().unwrap()],
+        &[],
+    );
+    assert!(printed.contains("holds no entry"), "{printed}");
+}
+
+#[test]
+fn a_scoped_tokens_variable_that_cannot_be_read_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = tempfile::tempdir().unwrap();
+    let log = home.path().join("output");
+    let out = std::fs::File::create(&log).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_aibtermd"))
+        .env_remove("AIBTERM_LISTEN")
+        .env_remove("AIBTERM_TOKEN")
+        .env_remove("AIBTERM_TOKEN_FILE")
+        .env_remove("AIBTERM_SCOPED_TOKENS_FILE")
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", home.path().join("d.sock"))
+        .env(
+            "AIBTERM_SCOPED_TOKENS",
+            std::ffi::OsStr::from_bytes(b"readonly:\xff\xfe"),
+        )
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .expect("spawn aibtermd")
+        .wait_timeout_or_kill(Duration::from_secs(20));
+    let printed = std::fs::read_to_string(&log).unwrap();
+    assert!(status.is_some_and(|s| !s.success()), "{printed}");
+    assert!(
+        printed.contains("AIBTERM_SCOPED_TOKENS is not valid UTF-8"),
+        "{printed}"
+    );
+}
+
+/// Wait for a child with a limit; `None` if it had to be killed.
+trait WaitTimeout {
+    fn wait_timeout_or_kill(self, limit: Duration) -> Option<std::process::ExitStatus>;
+}
+
+impl WaitTimeout for std::process::Child {
+    fn wait_timeout_or_kill(mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = self.kill();
+                let _ = self.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

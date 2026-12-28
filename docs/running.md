@@ -103,12 +103,12 @@ With `--listen`, a TCP connection that has not sent a request with a valid token
 
 `aibtermd --auth-token-file PATH` (`AIBTERM_TOKEN_FILE`) reads the primary token from a file, and `--scoped-tokens-file PATH` (`AIBTERM_SCOPED_TOKENS_FILE`) reads scoped tokens, so that no token appears in the process list. The daemon reads each file once, at start.
 
-On Unix a token file must be a regular file (not a symlink or FIFO), owned by the daemon's user, with no permission bits for group or others (for example `0600`), at most 4096 bytes of UTF-8 text.
+On Unix a token file must be a regular file (not a symlink or FIFO), owned by the daemon's user, with no permission bits for group or others (for example `0600`), at most 4096 bytes of UTF-8 text. A byte-order mark at the start of the file is ignored.
 
 - Primary token file: exactly one non-empty line, the token. Surrounding whitespace and blank lines are ignored. There are no comments: a `#` line counts as a line.
 - Scoped tokens file: one `SCOPE:TOKEN` entry per line (`admin`, `agent` or `readonly`), at least one. Blank lines and lines starting with `#` are ignored. The entries are added to those from `--scoped-token` and `AIBTERM_SCOPED_TOKENS`.
 
-The daemon refuses to start if a named file fails these rules, even when other tokens are configured. It also refuses `--auth-token-file` or `AIBTERM_TOKEN_FILE` together with `--auth-token` or `AIBTERM_TOKEN`; this includes an `AIBTERM_TOKEN` exported for the clients in the same shell.
+The daemon refuses to start if a named file fails these rules, even when other tokens are configured. When a token file cannot be opened, the error does not show its path, because a name under which nothing can be opened may be a token that was given in place of a path. The daemon also refuses to start when `AIBTERM_SCOPED_TOKENS` is not valid UTF-8. It also refuses `--auth-token-file` or `AIBTERM_TOKEN_FILE` together with `--auth-token` or `AIBTERM_TOKEN`; this includes an `AIBTERM_TOKEN` exported for the clients in the same shell.
 
 Clients do not read `AIBTERM_TOKEN_FILE`, and with a primary token file the daemon writes no `auth.token`, also with `--listen`. Give a client the token with `AIBTERM_TOKEN` or `--token`. Otherwise it uses an `auth.token` it finds in `AIBTERM_HOME`: one left from an earlier run holds another token, and the daemon refuses it with `auth failed`. Delete that file, or name `auth.token` itself (holding the token) as the primary token file, and local clients read it. `aibterm daemon start` passes `AIBTERM_TOKEN_FILE` on to the daemon, but reports an error if it cannot log in to it, although the daemon keeps running.
 
