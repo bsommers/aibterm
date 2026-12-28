@@ -157,12 +157,33 @@ impl Client {
         };
         let bytes = encode_line(&req).map_err(|e| anyhow::anyhow!(e.to_string()))?;
         self.broken = true;
-        tokio::time::timeout(self.io_timeout, async {
+        let sent = tokio::time::timeout(self.io_timeout, async {
             self.writer.write_all(&bytes).await?;
             self.writer.flush().await
         })
         .await
-        .map_err(|_| timed_out("sending the request to", self.io_timeout))??;
+        .map_err(|_| timed_out("sending the request to", self.io_timeout))?;
+        if let Err(write_err) = sent {
+            // A daemon that sheds a connection says so and closes it, which
+            // can happen before the request is written. Its answer, if one
+            // is waiting, explains the failed write.
+            let waiting = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_capped_line(&mut self.reader, MAX_RESPONSE_LINE_BYTES),
+            )
+            .await;
+            if let Ok(Ok(Some(line))) = waiting {
+                let shed: Result<Response, _> = decode_line(&line);
+                if let Ok(Response {
+                    result: CommandResult::Busy { retry_ms },
+                    ..
+                }) = shed
+                {
+                    return Err(Busy { retry_ms }.into());
+                }
+            }
+            return Err(write_err.into());
+        }
 
         let Some(line) = tokio::time::timeout(
             reply_timeout,
