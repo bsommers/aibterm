@@ -327,6 +327,8 @@ async fn main() -> Result<()> {
         tcp: cli.tcp,
         auth_token: cli.token,
     };
+    // Whether the daemon may be on another machine.
+    let remote = opts.tcp.is_some();
 
     match cli.cmd {
         Commands::Help => {
@@ -393,6 +395,9 @@ async fn main() -> Result<()> {
                     } => Command::SessionCreate {
                         cwd: match cwd {
                             Some(dir) => from_caller_dir(&dir)?,
+                            // This machine's directory means nothing to a
+                            // daemon elsewhere: name none, it uses home.
+                            None if remote => String::new(),
                             None => std::env::current_dir()?.display().to_string(),
                         },
                         cols,
@@ -497,8 +502,11 @@ async fn main() -> Result<()> {
                             SwarmSpec::from_toml_str(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
                         // Relative to where the command is run, not to the spec file.
                         for agent in &mut spec.agents {
-                            let dir = agent.cwd.as_deref().unwrap_or(".");
-                            agent.cwd = Some(from_caller_dir(Path::new(dir))?);
+                            agent.cwd = match agent.cwd.as_deref() {
+                                Some(dir) => Some(from_caller_dir(Path::new(dir))?),
+                                None if remote => None,
+                                None => Some(from_caller_dir(Path::new("."))?),
+                            };
                         }
                         Command::SwarmLaunch { spec }
                     }
@@ -509,7 +517,11 @@ async fn main() -> Result<()> {
                     HarnessCmd::Spawn { kind, cwd } => Command::HarnessSpawn {
                         kind: HarnessKind::parse(&kind),
                         opts: HarnessOpts {
-                            cwd: Some(from_caller_dir(cwd.as_deref().unwrap_or(Path::new(".")))?),
+                            cwd: match cwd.as_deref() {
+                                Some(dir) => Some(from_caller_dir(dir)?),
+                                None if remote => None,
+                                None => Some(from_caller_dir(Path::new("."))?),
+                            },
                             ..Default::default()
                         },
                     },

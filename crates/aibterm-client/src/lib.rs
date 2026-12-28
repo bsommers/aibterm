@@ -93,7 +93,10 @@ impl Client {
             // Another user's process behind the socket must not get our token.
             // SAFETY: geteuid has no preconditions and cannot fail.
             if auth.is_none() && s.peer_cred()?.uid() == unsafe { libc::geteuid() } {
-                auth = token::read(&auth_token_path())?;
+                // A daemon without `--listen` needs no token, so a token file
+                // that cannot be trusted is ignored, not fatal. A daemon that
+                // does need one refuses the request, and the caller sees that.
+                auth = token::read(&auth_token_path()).unwrap_or(None);
             }
             Stream::Unix(s)
         };

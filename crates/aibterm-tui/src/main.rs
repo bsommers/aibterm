@@ -672,7 +672,13 @@ impl App {
     }
 
     async fn create_session(&mut self) -> Result<()> {
-        let cwd = std::env::current_dir()?.display().to_string();
+        // A daemon on another machine is not sent this machine's directory:
+        // an empty one makes it use the home directory there.
+        let cwd = if ConnectOpts::default().tcp.is_some() {
+            String::new()
+        } else {
+            std::env::current_dir()?.display().to_string()
+        };
         let next_count = self.sessions.len() + 1;
         let area = Rect::new(0, 0, self.term_size.0, self.term_size.1);
         let (cols, rows) = pane_rects(area, next_count)

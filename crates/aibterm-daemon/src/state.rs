@@ -228,16 +228,34 @@ fn requested_cwd(cwd: &Path) -> AibResult<PathBuf> {
         return refuse("must be an absolute path".into());
     }
     match std::fs::metadata(cwd) {
-        Ok(m) if m.is_dir() => Ok(cwd.to_path_buf()),
-        Ok(_) => refuse("is not a directory".into()),
-        Err(e) => refuse(format!("cannot be used: {e}")),
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return refuse("is not a directory".into()),
+        Err(e) => return refuse(format!("cannot be used: {e}")),
     }
+    // A directory that cannot be entered would only fail when the program
+    // starts, after earlier agents of the same launch are already running.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(cwd.as_os_str().as_bytes()) else {
+            return refuse("contains a NUL byte".into());
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string for the call.
+        if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+            return refuse(format!(
+                "cannot be entered: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(cwd.to_path_buf())
 }
 
 /// As [`requested_cwd`], for requests where the directory is optional: a client
 /// that names none gets the user's home directory, never the daemon's own.
 fn requested_cwd_or_home(cwd: Option<PathBuf>) -> AibResult<PathBuf> {
-    let cwd = cwd.or_else(|| {
+    // An empty path also means that the client named none.
+    let cwd = cwd.filter(|dir| !dir.as_os_str().is_empty()).or_else(|| {
         std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
@@ -699,7 +717,13 @@ async fn dispatch_inner(
                 .unwrap_or_else(|| "/bin/zsh".into());
             let backend = state.lock().await.pty_backend;
             let sess = run_blocking(move || {
-                let cwd_path = requested_cwd(Path::new(&cwd))?;
+                // An empty directory means that the client named none: a
+                // client on another machine has no directory to offer.
+                let cwd_path = if cwd.is_empty() {
+                    requested_cwd_or_home(None)?
+                } else {
+                    requested_cwd(Path::new(&cwd))?
+                };
                 Session::spawn_spec(SpawnSpec {
                     id: SessionId::new(),
                     cwd: &cwd_path,

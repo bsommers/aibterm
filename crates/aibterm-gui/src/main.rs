@@ -111,6 +111,14 @@ impl GuiApp {
         let focused = self
             .focused
             .and_then(|id| snap.sessions.iter().find(|s| s.id == id));
+        if aibterm_client::ConnectOpts::default().tcp.is_some() {
+            // The daemon is elsewhere: its directories cannot be checked from
+            // here. Pass the session's on, or none (the daemon then uses home).
+            return focused
+                .and_then(|s| s.pwd.clone().filter(|p| !p.is_empty()))
+                .or_else(|| focused.map(|s| s.cwd.clone()))
+                .unwrap_or_default();
+        }
         let from_session = focused
             .into_iter()
             .flat_map(|s| [s.pwd.clone(), Some(s.cwd.clone())])
