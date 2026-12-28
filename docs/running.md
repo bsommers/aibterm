@@ -84,7 +84,8 @@ Run `cargo run -p aibterm-daemon` in one terminal. In a second terminal in the c
 | `AIBTERM_SCOPED_TOKENS` | Comma-separated `SCOPE:TOKEN` entries (`admin`, `agent`, `readonly`) |
 | `AIBTERM_SCOPED_TOKENS_FILE` | Daemon only: private file of `SCOPE:TOKEN` entries; see [token files](#token-files) |
 | `AIBTERM_AUTOCHECKPOINT_SECS` | Periodic autocheckpoint interval in seconds (default `300`, `0` disables) |
-| `AIBTERM_AUTOCHECKPOINT_KEEP` | Checkpoints retained per session by autocheckpoint GC (default `20`) |
+| `AIBTERM_AUTOCHECKPOINT_KEEP` | Automatic checkpoints kept per session by the background cleanup, which also removes those older than 30 days (default `20`; `0` removes nothing) |
+| `AIBTERM_MAX_SESSIONS` | Daemon only: most sessions the daemon holds, running or ended (default `128`). A value that is not a positive integer stops the start |
 | `AIBTERM_CRASH_LOOP_MAX` | Max restarts within crash-loop window before tripping (default `5`) |
 | `AIBTERM_CRASH_LOOP_WINDOW_SECS` | Crash-loop breaker window in seconds (default `60`) |
 | `RUST_LOG` | Tracing filter for daemon |
@@ -137,9 +138,10 @@ aibterm checkpoint restore <checkpoint-id>
 aibterm checkpoint gc [--keep N] [--max-age-secs S]
 aibterm mail send session:<id> --subject S --body B [--ttl-secs S] [--max-deliveries N]
 aibterm mail recv session:<id> [--wait-ms MS] [--lease-ms MS]
-aibterm mail ack <id> [--token TOKEN]
+aibterm mail ack <id> [--token TOKEN]        # the token is required for a leased message
 aibterm mail nack <id> [--token TOKEN] [--no-requeue]
-aibterm mail dead-letters [--agent AGENT]
+aibterm mail dead-letters [--agent AGENT] [--limit N] [--after CURSOR]
+aibterm mail purge [--agent AGENT]
 aibterm mail replay <id> [--dry-run]
 aibterm harness list | spawn <kind> [--cwd PATH] | signal <id> <pause|resume|restart>
 aibterm agent list [--group GROUP]
@@ -169,4 +171,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## MCP
 
-Run `aibterm-mcp` directly or `cargo run -p aibterm-mcp` from the checkout. See [all 27 tools, arguments and access scopes](interfaces.md).
+Run `aibterm-mcp` directly or `cargo run -p aibterm-mcp` from the checkout. See [all 28 tools, arguments and access scopes](interfaces.md).
