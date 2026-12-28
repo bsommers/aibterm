@@ -215,6 +215,50 @@ pub async fn autocheckpoint_changed_sessions(
     count
 }
 
+/// The directory named by a client request. Nothing may be spawned when it is
+/// refused: a relative path would be resolved against the daemon's directory.
+fn requested_cwd(cwd: &Path) -> AibResult<PathBuf> {
+    let refuse = |why: String| {
+        Err(AibError::msg(format!(
+            "working directory `{}` {why}",
+            cwd.display()
+        )))
+    };
+    if !cwd.is_absolute() {
+        return refuse("must be an absolute path".into());
+    }
+    match std::fs::metadata(cwd) {
+        Ok(m) if m.is_dir() => Ok(cwd.to_path_buf()),
+        Ok(_) => refuse("is not a directory".into()),
+        Err(e) => refuse(format!("cannot be used: {e}")),
+    }
+}
+
+/// As [`requested_cwd`], for requests where the directory is optional: a client
+/// that names none gets the user's home directory, never the daemon's own.
+fn requested_cwd_or_home(cwd: Option<PathBuf>) -> AibResult<PathBuf> {
+    let cwd = cwd.or_else(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    });
+    requested_cwd(&cwd.ok_or_else(|| AibError::msg("no working directory was given"))?)
+}
+
+/// The saved directory of a session being started again. A session must not be
+/// lost because its directory was removed, so it then starts in the data dir.
+fn respawn_dir(saved: &str) -> PathBuf {
+    let saved = Path::new(saved);
+    if saved.is_dir() {
+        return saved.to_path_buf();
+    }
+    tracing::warn!(
+        cwd = %saved.display(),
+        "saved session directory missing; falling back to data_dir"
+    );
+    data_dir()
+}
+
 struct RestartJob {
     id: SessionId,
     cwd: String,
@@ -304,7 +348,7 @@ pub async fn supervise_agents(
             let args: Vec<&str> = job.argv.iter().skip(1).map(|a| a.as_str()).collect();
             Session::spawn_spec(SpawnSpec {
                 id: job.id,
-                cwd: Path::new(&job.cwd),
+                cwd: &respawn_dir(&job.cwd),
                 program: &program,
                 args: &args,
                 cols: job.cols,
@@ -650,12 +694,12 @@ async fn dispatch_inner(
             rows,
             shell,
         } => {
-            let cwd_path = PathBuf::from(&cwd);
             let program = shell
                 .or_else(|| std::env::var("SHELL").ok())
                 .unwrap_or_else(|| "/bin/zsh".into());
             let backend = state.lock().await.pty_backend;
             let sess = run_blocking(move || {
+                let cwd_path = requested_cwd(Path::new(&cwd))?;
                 Session::spawn_spec(SpawnSpec {
                     id: SessionId::new(),
                     cwd: &cwd_path,
@@ -1062,7 +1106,7 @@ async fn dispatch_inner(
                 agent_meta.status = AgentStatus::Running;
                 Session::spawn_spec(SpawnSpec {
                     id: SessionId::new(),
-                    cwd: PathBuf::from(&rec.cwd).as_path(),
+                    cwd: &respawn_dir(&rec.cwd),
                     program: &plan.program,
                     args: &args,
                     cols: aibterm_core::clamp_size(rec.cols, rec.rows).0,
@@ -1369,6 +1413,7 @@ async fn dispatch_inner(
             agent_meta.harness = Some(kind);
             agent_meta.status = AgentStatus::Running;
             let sess = run_blocking(move || {
+                let cwd = requested_cwd_or_home(cwd)?;
                 let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 Session::spawn_spec(SpawnSpec {
                     id: SessionId::new(),
@@ -1453,6 +1498,15 @@ async fn dispatch_inner(
             for agent in &expanded {
                 aibterm_core::validate_size(agent.cols.unwrap_or(80), agent.rows.unwrap_or(24))?;
             }
+            let cwds: Vec<Option<PathBuf>> = expanded
+                .iter()
+                .map(|a| a.cwd.as_ref().map(PathBuf::from))
+                .collect();
+            run_blocking(move || {
+                cwds.into_iter()
+                    .try_for_each(|cwd| requested_cwd_or_home(cwd).map(drop))
+            })
+            .await?;
             let stagger = Duration::from_millis(spec.stagger_ms);
             let mut spawned_ids = Vec::with_capacity(expanded.len());
             let mut spawned_infos = Vec::with_capacity(expanded.len());
@@ -1494,6 +1548,7 @@ async fn dispatch_inner(
                 let env = opts.env;
                 let agent_meta = opts.agent_meta;
                 let sess = run_blocking(move || {
+                    let cwd = requested_cwd_or_home(cwd)?;
                     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                     Session::spawn_spec(SpawnSpec {
                         id: SessionId::new(),
@@ -1585,7 +1640,7 @@ async fn dispatch_inner(
                     meta.status = AgentStatus::Running;
                     Session::spawn_spec(SpawnSpec {
                         id: SessionId::new(),
-                        cwd: PathBuf::from(&cwd).as_path(),
+                        cwd: &respawn_dir(&cwd),
                         program: &program,
                         args: &args,
                         cols,

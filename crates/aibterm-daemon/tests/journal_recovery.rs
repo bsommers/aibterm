@@ -93,3 +93,46 @@ async fn unreadable_journal_blocks_overwrite() {
     assert!(warning.contains("writes disabled"), "{warning}");
     assert_eq!(fs::read_link(&path).unwrap(), path);
 }
+
+#[tokio::test]
+async fn session_with_a_removed_directory_is_restored() {
+    let home = tempfile::tempdir().unwrap();
+    let id = SessionId::new();
+    let record = json!({
+        "id": id, "cwd": home.path().join("removed"), "argv": ["/bin/sh"],
+        "cols": 80, "rows": 24, "created_at": "2026-01-01T00:00:00Z"
+    });
+    let seed = json!({"schema_version":1, "saved_at":"x", "sessions":[record]});
+    fs::write(
+        home.path().join("sessions.json"),
+        serde_json::to_vec(&seed).unwrap(),
+    )
+    .unwrap();
+    let sock = home.path().join("daemon.sock");
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_aibtermd"))
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env_remove("AIBTERM_SCOPED_TOKENS")
+        .env_remove("AIBTERM_NO_RESTORE")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut client = Client::connect_retry(
+        ConnectOpts {
+            unix: Some(sock),
+            tcp: None,
+            auth_token: None,
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let CommandResult::SessionList { sessions } = client.call(Command::SessionList).await.unwrap()
+    else {
+        panic!("expected a session list");
+    };
+    daemon.kill().await.unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].id, id);
+    assert_eq!(sessions[0].cwd, home.path().display().to_string());
+}

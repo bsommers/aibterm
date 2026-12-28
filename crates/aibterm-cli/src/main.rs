@@ -4,7 +4,7 @@ use aibterm_client::{ssh_tunnel_command, Client, ConnectOpts};
 use aibterm_core::*;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -391,10 +391,10 @@ async fn main() -> Result<()> {
                         rows,
                         shell,
                     } => Command::SessionCreate {
-                        cwd: cwd
-                            .unwrap_or_else(|| std::env::current_dir().unwrap())
-                            .display()
-                            .to_string(),
+                        cwd: match cwd {
+                            Some(dir) => from_caller_dir(&dir)?,
+                            None => std::env::current_dir()?.display().to_string(),
+                        },
                         cols,
                         rows,
                         shell,
@@ -493,8 +493,13 @@ async fn main() -> Result<()> {
                 Commands::Swarm { action } => match action {
                     SwarmCmd::Launch { file } => {
                         let text = std::fs::read_to_string(&file)?;
-                        let spec =
+                        let mut spec =
                             SwarmSpec::from_toml_str(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+                        // Relative to where the command is run, not to the spec file.
+                        for agent in &mut spec.agents {
+                            let dir = agent.cwd.as_deref().unwrap_or(".");
+                            agent.cwd = Some(from_caller_dir(Path::new(dir))?);
+                        }
                         Command::SwarmLaunch { spec }
                     }
                     SwarmCmd::List { group } => Command::AgentList { group },
@@ -504,7 +509,7 @@ async fn main() -> Result<()> {
                     HarnessCmd::Spawn { kind, cwd } => Command::HarnessSpawn {
                         kind: HarnessKind::parse(&kind),
                         opts: HarnessOpts {
-                            cwd: cwd.map(|p| p.display().to_string()),
+                            cwd: Some(from_caller_dir(cwd.as_deref().unwrap_or(Path::new(".")))?),
                             ..Default::default()
                         },
                     },
@@ -518,6 +523,13 @@ async fn main() -> Result<()> {
             print_result(client.call(cmd).await?)
         }
     }
+}
+
+/// The daemon has its own current directory, so it is only sent absolute paths.
+fn from_caller_dir(dir: &Path) -> Result<String> {
+    let abs = std::path::absolute(dir)
+        .map_err(|e| anyhow::anyhow!("working directory `{}`: {e}", dir.display()))?;
+    Ok(abs.display().to_string())
 }
 
 fn print_result(r: CommandResult) -> Result<()> {

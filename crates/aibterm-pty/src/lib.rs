@@ -46,6 +46,14 @@ impl PtySession {
         rows: u16,
         env: &[(String, String)],
     ) -> PtyResult<Self> {
+        // `CommandBuilder` starts the program in the home directory instead when
+        // the requested directory does not exist.
+        if !cwd.is_dir() {
+            return Err(PtyError::Message(format!(
+                "working directory `{}` is not an existing directory",
+                cwd.display()
+            )));
+        }
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {

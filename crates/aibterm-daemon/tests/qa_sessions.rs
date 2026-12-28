@@ -4,6 +4,7 @@ mod qa_common;
 
 use aibterm_core::*;
 use qa_common::*;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn write_bytes(id: SessionId, data: &[u8]) -> Command {
@@ -353,4 +354,106 @@ async fn input_for_a_program_that_never_reads_is_bounded() {
     let other = shell(&mut c).await;
     write(&mut c, other, "echo still-$((40+2))\n").await;
     wait_screen(&mut c, other, "still-42").await;
+}
+
+fn harness_cmd(cwd: Option<&str>) -> Command {
+    Command::HarnessSpawn {
+        kind: HarnessKind::Shell,
+        opts: HarnessOpts {
+            cwd: cwd.map(str::to_string),
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn unusable_directories_are_refused_and_start_nothing() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let file = file.path().to_str().unwrap();
+    // `.` exists in the daemon's own directory and must still be refused.
+    for (cwd, why) in [
+        (".", "absolute"),
+        ("", "absolute"),
+        ("/no/such/dir", "cannot be used"),
+        (file, "not a directory"),
+    ] {
+        let create = Command::SessionCreate {
+            cwd: cwd.into(),
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".into()),
+        };
+        // The second agent is the bad one: the first must not be started.
+        let toml = format!("[[agents]]\nid = \"ok\"\n[[agents]]\nid = \"bad\"\ncwd = \"{cwd}\"\n");
+        let spec = SwarmSpec::from_toml_str(&toml).unwrap();
+        for cmd in [
+            create,
+            harness_cmd(Some(cwd)),
+            Command::SwarmLaunch { spec },
+        ] {
+            match call(&mut c, cmd).await {
+                CommandResult::Error { message } => assert!(
+                    message.contains(&format!("`{cwd}`")) && message.contains(why),
+                    "{message}"
+                ),
+                other => panic!("{cwd:?} accepted: {other:?}"),
+            }
+        }
+    }
+    assert!(sessions(&mut c).await.is_empty());
+}
+
+#[tokio::test]
+async fn harness_without_a_directory_starts_in_the_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().to_str().unwrap();
+    let d = Daemon::start_with(&[("HOME", home)]);
+    let mut c = d.client().await;
+    match call(&mut c, harness_cmd(None)).await {
+        CommandResult::Session(s) => assert_eq!(s.cwd, home),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn respawn_survives_a_removed_directory() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let dir = tempfile::tempdir().unwrap();
+    let CommandResult::Session(first) =
+        call(&mut c, harness_cmd(Some(dir.path().to_str().unwrap()))).await
+    else {
+        panic!("spawn failed");
+    };
+    let CommandResult::Checkpoint(saved) = call(
+        &mut c,
+        Command::CheckpointCreate {
+            session_id: first.id,
+            label: "gone".into(),
+            agent_meta: AgentMeta::default(),
+        },
+    )
+    .await
+    else {
+        panic!("checkpoint failed");
+    };
+    dir.close().unwrap();
+    for cmd in [
+        Command::CheckpointRestore {
+            checkpoint_id: saved.id,
+        },
+        Command::HarnessSignal {
+            id: first.id,
+            signal: HarnessSignal::Restart,
+        },
+    ] {
+        match call(&mut c, cmd).await {
+            CommandResult::Session(s) => {
+                assert!(s.alive && Path::new(&s.cwd).is_dir(), "{s:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }
