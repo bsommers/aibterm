@@ -44,6 +44,246 @@ pub struct ResumePlan {
     pub warning: Option<String>,
 }
 
+/// How many of the following arguments a CLI flag takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    Nothing,
+    /// A switch that may be followed by `true` or `false`.
+    Bool,
+    One,
+    Optional,
+    /// Every following argument up to the next flag.
+    Many,
+}
+
+/// What a resume does with a flag. A flag in no table is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnResume {
+    Keep,
+    /// Listed only so that its value is not read as a flag or a prompt.
+    Drop,
+    /// Selects the conversation; also removed when the CLI cannot resume.
+    Replace,
+}
+
+type Flag = (&'static [&'static str], Takes, OnResume);
+
+/// Flags of `claude`, checked against `claude --help` of version 2.1.358.
+const CLAUDE_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--model"], One, Keep),
+        (&["--fallback-model"], One, Keep),
+        (&["--permission-mode"], One, Keep),
+        (&["--dangerously-skip-permissions"], Nothing, Keep),
+        (&["--allow-dangerously-skip-permissions"], Nothing, Keep),
+        (&["--allowedTools", "--allowed-tools"], Many, Keep),
+        (&["--disallowedTools", "--disallowed-tools"], Many, Keep),
+        (&["--tools"], Many, Keep),
+        (&["--no-chrome"], Nothing, Keep),
+        (&["--disable-slash-commands"], Nothing, Keep),
+        (&["--restricted"], Nothing, Keep),
+        (&["--safe-mode"], Nothing, Keep),
+        (&["--settings"], One, Keep),
+        (&["--setting-sources"], One, Keep),
+        (&["--mcp-config"], Many, Keep),
+        (&["--strict-mcp-config"], Nothing, Keep),
+        (&["--add-dir"], Many, Keep),
+        (&["--system-prompt"], One, Drop),
+        (&["--append-system-prompt"], One, Drop),
+        (&["--agent"], One, Drop),
+        (&["--agents"], One, Drop),
+        (&["-n", "--name"], One, Drop),
+        (&["-c", "--continue"], Nothing, Replace),
+        (&["-r", "--resume"], Optional, Replace),
+        (&["--session-id"], One, Replace),
+        (&["--fork-session"], Nothing, Replace),
+        (&["--from-pr"], Optional, Replace),
+        (&["--teleport"], Optional, Replace),
+    ]
+};
+
+/// Flags of `opencode`, checked against `opencode --help` of version 2.6.5.
+/// `--model` belongs to its subcommands only: the plain program that a resume
+/// starts does not list it.
+const OPENCODE_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--auto"], Bool, Keep),
+        (&["-p", "--prompt"], One, Drop),
+        (&["-m", "--model"], One, Drop),
+        (&["--agent"], One, Drop),
+        (&["--server"], One, Drop),
+        (&["-c", "--continue"], Nothing, Replace),
+        (&["-s", "--session"], One, Replace),
+        (&["--fork"], Nothing, Replace),
+    ]
+};
+
+/// Flags of `cursor-agent`, checked against `cursor-agent --help` of version
+/// 2026.11.30. It has no flags for tool lists, a settings file or an MCP file.
+const CURSOR_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--model"], One, Keep),
+        (&["--mode"], One, Keep),
+        (&["--plan"], Nothing, Keep),
+        (&["-f", "--force"], Nothing, Keep),
+        (&["--yolo"], Nothing, Keep),
+        (&["--auto-review"], Nothing, Keep),
+        (&["--sandbox"], One, Keep),
+        (&["--approve-mcps"], Nothing, Keep),
+        (&["--trust"], Nothing, Keep),
+        (&["--add-dir"], One, Keep),
+        (&["--api-key"], One, Drop),
+        (&["-H", "--header"], One, Drop),
+        (&["-e", "--endpoint"], One, Drop),
+        (&["--output-format"], One, Drop),
+        (&["--workspace"], One, Drop),
+        (&["--plugin-dir"], One, Drop),
+        (&["-w", "--worktree"], Optional, Drop),
+        (&["--worktree-base"], One, Drop),
+        (&["--continue"], Nothing, Replace),
+        (&["--resume"], Optional, Replace),
+    ]
+};
+
+/// Saved arguments, sorted for a restart of the session.
+#[derive(Default)]
+struct SortedArgs {
+    /// Listed flags and their values: what a resume passes on.
+    kept: Vec<String>,
+    /// Names of the flags a resume leaves out. Never holds a value.
+    dropped: Vec<String>,
+    positionals: usize,
+    /// Everything but the earlier resume options.
+    without_resume: Vec<String>,
+    replaced: Vec<String>,
+}
+
+fn is_flag(arg: &str) -> bool {
+    arg.len() > 1 && arg.starts_with('-')
+}
+
+/// The part of a flag that is safe to log, or `None` if the argument does not
+/// look like a flag. A short flag may carry its value, so only two characters
+/// of it are named.
+fn flag_name(arg: &str) -> Option<String> {
+    if !arg.starts_with("--") {
+        let letter = arg.strip_prefix('-')?.chars().next()?;
+        return letter.is_ascii_alphabetic().then(|| format!("-{letter}"));
+    }
+    let name = arg.split('=').next()?;
+    let body = &name[2..];
+    let plain = body.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.len() <= 40
+        && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    plain.then(|| name.to_string())
+}
+
+fn sort_args(flags: &[Flag], args: &[String]) -> SortedArgs {
+    let find = |name: &str| flags.iter().find(|f| f.0.contains(&name));
+    let note = |names: &mut Vec<String>, name: String| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    let mut out = SortedArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            out.positionals += args.len() - i - 1;
+            out.without_resume.extend_from_slice(&args[i..]);
+            break;
+        }
+        let Some(mut name) = flag_name(arg) else {
+            out.positionals += 1;
+            out.without_resume.push(args[i].clone());
+            i += 1;
+            continue;
+        };
+        // `--flag=value`, or a short flag with its value attached.
+        let attached = if arg.starts_with("--") {
+            arg.contains('=')
+        } else {
+            arg.len() > 2
+                && find(&name).is_some_and(|f| matches!(f.1, Takes::One | Takes::Optional))
+        };
+        let flag = find(&name).filter(|_| attached || arg.starts_with("--") || arg.len() == 2);
+        let takes = flag.map_or(Takes::Nothing, |f| f.1);
+        let on_resume = flag.map_or(OnResume::Drop, |f| f.2);
+        let next = args.get(i + 1).map(String::as_str).filter(|a| *a != "--");
+        let values = match takes {
+            _ if attached => 0,
+            Takes::Nothing => 0,
+            Takes::Bool => usize::from(matches!(next, Some("true" | "false"))),
+            // A CLI reads whatever follows as the value, so a prompt that
+            // starts with a dash is not taken for a flag.
+            Takes::One if on_resume == OnResume::Drop => usize::from(next.is_some()),
+            Takes::One | Takes::Optional => usize::from(next.is_some_and(|a| !is_flag(a))),
+            Takes::Many => args[i + 1..].iter().take_while(|a| !is_flag(a)).count(),
+        };
+        let missing = !attached && values == 0 && matches!(takes, Takes::One | Takes::Many);
+        let odd_value = arg.contains('=') && takes == Takes::Nothing;
+        let tokens = &args[i..=i + values];
+        if on_resume == OnResume::Keep && !missing && !odd_value {
+            out.kept.extend_from_slice(tokens);
+        } else {
+            note(&mut out.dropped, name.clone());
+        }
+        if on_resume == OnResume::Replace {
+            note(&mut out.replaced, std::mem::take(&mut name));
+        } else {
+            out.without_resume.extend_from_slice(tokens);
+        }
+        i += 1 + values;
+    }
+    out
+}
+
+/// Arguments for a resumed session: the listed flags, then `resume`. The warning
+/// names what was left out, without any value.
+fn resume_args(
+    flags: &[Flag],
+    saved: &[String],
+    resume: &[&str],
+    warning: Option<String>,
+) -> (Vec<String>, Option<String>) {
+    let sorted = sort_args(flags, saved);
+    let mut left_out = Vec::new();
+    if !sorted.dropped.is_empty() {
+        left_out.push(format!("flags {}", sorted.dropped.join(", ")));
+    }
+    if sorted.positionals > 0 {
+        left_out.push(format!("{} positional argument(s)", sorted.positionals));
+    }
+    let dropped = (!left_out.is_empty()).then(|| {
+        format!(
+            "not passed to the resumed session: {}",
+            left_out.join(" and ")
+        )
+    });
+    let warnings: Vec<String> = warning.into_iter().chain(dropped).collect();
+    let mut args = sorted.kept;
+    args.extend(resume.iter().map(|s| s.to_string()));
+    (args, (!warnings.is_empty()).then(|| warnings.join("; ")))
+}
+
+/// Saved arguments for a CLI that cannot resume: all but the earlier resume
+/// options, which it would fail on.
+fn relaunch_args(flags: &[Flag], saved: &[String], warning: &str) -> (Vec<String>, Option<String>) {
+    let sorted = sort_args(flags, saved);
+    let mut warning = warning.to_string();
+    if !sorted.replaced.is_empty() {
+        warning = format!(
+            "{warning}; removed earlier resume options: {}",
+            sorted.replaced.join(", ")
+        );
+    }
+    (sorted.without_resume, Some(warning))
+}
+
 /// How long a `--help` probe may run. Installed agent CLIs answer within 0.1 s
 /// when warm; 5 s leaves room for a cold start of a script-based CLI, and the two
 /// probes a resume can make stay well inside a client's 30 s reply timeout.
@@ -328,8 +568,11 @@ impl Registry {
     }
 
     /// Resolve a per-harness resume command, probing the CLI's `--help` output
-    /// before injecting version-sensitive flags. Falls back to `saved_argv` with
-    /// a warning when a flag is unsupported.
+    /// before injecting version-sensitive flags. A resume passes on the listed
+    /// flags of the saved arguments (model, permissions, tools, sandbox,
+    /// settings, MCP, added directories) and warns about the rest. When a flag is
+    /// unsupported it falls back to `saved_argv`, without earlier resume
+    /// options, with a warning.
     pub fn resolve_resume(
         &self,
         kind: Option<&HarnessKind>,
@@ -380,84 +623,75 @@ impl Registry {
             })
         };
 
+        let resumed = |flags, resume: &[&str], warning, strategy: &str| {
+            let (args, warning) = resume_args(flags, &base_args, resume, warning);
+            ResumePlan {
+                program: program.clone(),
+                args,
+                strategy: strategy.into(),
+                warning,
+            }
+        };
+        let relaunched = |flags, warning: &str| {
+            let (args, warning) = relaunch_args(flags, &base_args, warning);
+            ResumePlan {
+                program: program.clone(),
+                args,
+                strategy: "relaunch-fallback".into(),
+                warning,
+            }
+        };
+
         match kind {
             Some(HarnessKind::Claude) => {
                 if let Some(id) = valid_resume_id {
                     if probe(&program, "--resume") {
-                        return ResumePlan {
-                            program,
-                            args: vec!["--resume".into(), id.to_string()],
-                            strategy: "claude-resume-id".into(),
-                            warning: None,
-                        };
+                        return resumed(CLAUDE_FLAGS, &["--resume", id], None, "claude-resume-id");
                     }
                 }
                 if probe(&program, "--continue") {
-                    ResumePlan {
-                        program,
-                        args: vec!["--continue".into()],
-                        strategy: "claude-continue".into(),
-                        warning: invalid_warning(),
-                    }
+                    resumed(
+                        CLAUDE_FLAGS,
+                        &["--continue"],
+                        invalid_warning(),
+                        "claude-continue",
+                    )
                 } else {
                     let msg = if invalid_resume_id {
                         "ignored invalid resume_id and claude binary does not advertise --resume/--continue; relaunching without resume flag"
                     } else {
                         "claude binary does not advertise --resume/--continue; relaunching without resume flag"
                     };
-                    ResumePlan {
-                        program,
-                        args: base_args,
-                        strategy: "relaunch-fallback".into(),
-                        warning: Some(msg.into()),
-                    }
+                    relaunched(CLAUDE_FLAGS, msg)
                 }
             }
             Some(HarnessKind::OpenCode) => {
                 if probe(&program, "--continue") {
-                    ResumePlan {
-                        program,
-                        args: vec!["--continue".into()],
-                        strategy: "opencode-continue".into(),
-                        warning: None,
-                    }
+                    resumed(OPENCODE_FLAGS, &["--continue"], None, "opencode-continue")
                 } else {
-                    ResumePlan {
-                        program,
-                        args: base_args,
-                        strategy: "relaunch-fallback".into(),
-                        warning: Some(
-                            "opencode binary does not advertise --continue; relaunching without resume flag"
-                                .into(),
-                        ),
-                    }
+                    relaunched(
+                        OPENCODE_FLAGS,
+                        "opencode binary does not advertise --continue; relaunching without resume flag",
+                    )
                 }
             }
             Some(HarnessKind::CursorAgent) => {
                 if probe(&program, "--resume") {
-                    let args = if let Some(id) = valid_resume_id {
-                        vec!["--resume".into(), id.to_string()]
-                    } else {
-                        vec!["--resume".into()]
-                    };
-                    ResumePlan {
-                        program,
-                        args,
-                        strategy: "cursor-agent-resume".into(),
-                        warning: invalid_warning(),
-                    }
+                    let mut resume = vec!["--resume"];
+                    resume.extend(valid_resume_id);
+                    resumed(
+                        CURSOR_FLAGS,
+                        &resume,
+                        invalid_warning(),
+                        "cursor-agent-resume",
+                    )
                 } else {
                     let msg = if invalid_resume_id {
                         "ignored invalid resume_id and cursor-agent binary does not advertise --resume; relaunching without resume flag"
                     } else {
                         "cursor-agent binary does not advertise --resume; relaunching without resume flag"
                     };
-                    ResumePlan {
-                        program,
-                        args: base_args,
-                        strategy: "relaunch-fallback".into(),
-                        warning: Some(msg.into()),
-                    }
+                    relaunched(CURSOR_FLAGS, msg)
                 }
             }
             _ => ResumePlan {
@@ -685,6 +919,195 @@ mod tests {
         assert_eq!(p.args, vec!["-l"]);
         assert_eq!(p.strategy, "cwd-only");
         assert!(p.warning.is_none());
+    }
+
+    fn plan(kind: HarnessKind, saved: &[&str], supported: bool) -> ResumePlan {
+        let argv: Vec<String> = std::iter::once("cli")
+            .chain(saved.iter().copied())
+            .map(String::from)
+            .collect();
+        Registry::new()
+            .resolve_resume_with_probe(Some(&kind), &argv, Some("id-1"), |_, _| supported)
+    }
+
+    #[test]
+    fn a_resume_keeps_the_listed_claude_flags() {
+        let kept = [
+            "--model",
+            "opus",
+            "--fallback-model=sonnet",
+            "--permission-mode",
+            "plan",
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--allowedTools",
+            "Bash(git *)",
+            "Edit",
+            "--disallowed-tools=WebFetch",
+            "--tools",
+            "",
+            "--no-chrome",
+            "--disable-slash-commands",
+            "--restricted",
+            "--safe-mode",
+            "--settings",
+            "s.json",
+            "--setting-sources=user",
+            "--mcp-config",
+            "a.json",
+            "b.json",
+            "--strict-mcp-config",
+            "--add-dir",
+            "/a",
+            "/b",
+        ];
+        let p = plan(HarnessKind::Claude, &kept, true);
+        let mut want = kept.to_vec();
+        want.extend(["--resume", "id-1"]);
+        assert_eq!(p.args, want);
+        assert_eq!(p.warning, None);
+    }
+
+    #[test]
+    fn a_resume_names_what_it_drops_and_no_value() {
+        let p = plan(
+            HarnessKind::Claude,
+            &[
+                "secret-prompt",
+                "--append-system-prompt",
+                "--dangerously-skip-permissions",
+                "--verbose",
+                "--unknown=secret-value",
+                "-xsecret",
+                "- secret list item",
+                "--add-dir=/a",
+                "secret-after-equals",
+                "-r",
+                "secret-old-id",
+                "--continue",
+                "--session-id=secret-uuid",
+                "-rsecret",
+            ],
+            true,
+        );
+        assert_eq!(p.args, ["--add-dir=/a", "--resume", "id-1"]);
+        assert_eq!(
+            p.warning.as_deref(),
+            Some(
+                "not passed to the resumed session: flags --append-system-prompt, --verbose, \
+                 --unknown, -x, -r, --continue, --session-id and 3 positional argument(s)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_resume_keeps_nothing_after_a_separator_or_without_a_value() {
+        let p = plan(
+            HarnessKind::Claude,
+            &["--model", "--", "--dangerously-skip-permissions"],
+            true,
+        );
+        assert_eq!(p.args, ["--resume", "id-1"]);
+        assert_eq!(
+            p.warning.as_deref(),
+            Some("not passed to the resumed session: flags --model and 1 positional argument(s)")
+        );
+        let p = plan(
+            HarnessKind::Claude,
+            &["--add-dir", "--restricted", "--settings"],
+            true,
+        );
+        assert_eq!(p.args, ["--restricted", "--resume", "id-1"]);
+        assert!(p.warning.unwrap().contains("flags --add-dir, --settings"));
+    }
+
+    #[test]
+    fn a_resume_keeps_the_listed_cursor_agent_flags() {
+        let kept = [
+            "--model=m",
+            "--mode",
+            "ask",
+            "--plan",
+            "-f",
+            "--force",
+            "--yolo",
+            "--auto-review",
+            "--sandbox",
+            "enabled",
+            "--approve-mcps",
+            "--trust",
+            "--add-dir",
+            "/a",
+        ];
+        let mut saved = kept.to_vec();
+        saved.extend([
+            "secret-prompt",
+            "--api-key",
+            "-secret",
+            "-HX: secret",
+            "--resume",
+            "secret-old-id",
+        ]);
+        let p = plan(HarnessKind::CursorAgent, &saved, true);
+        let mut want = kept.to_vec();
+        want.extend(["--resume", "id-1"]);
+        assert_eq!(p.args, want);
+        let warning = p.warning.unwrap();
+        assert!(!warning.contains("secret"), "{warning}");
+        assert!(
+            warning.contains("--api-key, -H, --resume and 1 "),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_resume_keeps_the_opencode_permission_switch_as_given() {
+        for kept in [&["--auto"][..], &["--auto=false"], &["--auto", "false"]] {
+            let mut saved = kept.to_vec();
+            saved.extend(["--prompt", "secret", "-s", "old", "-m", "a/b", "dir"]);
+            let p = plan(HarnessKind::OpenCode, &saved, true);
+            let mut want = kept.to_vec();
+            want.push("--continue");
+            assert_eq!(p.args, want);
+            assert_eq!(
+                p.warning.as_deref(),
+                Some(
+                    "not passed to the resumed session: flags --prompt, -s, -m \
+                     and 1 positional argument(s)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_harness_without_listed_flags_keeps_none() {
+        let saved = ["--model".to_string(), "m".to_string()];
+        let (args, warning) = resume_args(&[], &saved, &["--continue"], None);
+        assert_eq!(args, ["--continue"]);
+        assert!(warning.unwrap().contains("flags --model"));
+    }
+
+    #[test]
+    fn a_relaunch_removes_only_the_earlier_resume_options() {
+        let cases = [
+            (
+                HarnessKind::Claude,
+                &["--resume", "old", "-c", "--session-id=u", "--fork-session"][..],
+            ),
+            (HarnessKind::OpenCode, &["-sold", "--continue"]),
+            (HarnessKind::CursorAgent, &["--resume=old", "--continue"]),
+        ];
+        for (kind, old) in cases {
+            let mut saved = vec!["--verbose", "prompt"];
+            saved.extend(old);
+            saved.extend(["--", "--continue"]);
+            let p = plan(kind, &saved, false);
+            assert_eq!(p.args, ["--verbose", "prompt", "--", "--continue"]);
+            assert_eq!(p.strategy, "relaunch-fallback");
+            let warning = p.warning.unwrap();
+            assert!(warning.contains("removed earlier resume options"));
+            assert!(!warning.contains("old"), "{warning}");
+        }
     }
 
     #[test]
