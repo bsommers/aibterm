@@ -5,7 +5,7 @@ mod token;
 
 use aibterm_core::{
     auth_token_path, decode_line, encode_line, socket_path, Command, CommandResult, Request,
-    Response, MAX_RESPONSE_LINE_BYTES, MAX_SWARM_AGENTS, PROTOCOL_VERSION,
+    Response, MAX_LINE_BYTES, MAX_RESPONSE_LINE_BYTES, MAX_SWARM_AGENTS, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
@@ -156,6 +156,12 @@ impl Client {
             cmd,
         };
         let bytes = encode_line(&req).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        // The daemon drops the connection on a longer line, which would hide
+        // the reason. Its limit does not count the newline.
+        let size = bytes.len() - 1;
+        if size > MAX_LINE_BYTES {
+            bail!("request is {size} bytes once encoded; the limit is {MAX_LINE_BYTES} bytes");
+        }
         self.broken = true;
         let sent = tokio::time::timeout(self.io_timeout, async {
             self.writer.write_all(&bytes).await?;
@@ -463,6 +469,39 @@ mod backoff_tests {
         // With no way to reconnect, the old stream is refused, not reused.
         let err = client.call(Command::DaemonStatus).await.unwrap_err();
         assert!(err.to_string().contains("unusable"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn oversized_request_is_refused_before_it_is_sent() {
+        let (client_io, mut peer_io) = tokio::io::duplex(4 * MAX_LINE_BYTES);
+        let (r, w) = tokio::io::split(client_io);
+        let mut client =
+            Client::from_io(Box::new(r), Box::new(w), None).with_timeout(Duration::from_millis(50));
+        let send = |body: String| Command::MailboxSend {
+            to: aibterm_core::AgentAddr::named("a"),
+            msg: aibterm_core::MailMessage {
+                from: None,
+                subject: "s".into(),
+                body,
+                ttl_secs: None,
+                max_deliveries: None,
+            },
+        };
+        // Within the body limit, but every line break takes two bytes.
+        let err = client
+            .call(send("\n".repeat(512 * 1024)))
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("the limit is 1048576 bytes"), "{text}");
+        // The connection is still usable, and only the next request reaches it.
+        let err = client.call(Command::DaemonStatus).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        drop(client);
+        let mut sent = Vec::new();
+        peer_io.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.len() < 200, "{} bytes were sent", sent.len());
+        assert!(String::from_utf8(sent).unwrap().contains("daemon_status"));
     }
 
     #[test]

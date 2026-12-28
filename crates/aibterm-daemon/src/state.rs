@@ -1644,10 +1644,7 @@ async fn dispatch_inner(
                 return Err(e);
             }
             let (requeued, prune) = state.lock().await.mailbox.commit_nack(committed);
-            // The nack itself stands; say so if pruning old letters failed.
-            if let Err(e) = apply_mail_ops(state, prune).await {
-                return Err(AibError::msg(format!("dead-lettered, but {e}")));
-            }
+            apply_mail_ops(state, prune).await?;
             drop(_io_guard);
             if requeued {
                 notify.notify_waiters();
@@ -1683,21 +1680,37 @@ async fn dispatch_inner(
             let mail_io = state.lock().await.mailbox_io_lock.clone();
             let _io_guard = mail_io.lock().await;
             reclaim_mail(state).await?;
-            let (ids, ops) = state.lock().await.mailbox.prepare_purge(agent.as_ref())?;
-            apply_mail_ops(state, ops).await?;
-            state.lock().await.mailbox.commit_purge(&ids);
+            let targets = state.lock().await.mailbox.prepare_purge(agent.as_ref())?;
+            let wanted = targets.len();
+            let ids = run_blocking(move || Ok(Mailbox::delete_purged(targets))).await?;
+            let (removed, failed) = (ids.len(), wanted - ids.len());
+            {
+                let mut st = state.lock().await;
+                st.mailbox.commit_purge(&ids);
+                if failed > 0 {
+                    st.mailbox.record_persistence_failure();
+                }
+            }
+            if failed > 0 {
+                tracing::warn!(removed, failed, "dead-letter purge could not delete files");
+                return Err(AibError::msg(format!(
+                    "mailbox persistence failed: removed {removed} dead letters; {failed} could \
+                     not be deleted and are still listed"
+                )));
+            }
             CommandResult::MailPurged {
-                removed: ids.len() as u64,
+                removed: removed as u64,
             }
         }
         Command::MailboxDeadLetterReplay { id, dry_run } => {
             let mail_io = state.lock().await.mailbox_io_lock.clone();
             let _io_guard = mail_io.lock().await;
+            // Also before a preview, so that it answers as a live replay would.
+            reclaim_mail(state).await?;
             if dry_run {
                 let preview = state.lock().await.mailbox.preview_dead_letter_replay(&id)?;
                 return Ok(CommandResult::MailReplay(preview));
             }
-            reclaim_mail(state).await?;
             let (prepared, mail_dir, dl_dir, replayed_dir, notify) = {
                 let st = state.lock().await;
                 let prepared = st.mailbox.prepare_dead_letter_replay(&id)?;

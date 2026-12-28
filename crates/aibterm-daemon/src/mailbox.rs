@@ -12,6 +12,8 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_DELIVERIES: u32 = 3;
@@ -23,6 +25,14 @@ pub enum MailDiskOp {
     MoveToDeadLetter {
         env: MailEnvelope,
         old_path: PathBuf,
+    },
+    /// Files of pruned letters. A failed delete is logged and added to
+    /// `failures`, never returned: it must not fail the request that happened
+    /// to trigger the prune. The file is loaded and pruned again at the next
+    /// start.
+    Prune {
+        paths: Vec<PathBuf>,
+        failures: Arc<AtomicU64>,
     },
 }
 
@@ -96,6 +106,14 @@ fn modified_time(path: &Path) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+/// Whether `path` is gone: deleted now, or not there to begin with.
+fn delete_file(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Checks a recipient or sender name where it enters the mailbox.
 fn validate_agent(agent: &AgentAddr) -> Result<(), AibError> {
     let name = &agent.0;
@@ -109,6 +127,17 @@ fn validate_agent(agent: &AgentAddr) -> Result<(), AibError> {
         return Ok(());
     };
     Err(AibError::msg(format!("mail agent name {problem}")))
+}
+
+/// Mail stored by an older version may name a recipient that can no longer
+/// receive, so queueing it again would strand it.
+fn check_replay_recipient(env: &MailEnvelope) -> Result<(), AibError> {
+    validate_agent(&env.to).map_err(|e| {
+        AibError::msg(format!(
+            "cannot replay dead letter {}: its recipient name is invalid ({e}); purge removes it",
+            env.id
+        ))
+    })
 }
 
 /// Whether one more message of `add` bytes fits next to what is already queued
@@ -143,7 +172,8 @@ pub struct Mailbox {
     dir: PathBuf,
     dead_letter_dir: PathBuf,
     replayed_dir: PathBuf,
-    persistence_failures: u64,
+    /// Shared with the prune ops, which run without the mailbox.
+    persistence_failures: Arc<AtomicU64>,
     /// Files of delivered messages whose delete failed, by recipient. They
     /// are retried before that recipient's next receive.
     owed_deletes: Vec<(String, PathBuf)>,
@@ -248,7 +278,7 @@ impl Mailbox {
             dir,
             dead_letter_dir,
             replayed_dir,
-            persistence_failures: 0,
+            persistence_failures: Arc::default(),
             owed_deletes: Vec::new(),
         };
         let ops = mb.reclaim_expired();
@@ -274,7 +304,7 @@ impl Mailbox {
     }
 
     pub fn record_persistence_failure(&mut self) {
-        self.persistence_failures = self.persistence_failures.saturating_add(1);
+        self.persistence_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn owe_delete(&mut self, agent: &AgentAddr, path: PathBuf) {
@@ -319,7 +349,7 @@ impl Mailbox {
             leased: self.leased.len(),
             dead_letters: self.dead_letters.len(),
             oldest_pending_age_secs,
-            persistence_failures: self.persistence_failures,
+            persistence_failures: self.persistence_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -383,6 +413,10 @@ impl Mailbox {
     }
 
     /// Refuses a new message that would take the queues over a limit.
+    ///
+    /// A receive without a lease whose reply is not yet written is neither
+    /// queued nor leased, so it is not counted here: a rolled-back delivery
+    /// may exceed the limit by the number of receives in flight.
     pub fn check_capacity(&self, env: &MailEnvelope) -> Result<(), AibError> {
         let (mut for_recipient, mut total, mut bytes) = (0, 0, 0usize);
         for held in self.queues.values().flatten().chain(self.leased.values()) {
@@ -446,6 +480,13 @@ impl Mailbox {
                             );
                             errors.push(format!("dead-letter remove {}: {e}", old_path.display()));
                         }
+                    }
+                }
+                MailDiskOp::Prune { paths, failures } => {
+                    let failed = paths.iter().filter(|path| !delete_file(path)).count();
+                    if failed > 0 {
+                        failures.fetch_add(failed as u64, Ordering::Relaxed);
+                        tracing::warn!(failed, "could not delete pruned dead letters");
                     }
                 }
             }
@@ -514,10 +555,10 @@ impl Mailbox {
             count -= 1;
             bytes -= mail_bytes(env);
         }
-        let mut ops: Vec<MailDiskOp> = self
+        let mut paths: Vec<PathBuf> = self
             .dead_letters
             .drain(..expired + over_limit)
-            .map(|env| MailDiskOp::Delete(self.dead_letter_dir.join(format!("{}.json", env.id))))
+            .map(|env| self.dead_letter_dir.join(format!("{}.json", env.id)))
             .collect();
         let mut replayed = 0;
         while self.replayed_order.len() > DEAD_LETTER_MAX_COUNT {
@@ -525,15 +566,17 @@ impl Mailbox {
                 break;
             };
             self.replayed_dead_letters.remove(&id);
-            ops.push(MailDiskOp::Delete(
-                self.replayed_dir.join(format!("{id}.json")),
-            ));
+            paths.push(self.replayed_dir.join(format!("{id}.json")));
             replayed += 1;
         }
-        if !ops.is_empty() {
-            tracing::warn!(expired, over_limit, replayed, "pruned dead letters");
+        if paths.is_empty() {
+            return Vec::new();
         }
-        ops
+        tracing::warn!(expired, over_limit, replayed, "pruned dead letters");
+        vec![MailDiskOp::Prune {
+            paths,
+            failures: self.persistence_failures.clone(),
+        }]
     }
 
     fn lease_expired(env: &MailEnvelope, now: DateTime<Utc>) -> bool {
@@ -698,6 +741,10 @@ impl Mailbox {
 
     /// Restore a message staged by `take_next_or_lease_staged` back to the front
     /// of its agent queue when persisting the lease or delete fails.
+    ///
+    /// Not checked against the queue limits, so that no message is dropped:
+    /// a rolled-back delivery may exceed the limit by the number of receives
+    /// in flight.
     pub fn rollback_take(&mut self, original_env: MailEnvelope) {
         self.leased.remove(&original_env.id);
         self.queues
@@ -800,7 +847,7 @@ impl Mailbox {
                 self.add_dead_letter(env);
                 (false, self.prune_dead_letters(Utc::now()))
             }
-            MailDiskOp::Delete(_) => (false, Vec::new()),
+            MailDiskOp::Delete(_) | MailDiskOp::Prune { .. } => (false, Vec::new()),
         }
     }
 
@@ -862,28 +909,35 @@ impl Mailbox {
         Ok((page, next, ops))
     }
 
-    /// The dead letters a purge removes, with the ops that delete their files.
+    /// The dead letters a purge removes: each id with its file.
     pub fn prepare_purge(
         &self,
         agent: Option<&AgentAddr>,
-    ) -> Result<(HashSet<String>, Vec<MailDiskOp>), AibError> {
+    ) -> Result<Vec<(String, PathBuf)>, AibError> {
         if let Some(agent) = agent {
             validate_agent(agent)?;
         }
-        let ids: HashSet<String> = self
+        Ok(self
             .dead_letters
             .iter()
             .filter(|env| agent.is_none_or(|a| env.to == *a))
-            .map(|env| env.id.clone())
-            .collect();
-        let ops = ids
-            .iter()
-            .map(|id| MailDiskOp::Delete(self.dead_letter_dir.join(format!("{id}.json"))))
-            .collect();
-        Ok((ids, ops))
+            .map(|env| {
+                let path = self.dead_letter_dir.join(format!("{}.json", env.id));
+                (env.id.clone(), path)
+            })
+            .collect())
     }
 
-    /// Forget purged dead letters after their files are deleted.
+    /// Delete the files of a purge; returns the ids whose file is gone.
+    pub fn delete_purged(targets: Vec<(String, PathBuf)>) -> HashSet<String> {
+        targets
+            .into_iter()
+            .filter(|(_, path)| delete_file(path))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Forget the purged dead letters whose files are gone.
     pub fn commit_purge(&mut self, ids: &HashSet<String>) {
         self.dead_letters.retain(|env| !ids.contains(&env.id));
     }
@@ -908,6 +962,7 @@ impl Mailbox {
                 "no dead-letter message with id `{id}`"
             )));
         };
+        check_replay_recipient(env)?;
         let archived_on_disk = self.replayed_dir.join(format!("{id}.json")).exists();
         Ok(MailReplayResult {
             source_id: env.id.clone(),
@@ -947,6 +1002,8 @@ impl Mailbox {
                 "dead letter {id} was already replayed"
             )));
         }
+
+        check_replay_recipient(env)?;
 
         let new_id = Uuid::new_v4().to_string();
         let replayed = MailEnvelope {
@@ -1628,9 +1685,8 @@ mod tests {
         }
         let mut mb = open(&dir);
         for (agent, removed) in [(Some(AgentAddr::named("a")), 2), (None, 1)] {
-            let (ids, ops) = mb.prepare_purge(agent.as_ref()).unwrap();
+            let ids = Mailbox::delete_purged(mb.prepare_purge(agent.as_ref()).unwrap());
             assert_eq!(ids.len(), removed);
-            Mailbox::apply_disk_ops_in(mb.dir(), mb.dead_letter_dir(), ops).unwrap();
             mb.commit_purge(&ids);
         }
         assert_eq!(files(mb.dead_letter_dir()), 0);
