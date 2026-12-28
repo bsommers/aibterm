@@ -606,7 +606,13 @@ async fn a_restart_that_cannot_work_leaves_the_session_running() {
             other => panic!("{backend}: {other:?}"),
         }
 
-        // The same session is listed, and its program still answers.
+        // The same session is listed, keeps its pane, and its program still answers.
+        match client.call(Command::LayoutGet).await.unwrap() {
+            CommandResult::Layout(layout) => {
+                assert!(layout.session_ids().contains(&id), "{backend}: {layout:?}")
+            }
+            other => panic!("{backend}: {other:?}"),
+        }
         match client.call(Command::SessionList).await.unwrap() {
             CommandResult::SessionList { sessions } => {
                 let session = sessions.iter().find(|s| s.id == id);

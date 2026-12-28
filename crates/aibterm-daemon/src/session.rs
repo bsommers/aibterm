@@ -362,6 +362,36 @@ pub struct SpawnSpec<'a> {
     pub backend: PtyBackendKind,
 }
 
+/// The program as the shim takes it: found as the direct backend finds it, and as text.
+fn shim_program_path(
+    program: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+) -> anyhow::Result<String> {
+    let path = aibterm_pty::resolve_program(program, cwd, env)?;
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("cannot execute `{program}`: its path is not valid UTF-8"))
+}
+
+/// Fails if `backend` would refuse to start this program. Nothing is started.
+pub fn check_program(
+    program: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+    backend: PtyBackendKind,
+) -> anyhow::Result<()> {
+    match backend {
+        PtyBackendKind::Direct => {
+            aibterm_pty::resolve_program(program, cwd, env)?;
+        }
+        PtyBackendKind::Shim => {
+            shim_program_path(program, cwd, env)?;
+        }
+    }
+    Ok(())
+}
+
 pub struct Session {
     pub id: SessionId,
     pub cwd: String,
@@ -615,12 +645,7 @@ impl Session {
         vt_snapshot: Option<Vec<u8>>,
     ) -> anyhow::Result<Self> {
         let shim_bin = resolve_shim_bin()?;
-        // Same lookup as the direct backend.
-        let program_path = aibterm_pty::resolve_program(program, cwd, env)?;
-        // The shim takes the program as text.
-        let program_path = program_path.to_str().map(str::to_owned).ok_or_else(|| {
-            anyhow::anyhow!("cannot execute `{program}`: its path is not valid UTF-8")
-        })?;
+        let program_path = shim_program_path(program, cwd, env)?;
         let shims = aibterm_core::shims_dir();
         aibterm_core::ensure_private_dir(&shims)?;
         let short_id = short_session_stem(id);
