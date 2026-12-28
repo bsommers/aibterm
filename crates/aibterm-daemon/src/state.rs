@@ -1761,20 +1761,16 @@ async fn dispatch_inner(
             for agent in &expanded {
                 aibterm_core::validate_size(agent.cols.unwrap_or(80), agent.rows.unwrap_or(24))?;
             }
-            let cwds: Vec<Option<PathBuf>> = expanded
-                .iter()
-                .map(|a| a.cwd.as_ref().map(PathBuf::from))
-                .collect();
-            run_blocking(move || {
-                cwds.into_iter()
-                    .try_for_each(|cwd| requested_cwd_or_home(cwd).map(drop))
-            })
-            .await?;
             let stagger = Duration::from_millis(spec.stagger_ms);
-            // Every harness must resolve before the first agent is started.
-            let (launches, backend) = {
-                let st = state.lock().await;
-                let launches = expanded
+            let backend = state.lock().await.pty_backend;
+            // Every directory, harness and program is checked before the first agent is
+            // started. The checks read the file system, so they run without the state lock.
+            let launches = run_blocking(move || {
+                for agent in &expanded {
+                    requested_cwd_or_home(agent.cwd.as_ref().map(PathBuf::from))?;
+                }
+                let harnesses = aibterm_harness::Registry::new();
+                expanded
                     .into_iter()
                     .map(|agent| {
                         let opts = HarnessOpts {
@@ -1797,17 +1793,25 @@ async fn dispatch_inner(
                                 restart_count: 0,
                             },
                         };
-                        match st.harnesses.resolve_spawn(&agent.harness, &opts) {
-                            Ok(resolved) => Ok((agent.id, resolved, opts)),
-                            Err(e) => Err(AibError::HarnessUnavailable(format!(
-                                "swarm agent `{}`: {e}",
-                                agent.id
-                            ))),
-                        }
+                        let resolved =
+                            harnesses
+                                .resolve_spawn(&agent.harness, &opts)
+                                .map_err(|e| {
+                                    AibError::HarnessUnavailable(format!(
+                                        "swarm agent `{}`: {e}",
+                                        agent.id
+                                    ))
+                                })?;
+                        let dir = requested_cwd_or_home(resolved.2.clone())?;
+                        let program = resolved.0.display().to_string();
+                        aibterm_pty::resolve_program(&program, &dir, &opts.env).map_err(|e| {
+                            AibError::msg(format!("swarm agent `{}`: {e}", agent.id))
+                        })?;
+                        Ok((agent.id, resolved, opts))
                     })
-                    .collect::<AibResult<Vec<_>>>()?;
-                (launches, st.pty_backend)
-            };
+                    .collect::<AibResult<Vec<_>>>()
+            })
+            .await?;
             let names: Vec<String> = launches.iter().map(|(name, ..)| name.clone()).collect();
             let mut spawned_ids = Vec::with_capacity(names.len());
             let mut spawned_infos = Vec::with_capacity(names.len());

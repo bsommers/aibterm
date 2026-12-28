@@ -114,7 +114,7 @@ Clients do not read `AIBTERM_TOKEN_FILE`, and with a primary token file the daem
 
 ## CLI reference
 
-Place client connection flags before the command, for example `aibterm --socket "$HOME/.aibterm/aibtermd.sock" status`. Other connection flags are `--tcp` and `--token`. Use `aibtermd --help` for daemon-only options and `aibterm daemon service install --help` for service file, executable and load options. In this synopsis angle brackets indicate values to replace, square brackets indicate optional flags and vertical bars separate alternatives.
+Place client connection flags before the command, for example `aibterm --socket "$HOME/.aibterm/aibtermd.sock" status`. Other connection flags are `--tcp` and `--token`. `aibterm tui` and `aibterm gui` connect to the daemon that these flags name. `aibterm daemon start` starts the daemon on the socket given with `--socket`, and a `--token` becomes that daemon's primary token, as if it had been started with `AIBTERM_TOKEN`. Use `aibtermd --help` for daemon-only options and `aibterm daemon service install --help` for service file, executable and load options. In this synopsis angle brackets indicate values to replace, square brackets indicate optional flags and vertical bars separate alternatives.
 
 ```text
 aibterm help | guide | init [--force] | doctor

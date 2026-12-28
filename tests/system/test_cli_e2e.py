@@ -314,20 +314,29 @@ def test_daemon_start_passes_the_token_flag_to_the_daemon(sandbox):
 
 def test_swarm_with_an_unusable_agent_starts_nothing(daemon):
     spec = daemon.work / "swarm.toml"
-    spec.write_text('[[agents]]\nid = "a"\n[[agents]]\nid = "b"\nharness = "grok"\n')
-    result = daemon.cli("swarm", "launch", str(spec))
-    assert result.returncode != 0 and "`b`" in result.stderr, result.stderr
-    assert daemon.json("session", "list")["sessions"] == []
+    for harness in ("grok", "./no-such-program"):
+        spec.write_text(f'[[agents]]\nid = "a"\n[[agents]]\nid = "b"\nharness = "{harness}"\n')
+        result = daemon.cli("swarm", "launch", str(spec))
+        assert result.returncode != 0 and "`b`" in result.stderr, (harness, result.stderr)
+        started = daemon.json("session", "list")["sessions"]
+        assert started == [], (harness, result.stderr)
 
 
 def test_swarm_partial_failure_names_what_started(daemon):
+    # The second program passes the check before the launch and is gone when its turn
+    # comes: the first agent removes it during the pause between the two.
+    tool = daemon.work / "tool"
+    tool.write_text("#!/bin/sh\nexec sleep 300\n")
+    tool.chmod(0o755)
     spec = daemon.work / "swarm.toml"
     spec.write_text(
-        '[swarm]\nstagger_ms = 0\n[[agents]]\nid = "first"\n'
-        '[[agents]]\nid = "broken"\nharness = "./no-such-program"\n'
+        "[swarm]\nstagger_ms = 2000\n"
+        '[[agents]]\nid = "first"\nharness = "/bin/sh"\n'
+        f"args = [\"-c\", \"rm -f '{tool}'; exec sleep 300\"]\n"
+        f'[[agents]]\nid = "broken"\nharness = "{tool}"\n'
         '[[agents]]\nid = "last"\n'
     )
-    result = daemon.cli("swarm", "launch", str(spec))
+    result = daemon.cli("swarm", "launch", str(spec), timeout=60.0)
     assert result.returncode != 0
     (running,) = daemon.json("session", "list")["sessions"]
     assert running["agent_meta"]["agent_id"] == "first"

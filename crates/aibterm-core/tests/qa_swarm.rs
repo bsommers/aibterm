@@ -207,14 +207,26 @@ fn empty_agent_list_is_an_error() {
     }
 }
 
+/// The wire form stays open to fields that a newer client may send.
 #[test]
-fn unknown_fields_in_a_json_spec_are_rejected() {
-    for json in [
-        r#"{"agents":[{"id":"a","restart":"always"}]}"#,
-        r#"{"agent":[{"id":"a"}]}"#,
+fn a_json_spec_ignores_fields_it_does_not_know() {
+    let json = r#"{"agents":[{"id":"a","added_later":1}],"added_later":true}"#;
+    let spec: SwarmSpec = serde_json::from_str(json).unwrap();
+    assert_eq!(spec.agents[0].id, "a");
+}
+
+/// A parse error names the line and never repeats a value: an `env` entry may be a token.
+#[test]
+fn parse_errors_do_not_repeat_values() {
+    for line in [
+        r#"env = ["TOKEN=very-secret" "x"]"#,
+        r#"env = ["very-secret"]"#,
+        r#"env = [very-secret]"#,
+        r#"env = "TOKEN=very-secret""#,
     ] {
-        let got = serde_json::from_str::<SwarmSpec>(json);
-        assert!(got.is_err(), "accepted {json}: {got:?}");
+        let err = agent(line).unwrap_err().to_string();
+        assert!(!err.contains("very-secret"), "{line}: {err}");
+        assert!(err.contains("line"), "{line}: {err}");
     }
 }
 

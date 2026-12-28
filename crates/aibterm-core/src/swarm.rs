@@ -25,7 +25,6 @@ fn default_shell_harness() -> HarnessKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SwarmAgentSpec {
     pub id: String,
     #[serde(default = "default_shell_harness")]
@@ -53,7 +52,6 @@ pub struct SwarmAgentSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SwarmSpec {
     #[serde(default = "default_swarm_name")]
     pub name: String,
@@ -215,7 +213,7 @@ impl SwarmSpec {
                             for item in items {
                                 let Some((k, v)) = item.split_once('=') else {
                                     return Err(AibError::msg(format!(
-                                        "swarm.toml line {line_no}: env entry `{item}` must be `KEY=VALUE`"
+                                        "swarm.toml line {line_no}: an env entry must be `KEY=VALUE`"
                                     )));
                                 };
                                 agent.env.push((k.to_string(), v.to_string()));
@@ -372,7 +370,7 @@ fn parse_toml_string(val: &str, line_no: usize) -> AibResult<String> {
                 }
             } else if ch == '"' {
                 return Err(AibError::msg(format!(
-                    "swarm.toml line {line_no}: unescaped quote in string `{val}`"
+                    "swarm.toml line {line_no}: unescaped quote in a string"
                 )));
             } else {
                 out.push(ch);
@@ -387,7 +385,7 @@ fn parse_toml_string(val: &str, line_no: usize) -> AibResult<String> {
         Ok(inner.to_string())
     } else {
         Err(AibError::msg(format!(
-            "swarm.toml line {line_no}: expected quoted string, got `{val}`"
+            "swarm.toml line {line_no}: expected a quoted string"
         )))
     }
 }
@@ -403,7 +401,7 @@ fn parse_toml_u64(val: &str, line_no: usize) -> AibResult<u64> {
 fn parse_toml_string_array(val: &str, line_no: usize) -> AibResult<Vec<String>> {
     let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
         return Err(AibError::msg(format!(
-            "swarm.toml line {line_no}: expected array `[...]`, got `{val}`"
+            "swarm.toml line {line_no}: expected an array `[...]`"
         )));
     };
     let trimmed = inner.trim();
