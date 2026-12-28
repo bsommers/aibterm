@@ -160,3 +160,103 @@ fn seeded_mutation_fuzz_neither_panics_nor_hangs() {
         Err(e) => panic!("parser hung or died: {e}"),
     }
 }
+
+#[test]
+fn strings_with_stray_quotes_are_rejected() {
+    for doc in [
+        r#"name = "a" "b""#,
+        r#"name = 'a' 'b'"#,
+        r#"name = """"#,
+        "[[agents]]\nid = \"a\"\nargs = [\"-c\" \"ls\"]",
+    ] {
+        let got = parse(doc);
+        assert!(got.is_err(), "accepted {doc:?}: {got:?}");
+    }
+}
+
+#[test]
+fn duplicate_keys_are_rejected() {
+    for doc in [
+        "name = \"a\"\nname = \"b\"",
+        "[[agents]]\nid = \"a\"\nid = \"b\"",
+    ] {
+        assert!(parse(doc).is_err(), "accepted {doc:?}");
+    }
+}
+
+#[test]
+fn expanded_agent_ids_are_unique() {
+    for doc in [
+        "[[agents]]\nid=\"w\"\n[[agents]]\nid=\"w\"",
+        "[[agents]]\nid=\"w\"\ncount=2\n[[agents]]\nid=\"w-1\"",
+    ] {
+        if let Ok(agents) = parse(doc).unwrap().expand_agents() {
+            let mut ids: Vec<_> = agents.iter().map(|a| a.id.clone()).collect();
+            ids.sort();
+            let n = ids.len();
+            ids.dedup();
+            assert_eq!(ids.len(), n, "duplicate ids from {doc:?}");
+        }
+    }
+}
+
+#[test]
+fn empty_agent_list_is_an_error() {
+    for doc in ["", "[swarm]\nname = \"x\""] {
+        assert!(parse(doc).unwrap().expand_agents().is_err(), "{doc:?}");
+    }
+}
+
+/// The wire form stays open to fields that a newer client may send.
+#[test]
+fn a_json_spec_ignores_fields_it_does_not_know() {
+    let json = r#"{"agents":[{"id":"a","added_later":1}],"added_later":true}"#;
+    let spec: SwarmSpec = serde_json::from_str(json).unwrap();
+    assert_eq!(spec.agents[0].id, "a");
+}
+
+/// A parse error names the line and never repeats a value: an `env` entry may be a token.
+#[test]
+fn parse_errors_do_not_repeat_values() {
+    for line in [
+        r#"env = ["TOKEN=very-secret" "x"]"#,
+        r#"env = ["very-secret"]"#,
+        r#"env = [very-secret]"#,
+        r#"env = "TOKEN=very-secret""#,
+        r#"args = ["very-secret\q"]"#,
+        r#"cols = very-secret"#,
+        r#"[[agents]] env = ["TOKEN=very-secret"]"#,
+    ] {
+        let err = agent(line).unwrap_err().to_string();
+        assert!(!err.contains("very-secret"), "{line}: {err}");
+        assert!(err.contains("line"), "{line}: {err}");
+    }
+}
+
+#[test]
+fn json_spec_accepts_the_documented_harness_names() {
+    for name in ["opencode", "cursor-agent"] {
+        let json = format!(r#"{{"agents":[{{"id":"a","harness":"{name}"}}]}}"#);
+        let spec: SwarmSpec = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(spec.agents[0].harness, HarnessKind::parse(name));
+    }
+}
+
+#[test]
+fn a_bare_unknown_harness_is_refused_but_a_program_path_is_kept() {
+    let err = agent(r#"harness = "cluade""#).unwrap_err().to_string();
+    assert!(err.contains("line 3") && err.contains("cluade"), "{err}");
+    assert_eq!(
+        agent(r#"harness = "/Opt/Tool""#).unwrap().harness,
+        HarnessKind::Custom("/Opt/Tool".into())
+    );
+}
+
+#[test]
+fn empty_array_elements_and_a_zero_count_are_rejected() {
+    for line in [r#"args = [,]"#, r#"args = ["a",,"b"]"#, r#"args = [,"a"]"#] {
+        assert!(agent(line).is_err(), "accepted {line}");
+    }
+    let spec: SwarmSpec = serde_json::from_str(r#"{"agents":[{"id":"a","count":0}]}"#).unwrap();
+    assert!(spec.expand_agents().is_err());
+}

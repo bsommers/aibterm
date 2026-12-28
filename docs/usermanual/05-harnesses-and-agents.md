@@ -18,6 +18,8 @@ aibterm harness signal <id> restart
 Phase 1 **spawn**: `shell`, `cursor-agent`, `claude`, `opencode` (when binary on PATH).  
 Phase 1 **detect-only**: `grok`, `agy`, `pi`, `devin`.
 
+**Harness names.** `aibterm harness spawn` and the `harness` key of a swarm manifest take a harness name or the path of a program. The names are `shell`, `cursor-agent` (also `cursor_agent`, `cursor`, `agent`), `claude` and `opencode` (also `open_code`), in any letter case. A program must be written with a slash, for example `./tool` or `/usr/bin/htop`. A word that is neither a harness name nor a path is refused as an unknown harness, so a misspelled name is not run as a program. The detect-only names are known but cannot be started. The MCP tool `harness_spawn` takes only the names its schema lists and no path. A JSON swarm spec names a program as `{"custom": "PROGRAM"}`; there the slash is not required, and a program that cannot be executed is refused (see [Which program runs](02-daemon-and-sessions.md#session-lifecycle)). Replies and `--json` output show the names `cursor_agent` and `open_code`.
+
 ## Supervision & swarms
 
 `AgentMeta` tracks `agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, and `restart_count`. A background supervisor acts when a session's program ends by itself, according to `restart_policy`, and trips `CrashLoop` after `AIBTERM_CRASH_LOOP_MAX` (default `5`) restarts within `AIBTERM_CRASH_LOOP_WINDOW_SECS` (default `60`).
@@ -53,6 +55,10 @@ restart_policy = "never"
 ```
 
 The [manifest parser](../../crates/aibterm-core/src/swarm.rs) supports a subset of TOML. Use quoted strings and unique IDs. The example expands to `worker-1` and `worker-2`. At most 64 agents may be expanded. Optional agent fields include `parent`, `group`, `cwd`, `args`, `env` (an array of `KEY=value` strings), `cols` and `rows`. Keep secrets out of saved manifests.
+
+A manifest is refused, and nothing is started, when it has a key the parser does not know, a key given twice in one table, an empty array element such as `[,]`, an unescaped quote inside a string, `count = 0`, two agents with the same id after expansion, or no agents. A manifest written for an earlier version may need a correction, most often `harness = "bash"`, which is now written as a path (`harness = "/bin/bash"`). A parse error names the line. When the parser cannot read a value (a string, an array, a number or an `env` entry), the error does not repeat it, because it could be a token. An unknown harness, layout or restart policy is named in the error.
+
+**What a launch checks.** Before the first agent is started, the daemon checks every agent: terminal size, working directory, harness and program. If one of them cannot be started, nothing is started and the error names the agent. If an agent still fails to start after this check (for example because its program was removed in the meantime), the launch stops there. The agents that did start keep running, and the error names them with their session ids and lists the agents that were not started. Stop those sessions, or correct the manifest and launch only the missing agents; launching the whole manifest again starts the running agents a second time.
 
 Launch and inspect the group with the following commands. To clean up, match each agent to its session and use `aibterm session kill ID` for those shells.
 

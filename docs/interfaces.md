@@ -22,7 +22,7 @@ Inspect `result.content` and `result.isError` as well as JSON-RPC errors. After 
 
 The following inventory comes from `tools/list`. Check each tool's `inputSchema` for types and constraints. A dash means no fields in that category.
 
-Arguments are checked against the tool's `inputSchema` before the daemon is contacted. A call is refused with `isError: true`, naming the argument, when it has an argument the schema does not list, a value of the wrong JSON type (an explicit `null` included), a number out of range, a value outside an enumeration (enumerations are case-sensitive and take no aliases) or a missing required argument. A relative `cwd` is resolved against the MCP server's own working directory; `harness_spawn` without `cwd` uses that directory.
+Arguments are checked against the tool's `inputSchema` before the daemon is contacted. A call is refused with `isError: true`, naming the argument, when it has an argument the schema does not list, a value of the wrong JSON type (an explicit `null` included), a number out of range, a value outside an enumeration (enumerations are case-sensitive and take no aliases; the `kind` of `harness_spawn` lists both spellings of two harnesses, `cursor-agent` or `cursor_agent` and `opencode` or `open_code`) or a missing required argument. A relative `cwd` is resolved against the MCP server's own working directory; `harness_spawn` without `cwd` uses that directory.
 
 | Tool | Required fields | Optional fields |
 |---|---|---|
@@ -54,7 +54,7 @@ Arguments are checked against the tool's `inputSchema` before the daemon is cont
 | `harness_signal` | `id` | `signal` |
 | `harness_list` | — | — |
 
-For `swarm_launch` provide a structured `spec` or a `toml` string. For a new terminal, call `session_create`, store the returned ID, and use it for `session_write` and `session_screen`. Send an actual newline at the end of a command in the JSON string using `\n`. Poll for expected output with a deadline. A terminal echo alone does not prove a command completed.
+For `swarm_launch` provide a structured `spec` or a `toml` string. In `spec`, an agent's `harness` is `shell`, `claude`, `cursor-agent` or `cursor_agent`, `opencode` or `open_code`, or `{"custom": "PROGRAM"}` for another program. The daemon checks every agent before it starts the first one. If a start still fails after that, the error lists the agents that are running, with their session ids, and the agents that were not started; read it before you launch again. For a new terminal, call `session_create`, store the returned ID, and use it for `session_write` and `session_screen`. Send an actual newline at the end of a command in the JSON string using `\n`. Poll for expected output with a deadline. A terminal echo alone does not prove a command completed.
 
 ## Daemon wire format
 
