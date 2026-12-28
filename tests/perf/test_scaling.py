@@ -40,7 +40,8 @@ def test_list_and_batched_screens_against_session_count(box, record):
 
 def test_create_cost_does_not_grow_with_session_count(box, record):
     """Creating a session stays cheap as the session count grows."""
-    box.start()
+    # More sessions than the default limit allows.
+    box.start(env={"AIBTERM_MAX_SESSIONS": "200"})
     with box.rpc(timeout=60) as rpc:
         samples = timed(lambda: box.new_session(rpc), 150)
     early = statistics.median(samples[5:30])
