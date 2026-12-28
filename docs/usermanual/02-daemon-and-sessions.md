@@ -46,6 +46,12 @@ aibterm session screen <id>
 aibterm session kill <id>
 ```
 
+**Working directory.** A session starts in the directory you run the command from, or in `--cwd DIR`. The CLI resolves a relative `--cwd` against your current directory and sends an absolute path. The daemon refuses a path that is relative, does not exist or is not a directory, and starts nothing. When the daemon runs on another machine (TCP or an SSH tunnel), your local directory is sent as it is: pass `--cwd` with a directory that exists there. A session that the daemon starts again itself (journal restore, checkpoint restore, supervisor or harness restart) and whose directory has been removed starts in the daemon's data directory instead of being lost.
+
+**Local clients and `--listen`.** A daemon started with `--listen` requires its token on the Unix socket too. A local client that was given no token reads `auth.token` from the aibterm home directory, provided the file is a regular file owned by you with mode `0600` and the socket's peer runs as your user. Over TCP the token is never read from that file: set `AIBTERM_TOKEN`.
+
+**Timeouts.** A client waits 30 seconds for a reply, plus any wait the request itself asks for (`mail recv --wait-ms`, a swarm's stagger). After a timeout the request may still have been carried out; the client drops that connection and opens a new one for the next call.
+
 Screen output comes from `ghostty-vt` (plain viewport text by default; styled screens and `since_generation` / `ScreensRead` batching are used by TUI and GUI).
 
 Limits:

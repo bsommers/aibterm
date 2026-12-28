@@ -13,6 +13,8 @@ aibterm harness spawn cursor-agent
 aibterm harness signal <id> restart
 ```
 
+`aibterm harness spawn <kind> [--cwd DIR]` starts the harness in the directory you run the command from, or in `--cwd DIR` (resolved against your directory; see [Working directory](02-daemon-and-sessions.md#session-lifecycle)). In a swarm manifest, a relative `cwd` is resolved against the directory you run `aibterm swarm launch` from, not against the manifest's location. A request that names no directory at all (a raw protocol client) starts in the home directory.
+
 Phase 1 **spawn**: `shell`, `cursor-agent`, `claude`, `opencode` (when binary on PATH).  
 Phase 1 **detect-only**: `grok`, `agy`, `pi`, `devin`.
 

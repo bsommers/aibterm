@@ -11,6 +11,8 @@
 | Installer cannot find release files | Cargo output was redirected | Export `CARGO_TARGET_DIR` before building and installing |
 | GUI still shows old behavior | A running process or earlier PATH entry is stale | Check `command -v aibterm-gui`, reopen the client and review [upgrade instructions](../running.md#upgrade-or-remove) |
 | TCP auth failure | Missing/wrong token | Read `~/.aibterm/auth.token`; set `AIBTERM_TOKEN` |
+| `working directory ... cannot be used` | The directory sent to the daemon does not exist there (often: a remote daemon and your local directory) | Pass `--cwd` with a directory on the daemon's machine |
+| `refusing token file` | `auth.token` is a symlink, not yours, or readable by group or others | Restore a regular file with mode `0600`, or set `AIBTERM_TOKEN` |
 | `harness is detect-only` | grok/agy/pi/devin spawn | Use shell/claude/opencode/cursor-agent in Phase 1 |
 | `harness not available` | Binary not on PATH | Install agent CLI or use `shell` |
 | Screen empty after write | Race / shell prompt | Sleep briefly; use `/bin/sh` + `printf` |

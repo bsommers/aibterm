@@ -22,6 +22,8 @@ Inspect `result.content` and `result.isError` as well as JSON-RPC errors. After 
 
 The following inventory comes from `tools/list`. Check each tool's `inputSchema` for types and constraints. A dash means no fields in that category.
 
+Arguments are checked against the tool's `inputSchema` before the daemon is contacted. A call is refused with `isError: true`, naming the argument, when it has an argument the schema does not list, a value of the wrong JSON type (an explicit `null` included), a number out of range, a value outside an enumeration (enumerations are case-sensitive and take no aliases) or a missing required argument. A relative `cwd` is resolved against the MCP server's own working directory; `harness_spawn` without `cwd` uses that directory.
+
 | Tool | Required fields | Optional fields |
 |---|---|---|
 | `daemon_status` | — | — |
@@ -73,5 +75,7 @@ The response echoes `id` and includes `v` and `result`. The `result.ok` discrimi
 | `admin` | All commands, including shutdown, session kill, restore, garbage collection, live dead-letter replay and swarm launch |
 
 See [the permission match](../crates/aibterm-daemon/src/server.rs). Scopes apply to commands across the daemon. They do not isolate individual sessions. Screen reads and dead-letter listings can expose sensitive content. Session input can execute shell commands as the daemon user. Use separate OS accounts for mutually untrusted operators.
+
+Local clients on the Unix socket that were given no token use the token in `auth.token` automatically (the file must be a regular file owned by the caller with mode `0600`); TCP clients must be given the token (`AIBTERM_TOKEN`).
 
 Without primary or scoped tokens, the local socket grants administrative access to callers that can reach it. With TCP enabled and no explicit primary token, the daemon generates one in `auth.token`. Keep TCP on loopback and use [SSH forwarding](how-to.md#ssh-remote).
