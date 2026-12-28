@@ -234,16 +234,29 @@ async fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    set_terminal_modes(&mut stdout, true)?;
+    if let Err(e) = set_terminal_modes(&mut stdout, true) {
+        let _ = disable_raw_mode();
+        return Err(e.into());
+    }
+    let _terminal_guard = TerminalGuard;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let result = run_loop(&mut terminal, &mut app).await;
-
-    disable_raw_mode()?;
-    set_terminal_modes(terminal.backend_mut(), false)?;
-    terminal.show_cursor()?;
+    drop(terminal);
+    drop(_terminal_guard);
     result
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = set_terminal_modes(&mut stdout, false);
+        let _ = execute!(stdout, crossterm::cursor::Show);
+    }
 }
 
 fn set_terminal_modes(w: &mut impl io::Write, enable: bool) -> io::Result<()> {
@@ -886,7 +899,12 @@ fn layout_panes(
 fn pane_at(panes: &[(SessionId, Rect)], col: u16, row: u16) -> Option<SessionId> {
     panes
         .iter()
-        .find(|(_, r)| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
+        .find(|(_, r)| {
+            col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
+        })
         .map(|(id, _)| *id)
 }
 
@@ -1399,5 +1417,27 @@ mod palette_tests {
         set_terminal_modes(&mut disabled, false).unwrap();
         let disabled_str = String::from_utf8(disabled).unwrap();
         assert!(disabled_str.contains("\x1b[?2004l"));
+    }
+
+    #[test]
+    fn split_rect_handles_tiny_areas_and_bad_ratios() {
+        let zero = split_rect(Rect::new(0, 0, 0, 0), SplitDir::Vertical, 0.5);
+        assert_eq!(zero, (Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)));
+
+        let one = split_rect(Rect::new(2, 3, 1, 1), SplitDir::Horizontal, 0.5);
+        assert_eq!(one, (Rect::new(2, 3, 1, 1), Rect::new(2, 4, 1, 0)));
+
+        let nan = split_rect(Rect::new(0, 0, 100, 20), SplitDir::Vertical, f32::NAN);
+        assert_eq!(nan, (Rect::new(0, 0, 50, 20), Rect::new(50, 0, 50, 20)));
+
+        let low = split_rect(Rect::new(0, 0, 100, 20), SplitDir::Vertical, -2.0);
+        assert_eq!(low, (Rect::new(0, 0, 5, 20), Rect::new(5, 0, 95, 20)));
+
+        let high = split_rect(Rect::new(0, 0, 100, 20), SplitDir::Vertical, 5.0);
+        assert_eq!(high, (Rect::new(0, 0, 95, 20), Rect::new(95, 0, 5, 20)));
+
+        let max_rect = Rect::new(u16::MAX - 2, u16::MAX - 2, 10, 10);
+        let id = SessionId::new();
+        assert_eq!(pane_at(&[(id, max_rect)], u16::MAX, u16::MAX), None);
     }
 }
