@@ -237,6 +237,10 @@ fn main() -> Result<()> {
             anyhow::bail!("unix sockets are not supported on this platform")
         };
 
+        // From here on, a program that ends is taken to have been stopped with
+        // the daemon, not to have finished: it runs again on the next start.
+        state.lock().await.begin_shutdown();
+
         // Graceful exit: best-effort shutdown autocheckpoint for changed sessions,
         // flush final session metadata to journal, drain sessions under lock,
         // kill outside lock, and remove socket.

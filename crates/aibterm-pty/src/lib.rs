@@ -26,6 +26,16 @@ impl PtyKiller {
     }
 }
 
+/// How a child process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtyExit {
+    /// The exit code as the PTY layer reports it. A process ended by a
+    /// signal is reported with code 1, so use `success` to tell failure.
+    pub code: Option<i32>,
+    /// True only for a normal exit with code 0.
+    pub success: bool,
+}
+
 pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -191,6 +201,18 @@ impl PtySession {
 
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// How the child ended, or `None` while it is still running (or when its
+    /// status cannot be read).
+    pub fn try_exit(&mut self) -> Option<PtyExit> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(PtyExit {
+                code: i32::try_from(status.exit_code()).ok(),
+                success: status.success(),
+            }),
+            _ => None,
+        }
     }
 
     pub fn kill(&mut self) -> PtyResult<()> {

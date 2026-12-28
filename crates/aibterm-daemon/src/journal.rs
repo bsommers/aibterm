@@ -1,7 +1,8 @@
 //! Crash-safe session & layout journal (`sessions.json`).
 
 use aibterm_core::{
-    atomic_write, ensure_private_dir, sessions_journal_path, AgentMeta, LayoutSpec, SessionId,
+    atomic_write, ensure_private_dir, sessions_journal_path, AgentMeta, AgentRestartPolicy,
+    LayoutSpec, SessionId,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -34,6 +35,36 @@ pub struct SessionRecord {
     pub shim_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shim_nonce: Option<String>,
+    /// Present when the session's program had ended by itself when the
+    /// journal was written. Such a session is started again only when its
+    /// restart policy asks for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<EndedRecord>,
+}
+
+/// How a journalled session's program ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedRecord {
+    /// The exit code, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    /// Whether the exit code was 0; absent while the status was not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+}
+
+impl SessionRecord {
+    /// Whether a daemon start runs this session's program again.
+    pub fn runs_again(&self) -> bool {
+        let Some(ended) = self.ended else {
+            return true;
+        };
+        match self.agent_meta.restart_policy {
+            AgentRestartPolicy::Never => false,
+            AgentRestartPolicy::OnFailure => ended.success == Some(false),
+            AgentRestartPolicy::Always => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,6 +196,7 @@ mod tests {
                     shim_sock: Some("/tmp/s1.sock".into()),
                     shim_pid: Some(4242),
                     shim_nonce: Some("0123456789abcdef0123456789abcdef".into()),
+                    ended: None,
                 },
                 SessionRecord {
                     id: id2,
@@ -179,6 +211,7 @@ mod tests {
                     shim_sock: None,
                     shim_pid: None,
                     shim_nonce: None,
+                    ended: None,
                 },
             ],
             layout: auto_layout(AutoLayoutMode::Tile, &[id1, id2]),

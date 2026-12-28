@@ -202,7 +202,7 @@ fn all_commands() -> Vec<Command> {
         C::AgentList { group: None },
         C::AgentMetaUpdate {
             id,
-            agent_meta: AgentMeta::default(),
+            agent_meta: AgentMetaPatch::default(),
         },
         C::SwarmLaunch {
             spec: SwarmSpec::default(),

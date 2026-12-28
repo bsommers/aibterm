@@ -478,3 +478,46 @@ async fn respawn_survives_a_removed_directory() {
         }
     }
 }
+
+#[tokio::test]
+async fn partial_meta_update_keeps_restart_policy() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    let update = |patch| Command::AgentMetaUpdate {
+        id,
+        agent_meta: patch,
+    };
+    call(
+        &mut c,
+        update(AgentMetaPatch {
+            restart_policy: Some(AgentRestartPolicy::Always),
+            ..Default::default()
+        }),
+    )
+    .await;
+    call(
+        &mut c,
+        update(AgentMetaPatch {
+            label: Some("renamed".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let meta = info(&mut c, id).await.agent_meta;
+    assert_eq!(meta.label.as_deref(), Some("renamed"));
+    assert_eq!(meta.restart_policy, AgentRestartPolicy::Always);
+    // The policy can still be switched off explicitly.
+    call(
+        &mut c,
+        update(AgentMetaPatch {
+            restart_policy: Some(AgentRestartPolicy::Never),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(
+        info(&mut c, id).await.agent_meta.restart_policy,
+        AgentRestartPolicy::Never
+    );
+}

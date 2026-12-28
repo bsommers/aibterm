@@ -43,3 +43,207 @@ async fn failing_child_restarts_up_to_the_budget() {
         assert_eq!(n, 2, "{policy:?}");
     }
 }
+
+#[tokio::test]
+async fn on_failure_does_not_rerun_a_successful_child() {
+    let d = Daemon::start_with(&[("AIBTERM_CRASH_LOOP_MAX", "1")]);
+    let mut c = d.client().await;
+    let log = d.path().join("runs.log");
+    let cmd = format!("echo run >> '{}'; exit 0", log.display());
+    spawn_agent(&mut c, AgentRestartPolicy::OnFailure, cmd).await;
+    let deadline = Instant::now() + LIMIT;
+    while runs(&log) == 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Several supervisor ticks (500 ms each).
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(runs(&log), 1);
+}
+
+/// PIDs of live processes whose command line mentions `marker`.
+fn procs_with(marker: &str) -> usize {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            std::fs::read(e.path().join("cmdline"))
+                .is_ok_and(|b| String::from_utf8_lossy(&b).contains(marker))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn kill_during_supervisor_restart_stays_killed() {
+    const AGENTS: usize = 40;
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let die = d.path().join("die");
+    let cmd = format!(
+        "while [ ! -e '{}' ]; do sleep 0.02; done; rm -f /nonexistent; exit 1",
+        die.display()
+    );
+    let mut ids = Vec::new();
+    for _ in 0..AGENTS {
+        ids.push(spawn_agent(&mut c, AgentRestartPolicy::Always, cmd.clone()).await);
+    }
+    std::fs::write(&die, "").unwrap();
+    let deadline = Instant::now() + LIMIT;
+    // restart_count is bumped when the supervisor collects its jobs, before
+    // any of them is respawned: kill everything the moment that is visible.
+    while !sessions(&mut c)
+        .await
+        .iter()
+        .any(|s| s.agent_meta.restart_count > 0)
+    {
+        assert!(Instant::now() < deadline, "no restart observed");
+    }
+    std::fs::remove_file(&die).unwrap();
+    for id in &ids {
+        let r = call(&mut c, Command::SessionKill { id: *id }).await;
+        assert_eq!(r, CommandResult::Empty);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let back = sessions(&mut c).await.len();
+    let procs = procs_with(&die.display().to_string());
+    let journal = std::fs::read_to_string(d.path().join("sessions.json")).unwrap();
+    let journalled = ids
+        .iter()
+        .filter(|id| journal.contains(&id.to_string()))
+        .count();
+    // Release any survivors before asserting.
+    std::fs::write(&die, "").unwrap();
+    assert_eq!(
+        (back, procs, journalled),
+        (0, 0, 0),
+        "(sessions, processes, journal entries) after killing all {AGENTS}"
+    );
+}
+
+#[tokio::test]
+async fn on_failure_restarts_a_child_ended_by_a_signal() {
+    let d = Daemon::start_with(&[("AIBTERM_CRASH_LOOP_MAX", "1")]);
+    let mut c = d.client().await;
+    let log = d.path().join("runs.log");
+    let cmd = format!("echo run >> '{}'; kill -KILL $$", log.display());
+    let id = spawn_agent(&mut c, AgentRestartPolicy::OnFailure, cmd).await;
+    wait_status(&mut c, id, AgentStatus::CrashLoop).await;
+    assert_eq!(runs(&log), 2);
+}
+
+/// Waits until the daemon's journal says that a program has ended.
+fn wait_end_journalled(d: &Daemon) {
+    let journal = d.path().join("sessions.json");
+    let deadline = Instant::now() + LIMIT;
+    while !std::fs::read_to_string(&journal).is_ok_and(|j| j.contains("\"ended\"")) {
+        assert!(Instant::now() < deadline, "the end was never journalled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs a program that exits with `code` under `policy` until the supervisor
+/// has settled it, restarts the daemon (`gracefully` or after a SIGKILL) and
+/// returns how often the program ran before and after, and whether the
+/// session is still listed.
+async fn runs_across_a_daemon_restart(
+    policy: AgentRestartPolicy,
+    code: i32,
+    settled: AgentStatus,
+    gracefully: bool,
+) -> (usize, usize, bool) {
+    let mut d = Daemon::start_with(&[("AIBTERM_CRASH_LOOP_MAX", "1")]);
+    let mut c = d.client().await;
+    let log = d.path().join("runs.log");
+    let cmd = format!("echo run >> '{}'; exit {code}", log.display());
+    let id = spawn_agent(&mut c, policy, cmd).await;
+    wait_status(&mut c, id, settled).await;
+    wait_end_journalled(&d);
+    let before = runs(&log);
+    drop(c);
+    if gracefully {
+        // A program that ends just before the daemon stops is taken to have
+        // been stopped with it; this one ended well before.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(d.sigterm(LIMIT), "daemon did not exit");
+    }
+    d.restart(&[]);
+    let mut c = d.client().await;
+    // Restoring happens before the daemon serves; give a restored shell time
+    // to reach its first command.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let listed = sessions(&mut c).await.iter().any(|s| s.id == id);
+    (before, runs(&log), listed)
+}
+
+#[tokio::test]
+async fn a_finished_program_is_not_run_again_when_the_daemon_restarts() {
+    use AgentRestartPolicy::{Never, OnFailure};
+    for (policy, code, gracefully) in [
+        (Never, 0, false),
+        (Never, 3, false),
+        (Never, 0, true),
+        (OnFailure, 0, false),
+    ] {
+        let got = runs_across_a_daemon_restart(policy, code, AgentStatus::Exited, gracefully).await;
+        assert_eq!(
+            got,
+            (1, 1, false),
+            "{policy:?}, exit {code}, graceful {gracefully}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_supervised_program_that_failed_runs_again_when_the_daemon_restarts() {
+    for policy in [AgentRestartPolicy::OnFailure, AgentRestartPolicy::Always] {
+        let (before, after, listed) =
+            runs_across_a_daemon_restart(policy, 1, AgentStatus::CrashLoop, false).await;
+        assert_eq!(before, 2, "{policy:?}");
+        assert!(
+            after > before && listed,
+            "{policy:?}: {after} runs, listed {listed}"
+        );
+    }
+}
+
+/// A service manager signals the daemon and its sessions at the same moment.
+/// Such a session did not finish: it must be there again after the restart.
+#[tokio::test]
+async fn a_session_stopped_together_with_the_daemon_comes_back() {
+    let mut d = Daemon::start();
+    let mut c = d.client().await;
+    let pidfile = d.path().join("child.pid");
+    let cmd = format!("echo $$ >> '{}'; exec sleep 600", pidfile.display());
+    let id = spawn_agent(&mut c, AgentRestartPolicy::Never, cmd).await;
+    let pids = || -> Vec<i32> {
+        std::fs::read_to_string(&pidfile)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    };
+    let deadline = Instant::now() + LIMIT;
+    while pids().is_empty() {
+        assert!(Instant::now() < deadline, "the program never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(c);
+    // Hold the daemon still so that both signals are pending at once.
+    d.signal(libc::SIGSTOP);
+    unsafe { libc::kill(pids()[0], libc::SIGKILL) };
+    d.signal(libc::SIGTERM);
+    d.signal(libc::SIGCONT);
+    assert!(d.sigterm(LIMIT), "daemon did not exit");
+    d.restart(&[]);
+    let mut c = d.client().await;
+    let deadline = Instant::now() + LIMIT;
+    while pids().len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the program was not started again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(info(&mut c, id).await.alive);
+}

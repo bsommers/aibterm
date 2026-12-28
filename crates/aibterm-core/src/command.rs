@@ -487,6 +487,30 @@ pub struct AgentMeta {
     pub restart_count: u32,
 }
 
+/// Changes to a session's agent metadata. Only the fields that are present
+/// are changed; `status` and `restart_count` belong to the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AgentMetaPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_policy: Option<AgentRestartPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MailMessage {
     pub subject: String,
@@ -812,7 +836,7 @@ pub enum Command {
     },
     AgentMetaUpdate {
         id: SessionId,
-        agent_meta: AgentMeta,
+        agent_meta: AgentMetaPatch,
     },
     SwarmLaunch {
         spec: crate::SwarmSpec,

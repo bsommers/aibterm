@@ -32,6 +32,11 @@ pub struct DaemonState {
     journal_startup_error: Option<String>,
     journal_writes_blocked: bool,
     unrestored_sessions: Vec<SessionRecord>,
+    /// Source of `Session::restart_attempt` values.
+    restart_attempts: u64,
+    /// Set when shutdown begins: programs that end from then on (or just
+    /// before) are journalled as still running, see `begin_shutdown`.
+    ends_before: Option<Instant>,
     pub restored_sessions: usize,
     pub harnesses: Registry,
     pub started: Instant,
@@ -81,6 +86,8 @@ impl DaemonState {
             journal_startup_error: None,
             journal_writes_blocked: false,
             unrestored_sessions: Vec::new(),
+            restart_attempts: 0,
+            ends_before: None,
             restored_sessions: 0,
             harnesses: Registry::new(),
             started: Instant::now(),
@@ -97,6 +104,17 @@ impl DaemonState {
             shutdown: Arc::new(Notify::new()),
             kill_on_exit: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Marks the start of shutdown; call it before the last journal write.
+    /// Whatever stops the daemon often stops its sessions at the same moment
+    /// (a service manager signals the whole group), so a program that ends
+    /// from `SHUTDOWN_END_GRACE` before this call onwards is journalled as
+    /// running and comes back on the next start.
+    pub fn begin_shutdown(&mut self) {
+        let now = Instant::now();
+        self.ends_before
+            .get_or_insert(now.checked_sub(SHUTDOWN_END_GRACE).unwrap_or(now));
     }
 
     pub fn check_auth(&self, auth: &Option<String>) -> Result<AuthScope, AibError> {
@@ -277,8 +295,13 @@ fn respawn_dir(saved: &str) -> PathBuf {
     data_dir()
 }
 
+/// See `DaemonState::begin_shutdown`.
+const SHUTDOWN_END_GRACE: Duration = Duration::from_secs(1);
+
 struct RestartJob {
     id: SessionId,
+    /// `Session::restart_attempt` of the session this job was made for.
+    attempt: u64,
     cwd: String,
     argv: Vec<String>,
     cols: u16,
@@ -289,9 +312,12 @@ struct RestartJob {
     timestamps: Vec<Instant>,
 }
 
-/// Supervise exited sessions: mark `Exited` when policy is `Never`, or restart
-/// in-place preserving `SessionId` up to `max_restarts` within `window_secs`
-/// before tripping `AgentStatus::CrashLoop`.
+/// Supervise sessions whose program ended by itself. `never` marks them
+/// `Exited`; `always` restarts them; `on_failure` restarts them only after a
+/// known failure (a non-zero exit code or a signal) and otherwise marks them
+/// `Exited`. A restart keeps the `SessionId` and happens at most
+/// `max_restarts` times within `window_secs` before the session is set to
+/// `AgentStatus::CrashLoop`.
 pub async fn supervise_agents(
     state: &Arc<Mutex<DaemonState>>,
     max_restarts: usize,
@@ -299,12 +325,25 @@ pub async fn supervise_agents(
 ) {
     let window = Duration::from_secs(window_secs.max(1));
     let now = Instant::now();
-    let to_restart: Vec<RestartJob> = {
-        let mut st = state.lock().await;
+    // The journal records which programs have ended and how.
+    let mut journal_stale = false;
+    let (to_restart, backend): (Vec<RestartJob>, _) = {
+        let mut guard = state.lock().await;
+        let DaemonState {
+            sessions,
+            restart_attempts,
+            pty_backend,
+            ..
+        } = &mut *guard;
         let mut jobs = Vec::new();
-        for (id, s) in st.sessions.iter_mut() {
+        for (id, s) in sessions.iter_mut() {
             if s.is_alive() {
                 continue;
+            }
+            let exit = s.ended().and_then(|ended| ended.exit);
+            if s.end_noted != Some(exit) {
+                s.end_noted = Some(exit);
+                journal_stale = true;
             }
             if matches!(
                 s.agent_meta.status,
@@ -312,50 +351,66 @@ pub async fn supervise_agents(
             ) {
                 continue;
             }
-            match s.agent_meta.restart_policy {
-                AgentRestartPolicy::Never => {
+            let restart = match s.agent_meta.restart_policy {
+                AgentRestartPolicy::Never => false,
+                AgentRestartPolicy::Always => true,
+                AgentRestartPolicy::OnFailure => match exit {
+                    Some(exit) => !exit.success,
+                    // The exit status is not known yet: decide on a later pass.
+                    None => continue,
+                },
+            };
+            if !restart {
+                if s.agent_meta.status != AgentStatus::Exited {
                     s.agent_meta.status = AgentStatus::Exited;
+                    journal_stale = true;
                 }
-                AgentRestartPolicy::OnFailure | AgentRestartPolicy::Always => {
-                    s.restart_timestamps
-                        .retain(|t| now.duration_since(*t) <= window);
-                    if s.restart_timestamps.len() >= max_restarts {
-                        tracing::warn!(
-                            session_id = %id,
-                            restarts = s.restart_timestamps.len(),
-                            window_secs,
-                            "agent tripped crash-loop breaker"
-                        );
-                        s.agent_meta.status = AgentStatus::CrashLoop;
-                        continue;
-                    }
-                    s.restart_timestamps.push(now);
-                    s.agent_meta.restart_count = s.agent_meta.restart_count.saturating_add(1);
-                    s.agent_meta.status = AgentStatus::Running;
-                    jobs.push(RestartJob {
-                        id: *id,
-                        cwd: s.cwd.clone(),
-                        argv: s.argv.clone(),
-                        cols: s.cols,
-                        rows: s.rows,
-                        env: s.env.clone(),
-                        agent_meta: s.agent_meta.clone(),
-                        created_at: s.created_at.clone(),
-                        timestamps: s.restart_timestamps.clone(),
-                    });
-                }
+                continue;
             }
+            s.restart_timestamps
+                .retain(|t| now.duration_since(*t) <= window);
+            if s.restart_timestamps.len() >= max_restarts {
+                tracing::warn!(
+                    session_id = %id,
+                    restarts = s.restart_timestamps.len(),
+                    window_secs,
+                    "agent tripped crash-loop breaker"
+                );
+                s.agent_meta.status = AgentStatus::CrashLoop;
+                journal_stale = true;
+                continue;
+            }
+            s.restart_timestamps.push(now);
+            s.agent_meta.restart_count = s.agent_meta.restart_count.saturating_add(1);
+            s.agent_meta.status = AgentStatus::Running;
+            *restart_attempts = restart_attempts.wrapping_add(1).max(1);
+            s.restart_attempt = *restart_attempts;
+            jobs.push(RestartJob {
+                id: *id,
+                attempt: s.restart_attempt,
+                cwd: s.cwd.clone(),
+                argv: s.argv.clone(),
+                cols: s.cols,
+                rows: s.rows,
+                env: s.env.clone(),
+                agent_meta: s.agent_meta.clone(),
+                created_at: s.created_at.clone(),
+                timestamps: s.restart_timestamps.clone(),
+            });
         }
-        jobs
+        (jobs, *pty_backend)
     };
 
     if to_restart.is_empty() {
+        if journal_stale {
+            persist_journal(state).await;
+        }
         return;
     }
 
-    let backend = state.lock().await.pty_backend;
     for job in to_restart {
         let id = job.id;
+        let attempt = job.attempt;
         let timestamps = job.timestamps;
         let res = run_blocking(move || {
             let program = job
@@ -381,18 +436,33 @@ pub async fn supervise_agents(
         })
         .await;
 
+        // The lock was released while the program started. The session may
+        // have been killed, restarted by request or replaced since then: the
+        // new program takes its place only if this restart is still the
+        // session's current one.
         match res {
             Ok(mut new_sess) => {
                 new_sess.restart_timestamps = timestamps;
-                let old = state.lock().await.sessions.insert(id, new_sess);
-                if let Some(old_sess) = old {
-                    let _ = tokio::task::spawn_blocking(move || drop(old_sess)).await;
-                }
+                let stale = {
+                    let mut st = state.lock().await;
+                    match st.sessions.get_mut(&id) {
+                        Some(current) if current.restart_attempt == attempt => {
+                            // Keep metadata that changed during the restart.
+                            new_sess.agent_meta = current.agent_meta.clone();
+                            std::mem::replace(current, new_sess)
+                        }
+                        _ => new_sess,
+                    }
+                };
+                // The ended session, or the new program nobody wants any more.
+                let _ = tokio::task::spawn_blocking(move || drop(stale)).await;
             }
             Err(e) => {
                 tracing::warn!(session_id = %id, error = %e, "supervisor respawn failed");
                 if let Some(s) = state.lock().await.sessions.get_mut(&id) {
-                    s.agent_meta.status = AgentStatus::CrashLoop;
+                    if s.restart_attempt == attempt {
+                        s.agent_meta.status = AgentStatus::CrashLoop;
+                    }
                 }
             }
         }
@@ -433,7 +503,7 @@ pub async fn persist_journal(state: &Arc<Mutex<DaemonState>>) {
         let mut sessions: Vec<_> = st
             .sessions
             .values()
-            .map(|s| s.to_journal_record())
+            .map(|s| s.to_journal_record(st.ends_before))
             .collect();
         // Retry failed spawns on next startup, without exposing ghost sessions in the UI.
         sessions.extend(
@@ -563,6 +633,15 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
                     }
                 }
             }
+        }
+
+        if !rec.runs_again() {
+            tracing::info!(
+                session_id = %id,
+                exit_code = ?rec.ended.and_then(|ended| ended.code),
+                "session's program had ended before the daemon stopped; not run again"
+            );
+            continue;
         }
 
         let argv = if rec.argv.is_empty() {
@@ -1510,7 +1589,9 @@ async fn dispatch_inner(
                 if let Some(rid) = agent_meta.resume_id {
                     s.agent_meta.resume_id = Some(rid);
                 }
-                s.agent_meta.restart_policy = agent_meta.restart_policy;
+                if let Some(policy) = agent_meta.restart_policy {
+                    s.agent_meta.restart_policy = policy;
+                }
                 s.info()
             };
             persist_journal(state).await;
