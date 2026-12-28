@@ -8,6 +8,13 @@ All notable changes to this project are documented in this file.
 - Added the workspace guide, operations runbook and agent protocol reference. Updated the manual, Pages examples and built-in instructions to start the daemon before checking its reachability.
 - The installer now honors absolute and workspace-relative `CARGO_TARGET_DIR` values when locating release binaries.
 
+### Mailbox
+- **A receiver that has gone away no longer consumes mail.** A waiting `mailbox_recv` kept waiting after its client had disconnected, took the next message and, without a lease, deleted it before the reply was written. The wait now ends when the peer closes the connection, and a message received without a lease is deleted only after the reply has been written; if that write fails, it goes back to the queue.
+- **Delivery is at least once.** A message can arrive a second time after a daemon crash between reply and delete, after a failed delete followed by a restart, or after an expired lease, so receivers must tolerate duplicate IDs. Without a lease the daemon cannot know that a written reply was read: use a lease when a lost message matters.
+- **Failed deletes are reported.** A delete that fails after a delivery is retried by the next receive, which returns the error until the delete works. A dead-letter replay that cannot remove the original file now returns an error that names the new message.
+- **An empty recipient is refused** by `mailbox_send`.
+- A client that closes only its sending side during a waiting receive now gets an empty reply at once.
+
 ### Supervision
 - **`on_failure` means failure.** The supervisor restarted an `on_failure` session whose program had exited with status 0. The session worker now carries the exit status (direct PTYs: from the child; shim sessions: from the shim's exit report), and `on_failure` restarts only after a non-zero exit code or a signal. While the status is not known yet, nothing is restarted.
 - **A session killed during a restart stays killed.** The replacement program was started with the state lock released and then inserted unconditionally. Each restart now carries an attempt number, checked under the lock before the new program replaces the session; otherwise the new program is stopped. Metadata and a terminal size changed during the restart are kept, and a policy set to `never` during it cancels the restart.

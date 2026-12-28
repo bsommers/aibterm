@@ -34,7 +34,15 @@ aibterm mail dead-letters [--agent session:<id>]
 aibterm mail replay <msg-id> [--dry-run]
 ```
 
-Use `--dry-run` to preview a dead-letter replay without mutating disk or queue state. A live replay writes the new pending message first, then archives the original under `~/.aibterm/mail/dead-letter/replayed/` so duplicate replays are rejected even across daemon restarts.
+Use `--dry-run` to preview a dead-letter replay without mutating disk or queue state. A live replay writes the new pending message first, then archives the original under `~/.aibterm/mail/dead-letter/replayed/` so duplicate replays are rejected even across daemon restarts. If the original dead-letter file cannot be removed, the replay still stands and the command returns an error that names the new message, so that you do not replay it twice.
+
+**Delivery is at least once.** The daemon does not drop a message it accepted, and the same message can arrive twice: after a daemon crash, after a message file could not be deleted, or after a lease expired. Receivers must tolerate duplicate message IDs.
+
+- With `--lease-ms`, the message stays stored until you `ack` it. An expired lease puts it back in the queue.
+- Without a lease, the message is removed once the reply has been written to your connection. If that write fails, it goes back to the queue. The daemon cannot know whether you read the reply: use a lease when a lost message matters.
+- A waiting receive (`--wait-ms`) ends when its client closes the connection, and takes nothing. A client that closes only its sending side while it waits gets an empty reply at once.
+- If the file of a delivered message cannot be deleted, the next receive retries the delete and fails with that error until it works. Nothing else is delivered meanwhile.
+- `mail send` refuses an empty recipient.
 
 Prefer mailbox over relying on shared chat alone ([AGENTS.md](../../AGENTS.md)).
 
