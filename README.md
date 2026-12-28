@@ -17,6 +17,8 @@
 
 ## Quickstart (macOS/Linux)
 
+**On a Mac**, you can [build a Finder application](docs/running.md#macos-app) with `./scripts/build-macos-app.sh` and open it with `open target/aibterm.app`. The app includes the daemon and PTY shim. For the CLI, TUI and MCP server, use the installer below.
+
 Install Rust through rustup and the [platform build prerequisites](docs/running.md#prerequisites). Linux needs Zig 0.17. Run these commands from the checkout. If the daemon is already running, skip the start command.
 
 ```bash
