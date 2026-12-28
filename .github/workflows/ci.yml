@@ -43,7 +43,9 @@ jobs:
         run: |
           # Everything runs the whole gate, except a pull request into main that changes
           # documentation alone. The base branch's copy of the script decides, so a pull
-          # request cannot change its own verdict. Any doubt or error means the whole gate.
+          # request that edits the script is still judged by the old one. (A pull request
+          # that edits this workflow file runs its own version of it, as on any GitHub
+          # repository.) Any doubt or error means the whole gate.
           gate=true
           if [ "$EVENT_NAME" = pull_request ] && [ "$BASE_REF" = main ] \
             && git show HEAD^1:scripts/ci-needs-gate.sh > "$RUNNER_TEMP/ci-needs-gate.sh"; then
