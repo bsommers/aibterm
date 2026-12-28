@@ -52,6 +52,8 @@ pub struct Mailbox {
     dead_letter_dir: PathBuf,
     replayed_dir: PathBuf,
     persistence_failures: u64,
+    /// Files of delivered messages whose delete failed, retried before the next receive.
+    owed_deletes: Vec<PathBuf>,
 }
 
 impl Mailbox {
@@ -147,6 +149,7 @@ impl Mailbox {
             dead_letter_dir,
             replayed_dir,
             persistence_failures: 0,
+            owed_deletes: Vec::new(),
         };
         let ops = mb.reclaim_expired();
         if !ops.is_empty() {
@@ -172,6 +175,23 @@ impl Mailbox {
 
     pub fn record_persistence_failure(&mut self) {
         self.persistence_failures = self.persistence_failures.saturating_add(1);
+    }
+
+    pub fn owe_delete(&mut self, path: PathBuf) {
+        self.owed_deletes.push(path);
+    }
+
+    pub fn owed_deletes(&self) -> Vec<MailDiskOp> {
+        self.owed_deletes
+            .iter()
+            .cloned()
+            .map(MailDiskOp::Delete)
+            .collect()
+    }
+
+    /// Call only after every op from `owed_deletes` succeeded.
+    pub fn clear_owed_deletes(&mut self) {
+        self.owed_deletes.clear();
     }
 
     /// Compute read-only mailbox health metrics without exposing message bodies,

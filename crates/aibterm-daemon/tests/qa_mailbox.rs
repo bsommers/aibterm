@@ -310,3 +310,149 @@ async fn concurrent_receivers_get_each_message_once() {
 async fn concurrent_leasing_receivers_get_each_message_once() {
     exactly_once(Some(60_000)).await;
 }
+
+#[tokio::test]
+async fn empty_recipient_is_rejected() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let r = call(
+        &mut c,
+        Command::MailboxSend {
+            to: to(""),
+            msg: msg("s", "b"),
+        },
+    )
+    .await;
+    assert!(is_error(&r), "{r:?}");
+}
+
+async fn health(c: &mut Client) -> DaemonHealth {
+    match call(c, Command::DaemonHealth).await {
+        CommandResult::DaemonHealth(h) => h,
+        other => panic!("{other:?}"),
+    }
+}
+
+const PARKED_RECV: &[u8] =
+    b"{\"v\":1,\"id\":1,\"cmd\":{\"cmd\":\"mailbox_recv\",\"agent\":\"a\",\"wait_ms\":20000}}\n";
+
+#[tokio::test]
+async fn disconnected_waiter_does_not_swallow_mail() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let mut gone = d.raw().await;
+    gone.send(PARKED_RECV).await;
+    drop(gone);
+    // Wait for the daemon to finish with the abandoned connection. Give up
+    // quietly so that a swallowed message fails the assertion below.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while health(&mut c).await.connections_active > 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(health(&mut c).await.connections_active, 1);
+    send(&mut c, "a", "precious").await;
+    let got = recv(&mut c, "a", None).await;
+    assert_eq!(got.map(|e| e.subject).as_deref(), Some("precious"));
+}
+
+/// A second request already on the wire hides the disconnect from the waiter,
+/// so the message is taken and the reply write fails.
+#[tokio::test]
+async fn mail_whose_reply_cannot_be_written_stays_deliverable() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let mut gone = d.raw().await;
+    gone.send(PARKED_RECV).await;
+    gone.send(PARKED_RECV).await;
+    drop(gone);
+    let sent = send(&mut c, "a", "precious").await;
+    // The abandoned connection ends once its write has failed.
+    let deadline = Instant::now() + LIMIT;
+    while health(&mut c).await.connections_active > 1 {
+        assert!(Instant::now() < deadline, "abandoned waiter never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let got = recv(&mut c, "a", None).await;
+    assert_eq!(got.map(|e| e.id), Some(sent.id));
+}
+
+/// The reply is written before the delete, so the delete failure is reported by
+/// the next receive.
+#[tokio::test]
+async fn receive_that_cannot_delete_is_reported_by_the_next_receive() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    send(&mut c, "a", "first").await;
+    send(&mut c, "a", "second").await;
+    let mail = d.path().join("mail");
+    set_mode(&mail, 0o500);
+    assert_eq!(recv(&mut c, "a", None).await.unwrap().subject, "first");
+    let r = call(
+        &mut c,
+        Command::MailboxRecv {
+            agent: to("a"),
+            wait_ms: None,
+            lease_ms: None,
+        },
+    )
+    .await;
+    set_mode(&mail, 0o700);
+    assert!(is_error(&r), "{r:?}");
+    assert_eq!(recv(&mut c, "a", None).await.unwrap().subject, "second");
+    assert!(recv(&mut c, "a", None).await.is_none());
+}
+
+/// Every round races a nack-with-requeue against a receive of the same message,
+/// then a restart checks that disk followed the same order as memory.
+#[tokio::test]
+async fn racing_nack_and_receive_leave_disk_matching_memory() {
+    const ROUNDS: usize = 600;
+    let mut d = Daemon::start();
+    let mut c = d.client().await;
+    let mut racer = d.client().await;
+    let mut consumed = HashSet::new();
+    let mut held = Vec::new();
+    for i in 0..ROUNDS {
+        let mut m = msg(&i.to_string(), "body");
+        m.max_deliveries = Some(10);
+        send_msg(&mut c, "a", m).await;
+        let first = recv(&mut c, "a", Some(600_000)).await.unwrap();
+        let lease = (i % 3 != 0).then_some(600_000);
+        let receive = async {
+            let deadline = Instant::now() + LIMIT;
+            loop {
+                if let Some(e) = recv(&mut racer, "a", lease).await {
+                    return e;
+                }
+                assert!(Instant::now() < deadline, "requeued message never arrived");
+            }
+        };
+        let (_, got) = tokio::join!(nack(&mut c, &first, true), receive);
+        assert_eq!(got.id, first.id);
+        match i % 3 {
+            0 => {
+                consumed.insert(got.id);
+            }
+            1 => {
+                assert_eq!(ack(&mut c, &got).await, CommandResult::Empty);
+                consumed.insert(got.id);
+            }
+            _ => held.push(got),
+        }
+    }
+    d.restart(&[]);
+    let mut c = d.client().await;
+    // Held messages are still leased, so anything delivered now was consumed
+    // before the restart or lost its lease.
+    if let Some(e) = recv(&mut c, "a", None).await {
+        let acked = consumed.contains(&e.id);
+        panic!("delivered after restart (consumed: {acked}): {e:?}");
+    }
+    assert!(dead(&mut c, None).await.is_empty());
+    for e in &held {
+        assert_eq!(ack(&mut c, e).await, CommandResult::Empty, "missing {e:?}");
+    }
+}

@@ -1,4 +1,4 @@
-use crate::state::DaemonState;
+use crate::state::{DaemonState, Unconfirmed};
 use aibterm_core::{
     decode_line, encode_line, AibError, Command, CommandResult, Request, Response, MAX_LINE_BYTES,
     PROTOCOL_VERSION,
@@ -249,28 +249,46 @@ where
     let mut reader = BufReader::new(r);
     let mut line = Vec::new();
     while read_capped_line(&mut reader, &mut line).await? {
-        let resp = process_line(&line, &state).await;
-        let bytes = encode_line(&resp).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        w.write_all(&bytes).await?;
+        let (resp, unconfirmed) = process_line(&line, &state, peer_closed(&mut reader)).await;
+        let written = async {
+            let bytes = encode_line(&resp).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            w.write_all(&bytes).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        if let Some(msg) = unconfirmed {
+            crate::state::settle_delivery(&state, msg, written.is_ok()).await;
+        }
+        written?;
     }
     Ok(())
 }
 
-async fn process_line(line: &[u8], state: &Arc<Mutex<DaemonState>>) -> Response {
+/// Resolves when the peer closes its side. A peer that already sent its next
+/// request cannot be watched; the failed reply write covers that case.
+async fn peer_closed<R: AsyncBufReadExt + Unpin>(reader: &mut R) {
+    if matches!(reader.fill_buf().await, Ok(buffered) if !buffered.is_empty()) {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn process_line(
+    line: &[u8],
+    state: &Arc<Mutex<DaemonState>>,
+    gone: impl std::future::Future<Output = ()>,
+) -> (Response, Option<Unconfirmed>) {
     let req: Request = match decode_line(line) {
         Ok(r) => r,
         Err(e) => {
-            return Response::err(0, e);
+            return (Response::err(0, e), None);
         }
     };
     if req.v != PROTOCOL_VERSION {
-        return Response::err(
-            req.id,
-            AibError::msg(format!(
-                "unsupported protocol version {} (daemon speaks {PROTOCOL_VERSION})",
-                req.v
-            )),
-        );
+        let e = AibError::msg(format!(
+            "unsupported protocol version {} (daemon speaks {PROTOCOL_VERSION})",
+            req.v
+        ));
+        return (Response::err(req.id, e), None);
     }
     {
         let st = state.lock().await;
@@ -278,21 +296,26 @@ async fn process_line(line: &[u8], state: &Arc<Mutex<DaemonState>>) -> Response 
             Ok(s) => s,
             Err(e) => {
                 drop(st);
-                return auth_failure(req.id, e).await;
+                return (auth_failure(req.id, e).await, None);
             }
         };
         if !scope.allows(&req.cmd) {
             drop(st);
-            return Response::err(
-                req.id,
-                AibError::msg(format!(
-                    "auth scope `{scope:?}` is not permitted to run this command"
-                )),
-            );
+            let e = AibError::msg(format!(
+                "auth scope `{scope:?}` is not permitted to run this command"
+            ));
+            return (Response::err(req.id, e), None);
         }
     }
-    let result = crate::state::dispatch(state, req.cmd).await;
-    Response::ok(req.id, result)
+    let (result, unconfirmed) = match req.cmd {
+        Command::MailboxRecv {
+            agent,
+            wait_ms,
+            lease_ms,
+        } => crate::state::mailbox_recv(state, agent, wait_ms, lease_ms, gone).await,
+        cmd => (crate::state::dispatch(state, cmd).await, None),
+    };
+    (Response::ok(req.id, result), unconfirmed)
 }
 
 /// Slow down credential guessing without holding the state lock.
