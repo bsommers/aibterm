@@ -20,7 +20,17 @@ Phase 1 **detect-only**: `grok`, `agy`, `pi`, `devin`.
 
 ## Supervision & swarms
 
-`AgentMeta` tracks `agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, and `restart_count`. A background supervisor automatically restarts exited sessions according to `restart_policy` and trips `CrashLoop` after `AIBTERM_CRASH_LOOP_MAX` (default `5`) restarts within `AIBTERM_CRASH_LOOP_WINDOW_SECS` (default `60`).
+`AgentMeta` tracks `agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, and `restart_count`. A background supervisor acts when a session's program ends by itself, according to `restart_policy`, and trips `CrashLoop` after `AIBTERM_CRASH_LOOP_MAX` (default `5`) restarts within `AIBTERM_CRASH_LOOP_WINDOW_SECS` (default `60`).
+
+| `restart_policy` | When the program ends |
+|---|---|
+| `never` (default) | The session is marked `Exited` and stays listed until you kill it. |
+| `on_failure` | Restarted only after a failure: a non-zero exit code or a signal. After exit code 0 it is marked `Exited`. While the exit status is not yet known, nothing is restarted. |
+| `always` | Restarted whatever the exit status. |
+
+A restart keeps the session id. A session that you kill while its restart is in flight stays killed. A metadata update changes only the fields it names, so an update without `restart_policy` leaves the policy as it is.
+
+**After a daemon restart.** A session whose program had already ended is run again only if its policy asks for that (`always`, or `on_failure` after a failure). Otherwise it is not restored and no longer appears in the session list; its checkpoints remain. A program that ended during shutdown, or less than a second before it began, is treated as stopped together with the daemon and is run again on the next start, because a service manager stops the daemon and its sessions at the same moment.
 
 Save this example as `swarm.toml`. Launching it creates two real shell sessions in the same daemon.
 
