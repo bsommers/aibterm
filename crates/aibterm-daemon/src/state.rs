@@ -77,6 +77,9 @@ impl DaemonState {
     ) -> anyhow::Result<Self> {
         ensure_data_dirs()?;
         let mut checkpoints = CheckpointStore::new()?;
+        if let Err(e) = checkpoints.recover_staged() {
+            tracing::warn!("could not recover an interrupted checkpoint: {e}");
+        }
         checkpoints.automatic_keep = autocheckpoint_keep;
         Ok(Self {
             sessions: HashMap::new(),
@@ -2119,7 +2122,11 @@ async fn dispatch_inner(
                             limit = MAX_CHECKPOINTS,
                             "checkpoint store is full, pre-restart checkpoint skipped"
                         ),
-                        Ok(_) => {}
+                        Ok(AutoCheckpoint::TooLarge) => tracing::warn!(
+                            session_id = %id,
+                            "checkpoint is over the size limit, pre-restart checkpoint skipped"
+                        ),
+                        Ok(AutoCheckpoint::Saved | AutoCheckpoint::NoSession) => {}
                         Err(e) => {
                             tracing::warn!(session_id = %id, error = %e, "pre-restart checkpoint failed")
                         }

@@ -174,7 +174,7 @@ impl CheckpointStore {
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let victims = self.make_room(origin)?;
+        let victims = self.make_room(origin, session_id)?;
         if victims.is_empty() {
             aibterm_core::atomic_write(&path, &data)?;
             return Ok(info);
@@ -199,8 +199,14 @@ impl CheckpointStore {
 
     /// The files to remove so that one more checkpoint fits: none, or the
     /// oldest automatic ones of the whole store after the normal retention.
+    /// A session that holds its full share replaces its own oldest one, because
+    /// the next retention would remove that one anyway.
     /// Nothing else is ever chosen. Call with `write_lock` held.
-    fn make_room(&self, origin: CheckpointOrigin) -> anyhow::Result<Vec<PathBuf>> {
+    fn make_room(
+        &self,
+        origin: CheckpointOrigin,
+        session_id: SessionId,
+    ) -> anyhow::Result<Vec<PathBuf>> {
         if self.count()? < self.max_records {
             return Ok(Vec::new());
         }
@@ -209,10 +215,14 @@ impl CheckpointStore {
             self.gc_automatic(self.automatic_keep)?;
             let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
             automatic.extend(seen.iter().filter_map(|(path, s)| {
-                let (_, created) = s.automatic.as_ref()?;
+                let (sid, created) = s.automatic.as_ref()?;
                 let created = DateTime::parse_from_rfc3339(created).ok();
-                Some((created, path.clone()))
+                Some((*sid != session_id, created, path.clone()))
             }));
+            let own = automatic.iter().filter(|(other, ..)| !other).count();
+            if origin == CheckpointOrigin::Manual || own < self.automatic_keep {
+                automatic.iter_mut().for_each(|(other, ..)| *other = true);
+            }
         }
         let needed = (self.count()? + 1).saturating_sub(self.max_records);
         if automatic.len() < needed {
@@ -231,8 +241,30 @@ impl CheckpointStore {
         Ok(automatic
             .into_iter()
             .take(needed)
-            .map(|(_, path)| path)
+            .map(|(_, _, path)| path)
             .collect())
+    }
+
+    /// Finish what a crash interrupted while a full store made room: a staged
+    /// record takes the place that was freed for it, or goes if there is none.
+    /// Call once, before the store is used.
+    pub fn recover_staged(&self) -> std::io::Result<()> {
+        let _writing = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for entry in fs::read_dir(&self.dir)? {
+            let staged = entry?.path();
+            if staged.extension().and_then(|s| s.to_str()) != Some("staged") {
+                continue;
+            }
+            if self.count()? < self.max_records {
+                fs::rename(&staged, staged.with_extension("json"))?;
+            } else {
+                fs::remove_file(&staged)?;
+            }
+        }
+        Ok(())
     }
 
     /// Files in the store, counted without reading them.
@@ -1335,6 +1367,59 @@ mod tests {
         for id in [manual, newer, first.id, second.id] {
             store.load(id).unwrap();
         }
+    }
+
+    #[test]
+    fn a_session_with_its_full_share_replaces_its_own_oldest() {
+        let (dir, mut store) = temp_store();
+        store.max_records = 3;
+        store.automatic_keep = 2;
+        let (sid, other) = (SessionId::new(), SessionId::new());
+        let put = |sid, days| {
+            let cp = add(&store, CheckpointOrigin::Automatic, sid, "a", vec![]).unwrap();
+            age(&store, cp.id, days);
+            cp.id
+        };
+        let others = put(other, 9);
+        let own_old = put(sid, 8);
+        let own_new = put(sid, 7);
+
+        add(&store, CheckpointOrigin::Automatic, sid, "a", vec![]).unwrap();
+        assert!(store.load(own_old).is_err());
+        store.load(own_new).unwrap();
+        store.load(others).unwrap();
+        // A manual one does not count against the share: the oldest of all goes.
+        add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).unwrap();
+        assert!(store.load(others).is_err());
+        assert_eq!(files(&dir), 3);
+    }
+
+    #[test]
+    fn a_staged_record_is_recovered_or_removed() {
+        let (dir, mut store) = temp_store();
+        store.max_records = 2;
+        let sid = SessionId::new();
+        let stage = |id: CheckpointId| {
+            let path = store.dir.join(format!("{id}.json"));
+            fs::rename(&path, path.with_extension("staged")).unwrap();
+        };
+        let ids: Vec<_> = (0..2)
+            .map(|_| {
+                add(&store, CheckpointOrigin::Manual, sid, "m", vec![])
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        // Its victim was gone already: the new record takes the free place.
+        stage(ids[1]);
+        store.recover_staged().unwrap();
+        store.load(ids[1]).unwrap();
+        // Nothing was removed yet: the staged record goes.
+        stage(ids[1]);
+        add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).unwrap();
+        store.recover_staged().unwrap();
+        assert!(store.load(ids[1]).is_err());
+        assert_eq!(files(&dir), 2);
     }
 
     #[test]
