@@ -2,7 +2,7 @@ use crate::checkpoint::{base64_decode, CheckpointOrigin, CheckpointStore};
 use crate::journal::{
     JournalLoad, JournalStore, SessionJournal, SessionRecord, JOURNAL_SCHEMA_VERSION,
 };
-use crate::mailbox::Mailbox;
+use crate::mailbox::{MailDiskOp, Mailbox};
 use crate::server::AuthScope;
 use crate::session::{cleanup_stale_shim_files, PtyBackendKind, Session, SpawnSpec};
 use aibterm_core::*;
@@ -515,6 +515,178 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| AibError::msg(format!("blocking task failed: {e}")))?
+}
+
+/// A message handed out without a lease. Its file stays on disk until
+/// [`settle_delivery`] learns whether the reply reached the peer.
+pub struct Unconfirmed {
+    original: MailEnvelope,
+    delete: MailDiskOp,
+}
+
+/// Receive for `agent`, waiting up to `wait_ms`. When `gone` resolves the wait
+/// ends and nothing is taken. `gone` is only raced against the wait, never
+/// against disk work, so disk operations cannot be abandoned half way.
+pub async fn mailbox_recv(
+    state: &Arc<Mutex<DaemonState>>,
+    agent: AgentAddr,
+    wait_ms: Option<u64>,
+    lease_ms: Option<u64>,
+    gone: impl std::future::Future<Output = ()>,
+) -> (CommandResult, Option<Unconfirmed>) {
+    match mailbox_recv_inner(state, agent, wait_ms, lease_ms, gone).await {
+        Ok(r) => r,
+        Err(e) => (
+            CommandResult::Error {
+                message: e.to_string(),
+            },
+            None,
+        ),
+    }
+}
+
+async fn mailbox_recv_inner(
+    state: &Arc<Mutex<DaemonState>>,
+    agent: AgentAddr,
+    wait_ms: Option<u64>,
+    lease_ms: Option<u64>,
+    gone: impl std::future::Future<Output = ()>,
+) -> Result<(CommandResult, Option<Unconfirmed>), AibError> {
+    tokio::pin!(gone);
+    let (notify, mail_io) = {
+        let st = state.lock().await;
+        (st.mailbox_notify.clone(), st.mailbox_io_lock.clone())
+    };
+    let max_wait = wait_ms.unwrap_or(0).min(30_000);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait);
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        // Register interest before checking the queue so a send right after
+        // unlocking cannot be missed.
+        notified.as_mut().enable();
+        let next_expiry = {
+            let _io_guard = mail_io.lock().await;
+            let (owed, mail_dir, dl_dir) = {
+                let st = state.lock().await;
+                (
+                    st.mailbox.owed_deletes(&agent),
+                    st.mailbox.dir().to_path_buf(),
+                    st.mailbox.dead_letter_dir().to_path_buf(),
+                )
+            };
+            if !owed.is_empty() {
+                let (mail_dir, dl_dir) = (mail_dir.clone(), dl_dir.clone());
+                let res =
+                    run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, owed))
+                        .await;
+                let mut st = state.lock().await;
+                if let Err(e) = res {
+                    st.mailbox.record_persistence_failure();
+                    return Err(e);
+                }
+                st.mailbox.clear_owed_deletes(&agent);
+            }
+            let (staged, next_exp) = {
+                let mut st = state.lock().await;
+                let staged = st.mailbox.take_next_or_lease_staged(&agent, lease_ms)?;
+                (staged, st.mailbox.next_lease_expiry(&agent))
+            };
+            if !staged.reclaim_ops.is_empty() {
+                let mail_dir_r = mail_dir.clone();
+                let dl_dir_r = dl_dir.clone();
+                let reclaim_ops = staged.reclaim_ops;
+                let res = run_blocking(move || {
+                    Mailbox::apply_disk_ops_in(&mail_dir_r, &dl_dir_r, reclaim_ops)
+                })
+                .await;
+                if let Err(e) = res {
+                    let mut st = state.lock().await;
+                    st.mailbox.record_persistence_failure();
+                    if let Some(delivery) = staged.delivery {
+                        st.mailbox.rollback_take(delivery.original);
+                    }
+                    return Err(e);
+                }
+            }
+            if let Some(delivery) = staged.delivery {
+                let orig = delivery.original;
+                let delivered = delivery.delivered;
+                let op = delivery.op;
+                if lease_ms.is_none() {
+                    let unconfirmed = Unconfirmed {
+                        original: orig,
+                        delete: op,
+                    };
+                    return Ok((CommandResult::Mail(delivered), Some(unconfirmed)));
+                }
+                let res =
+                    run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]))
+                        .await;
+                if let Err(e) = res {
+                    let mut st = state.lock().await;
+                    st.mailbox.record_persistence_failure();
+                    st.mailbox.rollback_take(orig);
+                    return Err(e);
+                }
+                return Ok((CommandResult::Mail(delivered), None));
+            }
+            next_exp
+        };
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok((CommandResult::MailEmpty, None));
+        }
+        let sleep_until = next_expiry
+            .map(|dt| {
+                let delta = dt.signed_duration_since(Utc::now()).num_milliseconds();
+                if delta <= 0 {
+                    now
+                } else {
+                    (now + Duration::from_millis(delta as u64)).min(deadline)
+                }
+            })
+            .unwrap_or(deadline);
+        tokio::select! {
+            biased;
+            _ = &mut gone => return Ok((CommandResult::MailEmpty, None)),
+            _ = tokio::time::timeout_at(sleep_until, notified) => {}
+        }
+    }
+}
+
+/// Finish a receive without a lease: delete the message once the reply was
+/// written, otherwise put it back for the next receiver.
+pub async fn settle_delivery(state: &Arc<Mutex<DaemonState>>, msg: Unconfirmed, written: bool) {
+    let mail_io = state.lock().await.mailbox_io_lock.clone();
+    let _io_guard = mail_io.lock().await;
+    let to = msg.original.to.clone();
+    let (mail_dir, dl_dir) = {
+        let mut st = state.lock().await;
+        if !written {
+            st.mailbox.rollback_take(msg.original);
+            st.mailbox_notify.notify_waiters();
+            return;
+        }
+        (
+            st.mailbox.dir().to_path_buf(),
+            st.mailbox.dead_letter_dir().to_path_buf(),
+        )
+    };
+    let MailDiskOp::Delete(path) = &msg.delete else {
+        return;
+    };
+    let path = path.clone();
+    let op = msg.delete;
+    // The reply is already sent, so the recipient's next receive reports a failure.
+    if run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]))
+        .await
+        .is_err()
+    {
+        let mut st = state.lock().await;
+        st.mailbox.record_persistence_failure();
+        st.mailbox.owe_delete(&to, path);
+    }
 }
 
 /// Snapshot live sessions and layout and persist `sessions.json` off-lock.
@@ -1275,6 +1447,9 @@ async fn dispatch_inner(
             CommandResult::Session(info)
         }
         Command::MailboxSend { to, msg } => {
+            if to.0.trim().is_empty() {
+                return Err(AibError::msg("mail recipient must not be empty"));
+            }
             let (mail_io, dir) = {
                 let st = state.lock().await;
                 (st.mailbox_io_lock.clone(), st.mailbox.dir().to_path_buf())
@@ -1295,87 +1470,9 @@ async fn dispatch_inner(
             st.mailbox_notify.notify_waiters();
             CommandResult::Mail(env)
         }
-        Command::MailboxRecv {
-            agent,
-            wait_ms,
-            lease_ms,
-        } => {
-            let (notify, mail_io) = {
-                let st = state.lock().await;
-                (st.mailbox_notify.clone(), st.mailbox_io_lock.clone())
-            };
-            let max_wait = wait_ms.unwrap_or(0).min(30_000);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait);
-            loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                // Register interest before checking the queue so a send right after
-                // unlocking cannot be missed.
-                notified.as_mut().enable();
-                let next_expiry = {
-                    let _io_guard = mail_io.lock().await;
-                    let (staged, mail_dir, dl_dir, next_exp) = {
-                        let mut st = state.lock().await;
-                        let staged = st.mailbox.take_next_or_lease_staged(&agent, lease_ms)?;
-                        let next_exp = st.mailbox.next_lease_expiry(&agent);
-                        (
-                            staged,
-                            st.mailbox.dir().to_path_buf(),
-                            st.mailbox.dead_letter_dir().to_path_buf(),
-                            next_exp,
-                        )
-                    };
-                    if !staged.reclaim_ops.is_empty() {
-                        let mail_dir_r = mail_dir.clone();
-                        let dl_dir_r = dl_dir.clone();
-                        let reclaim_ops = staged.reclaim_ops;
-                        let res = run_blocking(move || {
-                            Mailbox::apply_disk_ops_in(&mail_dir_r, &dl_dir_r, reclaim_ops)
-                        })
-                        .await;
-                        if let Err(e) = res {
-                            let mut st = state.lock().await;
-                            st.mailbox.record_persistence_failure();
-                            if let Some(delivery) = staged.delivery {
-                                st.mailbox.rollback_take(delivery.original);
-                            }
-                            return Err(e);
-                        }
-                    }
-                    if let Some(delivery) = staged.delivery {
-                        let orig = delivery.original;
-                        let delivered = delivery.delivered;
-                        let op = delivery.op;
-                        let res = run_blocking(move || {
-                            Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])
-                        })
-                        .await;
-                        if let Err(e) = res {
-                            let mut st = state.lock().await;
-                            st.mailbox.record_persistence_failure();
-                            st.mailbox.rollback_take(orig);
-                            return Err(e);
-                        }
-                        return Ok(CommandResult::Mail(delivered));
-                    }
-                    next_exp
-                };
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    return Ok(CommandResult::MailEmpty);
-                }
-                let sleep_until = next_expiry
-                    .map(|dt| {
-                        let delta = dt.signed_duration_since(Utc::now()).num_milliseconds();
-                        if delta <= 0 {
-                            now
-                        } else {
-                            (now + Duration::from_millis(delta as u64)).min(deadline)
-                        }
-                    })
-                    .unwrap_or(deadline);
-                let _ = tokio::time::timeout_at(sleep_until, notified).await;
-            }
+        // Needs to watch the connection and confirm delivery, see `mailbox_recv`.
+        Command::MailboxRecv { .. } => {
+            return Err(AibError::msg("mailbox_recv needs a client connection"))
         }
         Command::MailboxAck { id, lease_token } => {
             let mail_io = state.lock().await.mailbox_io_lock.clone();
@@ -1514,7 +1611,7 @@ async fn dispatch_inner(
             // Remove the active dead-letter file (tolerate NotFound).
             let old_dl_path = dl_dir.join(format!("{}.json", prepared.source_id));
             let source_id_rm = prepared.source_id.clone();
-            let remove_failed = run_blocking(move || {
+            let removed = run_blocking(move || {
                 if let Err(e) = std::fs::remove_file(&old_dl_path) {
                     if e.kind() != std::io::ErrorKind::NotFound {
                         tracing::warn!(
@@ -1523,22 +1620,32 @@ async fn dispatch_inner(
                             error = %e,
                             "failed to remove original dead-letter after replay archive"
                         );
-                        return Ok(true);
+                        return Err(AibError::msg(format!(
+                            "mailbox persistence failed: delete {}: {e}",
+                            old_dl_path.display()
+                        )));
                     }
                 }
-                Ok(false)
+                Ok(())
             })
-            .await?;
+            .await;
 
             {
                 let mut st = state.lock().await;
-                if remove_failed {
+                if removed.is_err() {
                     st.mailbox.record_persistence_failure();
                 }
                 st.mailbox.commit_dead_letter_replay(&prepared);
             }
             drop(_io_guard);
             notify.notify_waiters();
+            // The replay itself stands; name the new message so it is not retried.
+            if let Err(e) = removed {
+                return Err(AibError::msg(format!(
+                    "replayed as {}, but {e}",
+                    prepared.replayed.id
+                )));
+            }
             CommandResult::MailReplay(prepared.result)
         }
         Command::HarnessSpawn { kind, opts } => {

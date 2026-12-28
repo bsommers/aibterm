@@ -34,7 +34,15 @@ aibterm mail dead-letters [--agent session:<id>]
 aibterm mail replay <msg-id> [--dry-run]
 ```
 
-Use `--dry-run` to preview a dead-letter replay without mutating disk or queue state. A live replay writes the new pending message first, then archives the original under `~/.aibterm/mail/dead-letter/replayed/` so duplicate replays are rejected even across daemon restarts.
+Use `--dry-run` to preview a dead-letter replay without mutating disk or queue state. A live replay writes the new pending message first, then archives the original under `~/.aibterm/mail/dead-letter/replayed/` so duplicate replays are rejected even across daemon restarts. If the original dead-letter file cannot be removed, the replay still stands and the command returns an error that names the new message, so that you do not replay it twice.
+
+**Delivery is at least once.** A message stays stored until it has been delivered, has expired (`--ttl-secs`) or has used up its deliveries (`--max-deliveries`); in the last two cases it moves to the dead letters. The same message can arrive twice: after a daemon crash, after a message file could not be deleted, or after a lease expired. Receivers must tolerate duplicate message IDs.
+
+- With `--lease-ms`, the message stays stored until you `ack` it. An expired lease puts it back in the queue. A leased receive counts as a delivery even when its reply could not be written.
+- Without a lease, the message is removed once the reply has been written to your connection. If that write fails, or you do not read the reply within 30 seconds, it goes back to the queue. The daemon cannot know whether you read a reply that it could write, and over TCP a write to a peer that has just vanished can still succeed: use a lease when a lost message matters.
+- A waiting receive (`--wait-ms`) ends when the daemon sees its client close the connection, and then takes nothing. The daemon does not see that when the client had already sent another request on the same connection, or when a TCP peer vanishes without closing; then the rule for the reply applies. A client that closes only its sending side while it waits gets an empty reply at once.
+- If the file of a delivered message cannot be deleted, the same recipient's next receive retries the delete and fails with that error until it works. That recipient gets nothing else meanwhile.
+- `mail send` refuses an empty recipient.
 
 Prefer mailbox over relying on shared chat alone ([AGENTS.md](../../AGENTS.md)).
 
