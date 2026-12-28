@@ -68,7 +68,9 @@ enum OnResume {
 
 type Flag = (&'static [&'static str], Takes, OnResume);
 
-/// Flags of `claude`, checked against `claude --help` of version 2.1.358.
+/// Flags of `claude`, checked against `claude --help` of version 2.1.358: all
+/// that are kept, and every one that takes a value, so that no value is read as
+/// a flag. The two `-file` prompt flags are named only in the text of `--bare`.
 const CLAUDE_FLAGS: &[Flag] = {
     use {OnResume::*, Takes::*};
     &[
@@ -89,11 +91,34 @@ const CLAUDE_FLAGS: &[Flag] = {
         (&["--mcp-config"], Many, Keep),
         (&["--strict-mcp-config"], Nothing, Keep),
         (&["--add-dir"], Many, Keep),
+        (&["--bare"], Nothing, Keep),
+        (&["--agent"], One, Keep),
+        (&["--agents"], One, Keep),
         (&["--system-prompt"], One, Drop),
+        (&["--system-prompt-file"], One, Drop),
         (&["--append-system-prompt"], One, Drop),
-        (&["--agent"], One, Drop),
-        (&["--agents"], One, Drop),
+        (&["--append-system-prompt-file"], One, Drop),
         (&["-n", "--name"], One, Drop),
+        (&["--autocompact"], One, Drop),
+        (&["--betas"], Many, Drop),
+        (&["--cloud"], Optional, Drop),
+        (&["-d", "--debug"], Optional, Drop),
+        (&["--debug-file"], One, Drop),
+        (&["--effort"], One, Drop),
+        (&["--environment"], One, Drop),
+        (&["--file"], Many, Drop),
+        (&["--input-format"], One, Drop),
+        (&["--json-schema"], One, Drop),
+        (&["--max-budget-usd"], One, Drop),
+        (&["--output-format"], One, Drop),
+        (&["--permission-prompts"], One, Drop),
+        (&["--plugin-dir"], One, Drop),
+        (&["--plugin-url"], One, Drop),
+        (&["--prompt-suggestions"], Optional, Drop),
+        (&["--remote-control"], Optional, Drop),
+        (&["--remote-control-session-name-prefix"], One, Drop),
+        (&["--system-prompt-snapshot"], One, Drop),
+        (&["-w", "--worktree"], Optional, Drop),
         (&["-c", "--continue"], Nothing, Replace),
         (&["-r", "--resume"], Optional, Replace),
         (&["--session-id"], One, Replace),
@@ -114,6 +139,8 @@ const OPENCODE_FLAGS: &[Flag] = {
         (&["-m", "--model"], One, Drop),
         (&["--agent"], One, Drop),
         (&["--server"], One, Drop),
+        (&["--completions"], One, Drop),
+        (&["--log-level"], One, Drop),
         (&["-c", "--continue"], Nothing, Replace),
         (&["-s", "--session"], One, Replace),
         (&["--fork"], Nothing, Replace),
@@ -139,7 +166,7 @@ const CURSOR_FLAGS: &[Flag] = {
         (&["-H", "--header"], One, Drop),
         (&["-e", "--endpoint"], One, Drop),
         (&["--output-format"], One, Drop),
-        (&["--workspace"], One, Drop),
+        (&["--workspace"], One, Keep),
         (&["--plugin-dir"], One, Drop),
         (&["-w", "--worktree"], Optional, Drop),
         (&["--worktree-base"], One, Drop),
@@ -218,11 +245,14 @@ fn sort_args(flags: &[Flag], args: &[String]) -> SortedArgs {
             _ if attached => 0,
             Takes::Nothing => 0,
             Takes::Bool => usize::from(matches!(next, Some("true" | "false"))),
-            // A CLI reads whatever follows as the value, so a prompt that
-            // starts with a dash is not taken for a flag.
-            Takes::One if on_resume == OnResume::Drop => usize::from(next.is_some()),
-            Takes::One | Takes::Optional => usize::from(next.is_some_and(|a| !is_flag(a))),
-            Takes::Many => args[i + 1..].iter().take_while(|a| !is_flag(a)).count(),
+            // As the CLIs do: a required value is the next argument, whatever
+            // it looks like. Read otherwise, `--model --force` would grant a
+            // permission the original run never had.
+            Takes::One => usize::from(next.is_some()),
+            Takes::Optional => usize::from(next.is_some_and(|a| !is_flag(a))),
+            Takes::Many => next.map_or(0, |_| {
+                1 + args[i + 2..].iter().take_while(|a| !is_flag(a)).count()
+            }),
         };
         let missing = !attached && values == 0 && matches!(takes, Takes::One | Takes::Many);
         let odd_value = arg.contains('=') && takes == Takes::Nothing;
@@ -570,7 +600,7 @@ impl Registry {
     /// Resolve a per-harness resume command, probing the CLI's `--help` output
     /// before injecting version-sensitive flags. A resume passes on the listed
     /// flags of the saved arguments (model, permissions, tools, sandbox,
-    /// settings, MCP, added directories) and warns about the rest. When a flag is
+    /// settings, MCP, agents, directories) and warns about the rest. When a flag is
     /// unsupported it falls back to `saved_argv`, without earlier resume
     /// options, with a warning.
     pub fn resolve_resume(
@@ -960,6 +990,10 @@ mod tests {
             "--add-dir",
             "/a",
             "/b",
+            "--bare",
+            "--agent",
+            "reviewer",
+            "--agents={}",
         ];
         let p = plan(HarnessKind::Claude, &kept, true);
         let mut want = kept.to_vec();
@@ -1012,13 +1046,11 @@ mod tests {
             p.warning.as_deref(),
             Some("not passed to the resumed session: flags --model and 1 positional argument(s)")
         );
-        let p = plan(
-            HarnessKind::Claude,
-            &["--add-dir", "--restricted", "--settings"],
-            true,
-        );
-        assert_eq!(p.args, ["--restricted", "--resume", "id-1"]);
-        assert!(p.warning.unwrap().contains("flags --add-dir, --settings"));
+        for flag in ["--model", "--add-dir"] {
+            let p = plan(HarnessKind::Claude, &["--restricted", flag], true);
+            assert_eq!(p.args, ["--restricted", "--resume", "id-1"]);
+            assert!(p.warning.unwrap().ends_with(&format!("flags {flag}")));
+        }
     }
 
     #[test]
@@ -1038,6 +1070,8 @@ mod tests {
             "--trust",
             "--add-dir",
             "/a",
+            "--workspace",
+            "/w",
         ];
         let mut saved = kept.to_vec();
         saved.extend([
@@ -1077,6 +1111,85 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Saved arguments in which a permission flag is the value of another
+    /// option stay that way, so the CLI does not read it as a flag.
+    fn assert_passed_as_written(kind: HarnessKind, pairs: &[[&str; 2]]) {
+        for pair in pairs {
+            let p = plan(kind.clone(), pair, true);
+            assert_eq!(p.args, [pair[0], pair[1], "--resume", "id-1"]);
+            assert_eq!(p.warning, None);
+        }
+    }
+
+    #[test]
+    fn a_claude_required_value_may_look_like_a_permission_flag() {
+        assert_passed_as_written(
+            HarnessKind::Claude,
+            &[
+                ["--model", "--dangerously-skip-permissions"],
+                ["--settings", "--allow-dangerously-skip-permissions"],
+            ],
+        );
+    }
+
+    #[test]
+    fn a_claude_list_takes_its_first_value_whatever_it_looks_like() {
+        assert_passed_as_written(
+            HarnessKind::Claude,
+            &[
+                ["--allowedTools", "--dangerously-skip-permissions"],
+                ["--add-dir", "--dangerously-skip-permissions"],
+            ],
+        );
+        let p = plan(
+            HarnessKind::Claude,
+            &["--tools", "--restricted", "Edit", "--bare"],
+            true,
+        );
+        assert_eq!(p.args[..4], ["--tools", "--restricted", "Edit", "--bare"]);
+        assert_eq!(p.warning, None);
+    }
+
+    #[test]
+    fn a_value_of_a_dropped_claude_option_is_never_kept() {
+        for flag in ["--effort", "--debug-file", "--betas", "--file", "--name"] {
+            let p = plan(
+                HarnessKind::Claude,
+                &[flag, "--dangerously-skip-permissions"],
+                true,
+            );
+            assert_eq!(p.args, ["--resume", "id-1"], "{flag}");
+            assert!(p.warning.unwrap().ends_with(&format!("flags {flag}")));
+        }
+    }
+
+    #[test]
+    fn a_claude_optional_value_is_not_a_flag() {
+        let p = plan(
+            HarnessKind::Claude,
+            &["--debug", "--dangerously-skip-permissions", "-d", "api"],
+            true,
+        );
+        assert_eq!(
+            p.args,
+            ["--dangerously-skip-permissions", "--resume", "id-1"]
+        );
+        assert!(p.warning.unwrap().ends_with("flags --debug, -d"));
+    }
+
+    #[test]
+    fn a_cursor_agent_required_value_may_look_like_a_permission_flag() {
+        assert_passed_as_written(
+            HarnessKind::CursorAgent,
+            &[
+                ["--model", "--force"],
+                ["--sandbox", "--yolo"],
+                ["--add-dir", "-f"],
+                ["--workspace", "--trust"],
+            ],
+        );
     }
 
     #[test]
