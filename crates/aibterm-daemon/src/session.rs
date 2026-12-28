@@ -386,6 +386,7 @@ pub fn check_program(
             aibterm_pty::resolve_program(program, cwd, env)?;
         }
         PtyBackendKind::Shim => {
+            resolve_shim_bin()?;
             shim_program_path(program, cwd, env)?;
         }
     }

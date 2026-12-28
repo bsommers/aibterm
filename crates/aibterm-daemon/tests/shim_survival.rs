@@ -606,6 +606,19 @@ async fn a_restart_that_cannot_work_leaves_the_session_running() {
             other => panic!("{backend}: {other:?}"),
         }
 
+        // A refused restart leaves no checkpoint behind.
+        let listed = client
+            .call(Command::CheckpointList {
+                session_id: Some(id),
+            })
+            .await
+            .unwrap();
+        match listed {
+            CommandResult::CheckpointList { checkpoints } => {
+                assert!(checkpoints.is_empty(), "{backend}: {checkpoints:?}")
+            }
+            other => panic!("{backend}: {other:?}"),
+        }
         // The same session is listed, keeps its pane, and its program still answers.
         match client.call(Command::LayoutGet).await.unwrap() {
             CommandResult::Layout(layout) => {

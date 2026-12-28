@@ -1876,13 +1876,8 @@ async fn dispatch_inner(
                 CommandResult::Empty
             }
             HarnessSignal::Restart => {
-                let keep = state.lock().await.autocheckpoint_keep;
-                if keep > 0 {
-                    let _ =
-                        autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await;
-                }
                 // Checked first, with the session left where it is: a restart that cannot
-                // work must not touch the running program.
+                // work must not touch the running program, nor add a checkpoint.
                 let (program, dir, env, backend) = {
                     let st = state.lock().await;
                     let s = st
@@ -1897,6 +1892,11 @@ async fn dispatch_inner(
                         .map_err(|e| AibError::msg(e.to_string()))
                 })
                 .await?;
+                let keep = state.lock().await.autocheckpoint_keep;
+                if keep > 0 {
+                    let _ =
+                        autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await;
+                }
                 let (mut old, agent_meta, cwd, cols, rows, argv, env) = {
                     let mut st = state.lock().await;
                     let s = st
