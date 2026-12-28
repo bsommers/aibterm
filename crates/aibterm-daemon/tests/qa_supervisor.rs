@@ -27,6 +27,13 @@ async fn invocations(policy: AgentRestartPolicy, code: i32, settled: AgentStatus
     let cmd = format!("echo run >> '{}'; exit {code}", log.display());
     let id = spawn_agent(&mut c, policy, cmd).await;
     wait_status(&mut c, id, settled).await;
+    if settled == AgentStatus::Exited {
+        // `Exited` is reported as soon as the program is dead. Wait until the
+        // supervisor has seen the end, then for several of its passes
+        // (500 ms each), in which a wrong restart would happen.
+        wait_end_journalled(&d);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
     runs(&log)
 }
 
@@ -104,18 +111,34 @@ async fn kill_during_supervisor_restart_stays_killed() {
         let r = call(&mut c, Command::SessionKill { id: *id }).await;
         assert_eq!(r, CommandResult::Empty);
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let back = sessions(&mut c).await.len();
-    let procs = procs_with(&die.display().to_string());
-    let journal = std::fs::read_to_string(d.path().join("sessions.json")).unwrap();
-    let journalled = ids
-        .iter()
-        .filter(|id| journal.contains(&id.to_string()))
-        .count();
+    // The restarts in flight end one after the other, each stopping the
+    // program it started. Nothing may be left, and nothing may come back
+    // during two seconds after that.
+    let deadline = Instant::now() + LIMIT + Duration::from_secs(2);
+    let mut quiet_since = None;
+    let left = loop {
+        let back = sessions(&mut c).await.len();
+        let procs = procs_with(&die.display().to_string());
+        let journal = std::fs::read_to_string(d.path().join("sessions.json")).unwrap();
+        let journalled = ids
+            .iter()
+            .filter(|id| journal.contains(&id.to_string()))
+            .count();
+        let left = (back, procs, journalled);
+        if left != (0, 0, 0) {
+            quiet_since = None;
+        } else if quiet_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
+            break left;
+        }
+        if Instant::now() >= deadline {
+            break left;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     // Release any survivors before asserting.
     std::fs::write(&die, "").unwrap();
     assert_eq!(
-        (back, procs, journalled),
+        left,
         (0, 0, 0),
         "(sessions, processes, journal entries) after killing all {AGENTS}"
     );
@@ -145,12 +168,14 @@ fn wait_end_journalled(d: &Daemon) {
 /// Runs a program that exits with `code` under `policy` until the supervisor
 /// has settled it, restarts the daemon (`gracefully` or after a SIGKILL) and
 /// returns how often the program ran before and after, and whether the
-/// session is still listed.
+/// session is still listed. It waits for `more` further runs; with none
+/// expected it leaves a wrong run a second to show.
 async fn runs_across_a_daemon_restart(
     policy: AgentRestartPolicy,
     code: i32,
     settled: AgentStatus,
     gracefully: bool,
+    more: usize,
 ) -> (usize, usize, bool) {
     let mut d = Daemon::start_with(&[("AIBTERM_CRASH_LOOP_MAX", "1")]);
     let mut c = d.client().await;
@@ -169,9 +194,15 @@ async fn runs_across_a_daemon_restart(
     }
     d.restart(&[]);
     let mut c = d.client().await;
-    // Restoring happens before the daemon serves; give a restored shell time
-    // to reach its first command.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    if more == 0 {
+        // Restoring happens before the daemon serves; give a restored shell
+        // time to reach its first command.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let deadline = Instant::now() + LIMIT;
+    while runs(&log) < before + more && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let listed = sessions(&mut c).await.iter().any(|s| s.id == id);
     (before, runs(&log), listed)
 }
@@ -185,7 +216,8 @@ async fn a_finished_program_is_not_run_again_when_the_daemon_restarts() {
         (Never, 0, true),
         (OnFailure, 0, false),
     ] {
-        let got = runs_across_a_daemon_restart(policy, code, AgentStatus::Exited, gracefully).await;
+        let got =
+            runs_across_a_daemon_restart(policy, code, AgentStatus::Exited, gracefully, 0).await;
         assert_eq!(
             got,
             (1, 1, false),
@@ -194,14 +226,17 @@ async fn a_finished_program_is_not_run_again_when_the_daemon_restarts() {
     }
 }
 
+/// The crash-loop stop belongs to the daemon run that made it: after a
+/// restart the program runs again and is supervised again, so it is started
+/// once by the restore and once more by the supervisor (the budget is one).
 #[tokio::test]
 async fn a_supervised_program_that_failed_runs_again_when_the_daemon_restarts() {
     for policy in [AgentRestartPolicy::OnFailure, AgentRestartPolicy::Always] {
         let (before, after, listed) =
-            runs_across_a_daemon_restart(policy, 1, AgentStatus::CrashLoop, false).await;
+            runs_across_a_daemon_restart(policy, 1, AgentStatus::CrashLoop, false, 2).await;
         assert_eq!(before, 2, "{policy:?}");
         assert!(
-            after > before && listed,
+            after >= before + 2 && listed,
             "{policy:?}: {after} runs, listed {listed}"
         );
     }
@@ -209,6 +244,8 @@ async fn a_supervised_program_that_failed_runs_again_when_the_daemon_restarts() 
 
 /// A service manager signals the daemon and its sessions at the same moment.
 /// Such a session did not finish: it must be there again after the restart.
+/// (Without that rule this fails only when the daemon notices the end before
+/// it writes its last journal, so a pass here is not proof by itself.)
 #[tokio::test]
 async fn a_session_stopped_together_with_the_daemon_comes_back() {
     let mut d = Daemon::start();
@@ -245,5 +282,9 @@ async fn a_session_stopped_together_with_the_daemon_comes_back() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(info(&mut c, id).await.alive);
+    let got = info(&mut c, id).await;
+    assert!(
+        got.alive && got.agent_meta.status == AgentStatus::Running,
+        "{got:?}"
+    );
 }

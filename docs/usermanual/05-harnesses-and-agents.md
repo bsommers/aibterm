@@ -25,12 +25,12 @@ Phase 1 **detect-only**: `grok`, `agy`, `pi`, `devin`.
 | `restart_policy` | When the program ends |
 |---|---|
 | `never` (default) | The session is marked `Exited` and stays listed until you kill it. |
-| `on_failure` | Restarted only after a failure: a non-zero exit code or a signal. After exit code 0 it is marked `Exited`. While the exit status is not yet known, nothing is restarted. |
+| `on_failure` | Restarted only after a failure: a non-zero exit code or a signal (with the shim backend, also a shim that went away). After exit code 0 it is marked `Exited`. While the exit status is not yet known, nothing is restarted. |
 | `always` | Restarted whatever the exit status. |
 
-A restart keeps the session id. A session that you kill while its restart is in flight stays killed. A metadata update changes only the fields it names, so an update without `restart_policy` leaves the policy as it is.
+A restart keeps the session id. A session that you kill while its restart is in flight stays killed, and a policy that you set to `never` in that moment cancels the restart. A metadata update changes only the fields it names, so an update without `restart_policy` leaves the policy as it is.
 
-**After a daemon restart.** A session whose program had already ended is run again only if its policy asks for that (`always`, or `on_failure` after a failure). Otherwise it is not restored and no longer appears in the session list; its checkpoints remain. A program that ended during shutdown, or less than a second before it began, is treated as stopped together with the daemon and is run again on the next start, because a service manager stops the daemon and its sessions at the same moment.
+**After a daemon restart.** A session whose program had already ended is run again only if its policy asks for that (`always`, or `on_failure` after a failure). Otherwise it is not restored and no longer appears in the session list; its checkpoints remain. With the shim backend, a session whose shim is still running is attached again and stays listed, whatever the state of its program. A session that runs again starts as `Running`: a `CrashLoop` stop holds only for the daemon run that made it, so such a session is supervised afresh. A program that ended during shutdown, or about a second or less before it began, is treated as stopped together with the daemon and is run again on the next start, because a service manager stops the daemon and its sessions at the same moment. Nothing is restarted while the daemon shuts down.
 
 Save this example as `swarm.toml`. Launching it creates two real shell sessions in the same daemon.
 

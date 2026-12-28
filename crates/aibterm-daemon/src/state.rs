@@ -117,6 +117,14 @@ impl DaemonState {
             .get_or_insert(now.checked_sub(SHUTDOWN_END_GRACE).unwrap_or(now));
     }
 
+    /// Hands over every session for the exit and ends journal writes; call it
+    /// after the last journal write. Tasks that are still running must not
+    /// replace the journal with one that lists no sessions.
+    pub fn take_sessions_for_exit(&mut self) -> Vec<Session> {
+        self.journal_writes_blocked = true;
+        self.sessions.drain().map(|(_, s)| s).collect()
+    }
+
     pub fn check_auth(&self, auth: &Option<String>) -> Result<AuthScope, AibError> {
         if self.auth_token.is_none() && self.scoped_tokens.is_empty() {
             return Ok(AuthScope::Admin);
@@ -329,6 +337,11 @@ pub async fn supervise_agents(
     let mut journal_stale = false;
     let (to_restart, backend): (Vec<RestartJob>, _) = {
         let mut guard = state.lock().await;
+        // A program that ends during shutdown was stopped with the daemon. It
+        // is neither restarted now nor marked as finished.
+        if guard.ends_before.is_some() {
+            return;
+        }
         let DaemonState {
             sessions,
             restart_attempts,
@@ -446,9 +459,24 @@ pub async fn supervise_agents(
                 let stale = {
                     let mut st = state.lock().await;
                     match st.sessions.get_mut(&id) {
+                        Some(current)
+                            if current.restart_attempt == attempt
+                                && current.agent_meta.restart_policy
+                                    == AgentRestartPolicy::Never =>
+                        {
+                            // The policy was changed while the program started.
+                            current.agent_meta.status = AgentStatus::Exited;
+                            new_sess
+                        }
                         Some(current) if current.restart_attempt == attempt => {
-                            // Keep metadata that changed during the restart.
+                            // Keep the metadata and the size that changed
+                            // during the restart. The new program is running,
+                            // whatever was asked of the one that had ended.
                             new_sess.agent_meta = current.agent_meta.clone();
+                            new_sess.agent_meta.status = AgentStatus::Running;
+                            if (current.cols, current.rows) != (new_sess.cols, new_sess.rows) {
+                                let _ = new_sess.resize_px(current.cols, current.rows, 0, 0);
+                            }
                             std::mem::replace(current, new_sess)
                         }
                         _ => new_sess,
@@ -617,8 +645,18 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
             })
             .await
             {
-                Ok(sess) => {
+                Ok(mut sess) => {
                     tracing::info!(session_id = %id, "re-adopted live shim session");
+                    // A status from before the daemon stopped does not
+                    // describe a program that is still running.
+                    if sess.is_alive()
+                        && matches!(
+                            sess.agent_meta.status,
+                            AgentStatus::Exited | AgentStatus::CrashLoop
+                        )
+                    {
+                        sess.agent_meta.status = AgentStatus::Running;
+                    }
                     restored.push((id, sess));
                     continue;
                 }
@@ -651,7 +689,10 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         };
         let (cols, rows) = aibterm_core::clamp_size(rec.cols, rec.rows);
         let env = rec.env;
-        let agent_meta = rec.agent_meta;
+        // The program starts afresh: it is neither paused nor finished, and a
+        // crash-loop stop from the last run does not hold for this one.
+        let mut agent_meta = rec.agent_meta;
+        agent_meta.status = AgentStatus::Running;
         let created_at = rec.created_at;
 
         match run_blocking(move || {
