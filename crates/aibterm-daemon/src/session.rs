@@ -617,6 +617,10 @@ impl Session {
         let shim_bin = resolve_shim_bin()?;
         // Same lookup as the direct backend.
         let program_path = aibterm_pty::resolve_program(program, cwd, env)?;
+        // The shim takes the program as text.
+        let program_path = program_path.to_str().map(str::to_owned).ok_or_else(|| {
+            anyhow::anyhow!("cannot execute `{program}`: its path is not valid UTF-8")
+        })?;
         let shims = aibterm_core::shims_dir();
         aibterm_core::ensure_private_dir(&shims)?;
         let short_id = short_session_stem(id);
@@ -645,7 +649,7 @@ impl Session {
             sock_path: sock_path.clone(),
             lock_path,
             nonce,
-            program: program_path.display().to_string(),
+            program: program_path,
             args: args.iter().map(|s| (*s).to_string()).collect(),
             cwd: cwd.to_path_buf(),
             env: shim_env,

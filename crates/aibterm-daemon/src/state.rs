@@ -1895,15 +1895,22 @@ async fn dispatch_inner(
                     let backend = st.pty_backend;
                     (s, agent_meta, cwd, cols, rows, argv, env, backend)
                 };
-                let res = run_blocking(move || {
-                    old.kill();
+                // The inner `Err` hands the old session back, so that a failed restart
+                // does not lose it.
+                let res = tokio::task::spawn_blocking(move || {
                     let program = argv.first().cloned().unwrap_or_else(|| "/bin/zsh".into());
                     let args: Vec<&str> = argv.iter().skip(1).map(|a| a.as_str()).collect();
+                    let dir = respawn_dir(&cwd);
+                    // Checked first: a restart that cannot work leaves the program running.
+                    if let Err(e) = aibterm_pty::resolve_program(&program, &dir, &env) {
+                        return Err((Box::new(old), AibError::msg(e.to_string())));
+                    }
+                    old.kill();
                     let mut meta = agent_meta;
                     meta.status = AgentStatus::Running;
                     Session::spawn_spec(SpawnSpec {
                         id: SessionId::new(),
-                        cwd: &respawn_dir(&cwd),
+                        cwd: &dir,
                         program: &program,
                         args: &args,
                         cols,
@@ -1914,11 +1921,11 @@ async fn dispatch_inner(
                         vt_snapshot: None,
                         backend,
                     })
-                    .map_err(|e| AibError::msg(e.to_string()))
+                    .map_err(|e| (Box::new(old), AibError::msg(e.to_string())))
                 })
                 .await;
                 match res {
-                    Ok(sess) => {
+                    Ok(Ok(sess)) => {
                         let info = sess.info();
                         let new_id = sess.id;
                         {
@@ -1931,10 +1938,18 @@ async fn dispatch_inner(
                         persist_journal(state).await;
                         return Ok(CommandResult::Session(info));
                     }
-                    Err(e) => {
-                        state.lock().await.layout.remove_session(id);
+                    Ok(Err((old, e))) => {
+                        // Still running if the check failed; ended, but still listed with
+                        // its checkpoints and metadata, if the new program could not start.
+                        state.lock().await.sessions.insert(id, *old);
                         persist_journal(state).await;
                         return Err(e);
+                    }
+                    Err(e) => {
+                        // The task panicked and took the session with it.
+                        state.lock().await.layout.remove_session(id);
+                        persist_journal(state).await;
+                        return Err(AibError::msg(format!("blocking task failed: {e}")));
                     }
                 }
             }

@@ -5,7 +5,8 @@
 
 use aibterm_client::{Client, ConnectOpts};
 use aibterm_core::{
-    Command, CommandResult, HarnessKind, HarnessOpts, ScreenMode, SessionId, SwarmSpec,
+    Command, CommandResult, HarnessKind, HarnessOpts, HarnessSignal, ScreenMode, SessionId,
+    SwarmSpec,
 };
 use aibterm_shim::{ShimClient, ShimError};
 use serde_json::Value;
@@ -555,6 +556,72 @@ async fn unexecutable_programs_are_errors_on_both_backends() {
             other => panic!("{backend}: {other:?}"),
         };
         wait_for_screen_contains(&mut client, id, "PLANTED").await;
+        shutdown_daemon(&mut client, &mut daemon).await;
+    }
+}
+
+/// A restart whose program can no longer be executed is refused before the running
+/// program is stopped, and the session stays.
+#[tokio::test]
+async fn a_restart_that_cannot_work_leaves_the_session_running() {
+    use std::os::unix::fs::PermissionsExt;
+    for backend in ["direct", "shim"] {
+        let env = ShimTestHome::new();
+        let program = env.home.join("agent");
+        fs::write(
+            &program,
+            "#!/bin/sh\necho STAR''TED; read line; echo GOT-$line; exec sleep 300\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut daemon = ChildGuard::new(env.spawn_daemon_on(backend, &[]));
+        let mut client = connect_retry(&env.sock).await;
+        let spawned = client
+            .call(Command::HarnessSpawn {
+                kind: HarnessKind::Custom(program.display().to_string()),
+                opts: HarnessOpts {
+                    cwd: Some(env.home.display().to_string()),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let id = match spawned {
+            CommandResult::Session(info) => info.id,
+            other => panic!("{backend}: {other:?}"),
+        };
+        wait_for_screen_contains(&mut client, id, "STARTED").await;
+
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = client
+            .call(Command::HarnessSignal {
+                id,
+                signal: HarnessSignal::Restart,
+            })
+            .await;
+        match refused {
+            Ok(CommandResult::Error { message }) => {
+                assert!(message.contains("cannot execute"), "{backend}: {message}")
+            }
+            other => panic!("{backend}: {other:?}"),
+        }
+
+        // The same session is listed, and its program still answers.
+        match client.call(Command::SessionList).await.unwrap() {
+            CommandResult::SessionList { sessions } => {
+                let session = sessions.iter().find(|s| s.id == id);
+                assert!(session.is_some_and(|s| s.alive), "{backend}: {sessions:?}");
+            }
+            other => panic!("{backend}: {other:?}"),
+        }
+        client
+            .call(Command::SessionWrite {
+                id,
+                data: "ping\n".into(),
+            })
+            .await
+            .unwrap();
+        wait_for_screen_contains(&mut client, id, "GOT-ping").await;
         shutdown_daemon(&mut client, &mut daemon).await;
     }
 }

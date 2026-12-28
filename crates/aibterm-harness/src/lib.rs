@@ -502,18 +502,35 @@ mod tests {
         assert!(start.elapsed() < long);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_runs_too_long_is_stopped() {
+        let start = Instant::now();
+        assert_eq!(
+            bounded_output(sh("sleep 60"), Duration::from_millis(300), 4096),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_probe_that_runs_too_long_is_killed_with_its_helpers() {
+    fn a_stopped_probe_takes_its_helpers_with_it() {
         let file = std::env::temp_dir().join(format!("aib-probe-{}", std::process::id()));
-        // The helper holds the pipes, and outlives a kill of the shell alone.
-        let script = format!("sleep 60 & echo $! > '{}'; wait", file.display());
+        // The helper holds the pipes, and outlives a kill of the shell alone. The shell
+        // goes over the output limit only after it has written the helper's pid, so the
+        // file is complete when the probe is stopped, however slow the machine is.
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; while :; do echo filler; done",
+            file.display()
+        );
         assert_eq!(
-            bounded_output(sh(&script), Duration::from_secs(1), 4096),
+            bounded_output(sh(&script), Duration::from_secs(60), 4096),
             None
         );
         let pid = std::fs::read_to_string(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
+        assert!(pid.trim().parse::<u32>().is_ok(), "{pid:?}");
         let stat = format!("/proc/{}/stat", pid.trim());
         let deadline = Instant::now() + Duration::from_secs(10);
         // Gone, or a zombie waiting for whoever adopted it.

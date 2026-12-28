@@ -248,8 +248,29 @@ impl PtySession {
 /// never in `cwd` unless `PATH` says so. A name with a slash is used as given,
 /// relative to `cwd`. Fails if the file cannot be executed: not a regular file,
 /// no execute permission, or a `#!` line naming such a file.
+///
+/// This is a check before the start, not the start itself. A file that passes
+/// can still fail to run, for example a binary for another machine type or one
+/// whose loader is missing; such a program ends at once and the session shows it.
 #[cfg(unix)]
 pub fn resolve_program(program: &str, cwd: &Path, env: &[(String, String)]) -> PtyResult<PathBuf> {
+    let path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"));
+    resolve_program_in(program, cwd, path.as_deref())
+}
+
+/// Search path of a program that is started without `PATH`, as `execvp` uses it.
+#[cfg(unix)]
+const DEFAULT_PATH: &str = "/bin:/usr/bin";
+
+/// [`resolve_program`] with the search path given: `None` means that the program
+/// will run without `PATH`.
+#[cfg(unix)]
+fn resolve_program_in(program: &str, cwd: &Path, path: Option<&OsStr>) -> PtyResult<PathBuf> {
     let fail = |why: String| PtyError::Message(format!("cannot execute `{program}`: {why}"));
     if program.is_empty() {
         return Err(fail("the name is empty".into()));
@@ -258,15 +279,9 @@ pub fn resolve_program(program: &str, cwd: &Path, env: &[(String, String)]) -> P
         check_executable(cwd, Path::new(program), 0).map_err(fail)?;
         return Ok(PathBuf::from(program));
     }
-    let path = env
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| OsString::from(v))
-        .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_default();
+    let path = path.unwrap_or(OsStr::new(DEFAULT_PATH));
     let mut first_failure = None;
-    for dir in std::env::split_paths(&path) {
+    for dir in std::env::split_paths(path) {
         // A relative entry is relative to the program's working directory, and
         // the result must keep a slash so it is not looked up a second time.
         let candidate = if dir.is_absolute() {
@@ -408,6 +423,49 @@ fn scrubbed_marker_names_from(keys: impl IntoIterator<Item = std::ffi::OsString>
     names.sort();
     names.dedup();
     names
+}
+
+#[cfg(all(test, unix))]
+mod resolve_tests {
+    use super::resolve_program_in;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// A directory with an executable `sh` of its own, which is no shell.
+    fn dir_with_own_sh(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aib-resolve-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sh");
+        std::fs::write(&file, "#!/bin/sh\nexit 7\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_program_without_path_is_searched_in_the_system_directories() {
+        let dir = dir_with_own_sh("nopath");
+        let found = resolve_program_in("sh", &dir, None).unwrap();
+        assert!(
+            found == Path::new("/bin/sh") || found == Path::new("/usr/bin/sh"),
+            "{found:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_working_directory_is_searched_only_where_path_names_it() {
+        let dir = dir_with_own_sh("empty");
+        // An empty `PATH` entry stands for the working directory.
+        for path in ["", ":/bin", "/no/such/dir:"] {
+            let found = resolve_program_in("sh", &dir, Some(OsStr::new(path))).unwrap();
+            assert_eq!(found, Path::new("./sh"), "PATH={path:?}");
+        }
+        let found = resolve_program_in("sh", &dir, Some(OsStr::new("/bin:"))).unwrap();
+        assert_eq!(found, Path::new("/bin/sh"));
+        assert!(resolve_program_in("sh", &dir, Some(OsStr::new("/no/such/dir"))).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
