@@ -25,7 +25,7 @@ struct Args {
     listen: Option<String>,
 
     /// Auth token required for TCP (and optional for Unix). Auto-generated if listen set.
-    #[arg(long, env = "AIBTERM_TOKEN")]
+    #[arg(long, env = "AIBTERM_TOKEN", hide_env_values = true)]
     auth_token: Option<String>,
 
     /// Private (0600) file whose only non-empty line is the primary auth token

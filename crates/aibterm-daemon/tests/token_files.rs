@@ -152,3 +152,18 @@ fn a_token_and_a_token_file_together_are_refused() {
         assert!(!printed.contains(SECRET), "{printed}");
     }
 }
+
+#[test]
+fn help_does_not_print_a_token_from_the_environment() {
+    let out = Command::new(env!("CARGO_BIN_EXE_aibtermd"))
+        .env("AIBTERM_TOKEN", SECRET)
+        .env_remove("AIBTERM_TOKEN_FILE")
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run aibtermd --help");
+    let printed = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{printed}");
+    assert!(printed.contains("AIBTERM_TOKEN"), "{printed}");
+    assert!(!printed.contains(SECRET), "{printed}");
+}
