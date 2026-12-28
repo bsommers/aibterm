@@ -56,6 +56,25 @@ impl std::fmt::Display for StoreFull {
 
 impl std::error::Error for StoreFull {}
 
+/// A checkpoint was not written: its record is over the size limit.
+#[derive(Debug)]
+pub struct TooLarge {
+    bytes: usize,
+    limit: usize,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "checkpoint is {} bytes; the limit is {} bytes per checkpoint",
+            self.bytes, self.limit
+        )
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 /// What background retention needs to know about one file, so that it does not
 /// read unchanged files again.
 struct Seen {
@@ -70,7 +89,7 @@ pub struct CheckpointStore {
     dir: PathBuf,
     max_record_bytes: usize,
     max_records: usize,
-    /// Automatic checkpoints kept per session when the store is full.
+    /// Automatic checkpoints kept per session; 0 removes none automatically.
     pub automatic_keep: usize,
     /// Held while counting and writing, so that the count limit holds.
     write_lock: Arc<Mutex<()>>,
@@ -144,47 +163,76 @@ impl CheckpointStore {
         let path = self.dir.join(format!("{id}.json"));
         let data = serde_json::to_vec_pretty(&rec)?;
         if data.len() > self.max_record_bytes {
-            anyhow::bail!(
-                "checkpoint is {} bytes; the limit is {} bytes per checkpoint",
-                data.len(),
-                self.max_record_bytes
-            );
+            return Err(TooLarge {
+                bytes: data.len(),
+                limit: self.max_record_bytes,
+            }
+            .into());
         }
 
         let _writing = self
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut replaces_oldest = false;
-        if self.count()? >= self.max_records {
-            if origin == CheckpointOrigin::Manual {
-                anyhow::bail!(
-                    "the checkpoint store holds its limit of {} checkpoints; remove some with \
-                     `aibterm checkpoint gc --keep N` (the newest N per session stay) or \
-                     `aibterm checkpoint gc --max-age-secs S` (older than S seconds go); \
-                     without these only checkpoints beyond 20 per session are removed",
-                    self.max_records
-                );
-            }
-            self.gc_automatic(self.automatic_keep)?;
-            if self.count()? >= self.max_records {
-                // A session that already has its full share gives up its
-                // oldest one for the new one, so the total does not grow.
-                replaces_oldest =
-                    self.automatic_keep > 0 && self.automatic_of(session_id) >= self.automatic_keep;
-                if !replaces_oldest {
-                    return Err(StoreFull.into());
-                }
-            }
+        let victims = self.make_room(origin)?;
+        if victims.is_empty() {
+            aibterm_core::atomic_write(&path, &data)?;
+            return Ok(info);
         }
-        aibterm_core::atomic_write(&path, &data)?;
-        if replaces_oldest {
-            // The new checkpoint is saved; the next pass retries a failure.
-            if let Err(e) = self.gc_automatic(self.automatic_keep) {
-                tracing::warn!("checkpoint retention failed: {e}");
-            }
+        // The new record is on disk before anything is removed, under a name
+        // that is not counted: the store never holds more than its limit.
+        let staged = path.with_extension("staged");
+        aibterm_core::atomic_write(&staged, &data)?;
+        let placed = victims
+            .iter()
+            .try_for_each(|victim| match fs::remove_file(victim) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
+            .and_then(|()| fs::rename(&staged, &path));
+        if let Err(e) = placed {
+            let _ = fs::remove_file(&staged);
+            return Err(e.into());
         }
         Ok(info)
+    }
+
+    /// The files to remove so that one more checkpoint fits: none, or the
+    /// oldest automatic ones of the whole store after the normal retention.
+    /// Nothing else is ever chosen. Call with `write_lock` held.
+    fn make_room(&self, origin: CheckpointOrigin) -> anyhow::Result<Vec<PathBuf>> {
+        if self.count()? < self.max_records {
+            return Ok(Vec::new());
+        }
+        let mut automatic = Vec::new();
+        if self.automatic_keep > 0 {
+            self.gc_automatic(self.automatic_keep)?;
+            let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            automatic.extend(seen.iter().filter_map(|(path, s)| {
+                let (_, created) = s.automatic.as_ref()?;
+                let created = DateTime::parse_from_rfc3339(created).ok();
+                Some((created, path.clone()))
+            }));
+        }
+        let needed = (self.count()? + 1).saturating_sub(self.max_records);
+        if automatic.len() < needed {
+            if origin == CheckpointOrigin::Automatic {
+                return Err(StoreFull.into());
+            }
+            anyhow::bail!(
+                "the checkpoint store holds its limit of {} checkpoints; remove some with \
+                 `aibterm checkpoint gc --keep N` (the newest N per session stay) or \
+                 `aibterm checkpoint gc --max-age-secs S` (older than S seconds go); \
+                 without these only checkpoints beyond 20 per session are removed",
+                self.max_records
+            );
+        }
+        automatic.sort();
+        Ok(automatic
+            .into_iter()
+            .take(needed)
+            .map(|(_, path)| path)
+            .collect())
     }
 
     /// Files in the store, counted without reading them.
@@ -196,16 +244,6 @@ impl CheckpointStore {
             }
         }
         Ok(n)
-    }
-
-    /// Automatic checkpoints of a session, as of the last background retention.
-    fn automatic_of(&self, session_id: SessionId) -> usize {
-        self.seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter(|s| matches!(&s.automatic, Some((id, _)) if *id == session_id))
-            .count()
     }
 
     pub fn list(&self, session_id: Option<SessionId>) -> anyhow::Result<Vec<CheckpointInfo>> {
@@ -1266,30 +1304,80 @@ mod tests {
         }
         let e = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap_err();
         assert!(e.is::<StoreFull>(), "{e}");
+        // Neither the manual ones nor the junk was touched.
         assert_eq!(files(&dir), 3);
     }
 
     #[test]
-    fn a_full_store_runs_retention_before_it_skips() {
+    fn a_full_store_gives_up_its_oldest_automatic_checkpoint() {
         let (dir, mut store) = temp_store();
-        store.max_records = 3;
+        store.max_records = 4;
         store.automatic_keep = 2;
-        let (sid, other) = (SessionId::new(), SessionId::new());
-        let manual = add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).unwrap();
-        let old = add(&store, CheckpointOrigin::Automatic, other, "auto", vec![]).unwrap();
-        let first = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
-        age(&store, old.id, 31);
+        let new_sid = SessionId::new();
+        let put = |origin, days| {
+            let cp = add(&store, origin, SessionId::new(), "old", vec![]).unwrap();
+            age(&store, cp.id, days);
+            cp.id
+        };
+        // The oldest file of all is manual; it stays.
+        let manual = put(CheckpointOrigin::Manual, 20);
+        let oldest = put(CheckpointOrigin::Automatic, 9);
+        let older = put(CheckpointOrigin::Automatic, 8);
+        let newer = put(CheckpointOrigin::Automatic, 7);
 
-        // The expired one makes room.
-        let second = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
-        assert!(store.load(old.id).is_err());
-        // The session has its two: the newest replaces the oldest.
-        let third = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap();
-        assert!(store.load(first.id).is_err());
-        for id in [manual.id, second.id, third.id] {
+        let first = add(&store, CheckpointOrigin::Manual, new_sid, "m", vec![]).unwrap();
+        assert!(store.load(oldest).is_err());
+        store.load(older).unwrap();
+        assert_eq!(files(&dir), 4);
+        let second = add(&store, CheckpointOrigin::Automatic, new_sid, "a", vec![]).unwrap();
+        assert!(store.load(older).is_err());
+        assert_eq!(files(&dir), 4);
+        for id in [manual, newer, first.id, second.id] {
             store.load(id).unwrap();
         }
+    }
+
+    #[test]
+    fn a_full_store_runs_retention_first_and_keeps_to_its_limit() {
+        let (dir, mut store) = temp_store();
+        store.automatic_keep = 2;
+        let sid = SessionId::new();
+        let ids: Vec<_> = (1..=4)
+            .map(|_| {
+                add(&store, CheckpointOrigin::Automatic, sid, "a", vec![])
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        // Over the limit, as after an upgrade: retention alone makes the room.
+        store.max_records = 3;
+        add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).unwrap();
         assert_eq!(files(&dir), 3);
+        assert!(store.load(ids[0]).is_err() && store.load(ids[1]).is_err());
+    }
+
+    #[test]
+    fn concurrent_creates_never_exceed_the_limit() {
+        let (dir, mut store) = temp_store();
+        store.max_records = 3;
+        let start = std::sync::Barrier::new(8);
+        let saved = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let sid = SessionId::new();
+                        add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).is_ok()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!((saved, files(&dir)), (3, 3));
     }
 
     #[test]
@@ -1322,6 +1410,8 @@ mod tests {
         assert_eq!(store.gc_automatic(0).unwrap().removed, 0);
         let e = add(&store, CheckpointOrigin::Automatic, sid, "auto", vec![]).unwrap_err();
         assert!(e.is::<StoreFull>(), "{e}");
+        let e = add(&store, CheckpointOrigin::Manual, sid, "m", vec![]).unwrap_err();
+        assert!(e.to_string().contains("checkpoint gc --keep N"), "{e}");
         assert_eq!(files(&dir), 2);
     }
 }

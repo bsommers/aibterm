@@ -258,3 +258,111 @@ async fn keep_zero_expires_nothing_even_when_the_store_is_full() {
     wait_full_warning(&d).await;
     assert_eq!(stored(&d), MAX_CHECKPOINTS);
 }
+
+#[tokio::test]
+async fn shutdown_without_a_new_checkpoint_runs_no_retention() {
+    let mut d = Daemon::start_in(
+        seeded_store(1, &old_automatic_record()),
+        &[("AIBTERM_AUTOCHECKPOINT_SECS", "3600")],
+    );
+    assert!(d.sigterm(LIMIT), "the daemon did not exit");
+    assert_eq!(stored(&d), 1);
+}
+
+#[tokio::test]
+async fn a_failed_restore_frees_its_place() {
+    let d = Daemon::start_with(&[(MAX, "2")]);
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    let cp = checkpoint(&mut c, id, "cp").await;
+    let path = d.path().join("checkpoints").join(format!("{cp}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["argv"] = serde_json::json!(["/no/such/program"]);
+    std::fs::write(&path, record.to_string()).unwrap();
+    let r = call(&mut c, restore(cp)).await;
+    assert!(is_error(&r), "{r:?}");
+    shell(&mut c).await;
+}
+
+#[tokio::test]
+async fn a_swarm_that_fails_partway_holds_only_the_started_places() {
+    let d = Daemon::start_with(&[(MAX, "3")]);
+    let mut c = d.client().await;
+    // Passes every check before the launch; the system refuses to run it.
+    let mut spec = SwarmSpec::from_toml_str(
+        "name = \"qa\"\nstagger_ms = 0\n[[agents]]\nid = \"a\"\n[[agents]]\nid = \"b\"\n\
+         [[agents]]\nid = \"c\"\n",
+    )
+    .unwrap();
+    spec.agents[1].env.push(("BAD".into(), "a\0b".into()));
+    let r = call(&mut c, Command::SwarmLaunch { spec }).await;
+    assert!(
+        matches!(&r, CommandResult::Error { message } if message.contains("already started")),
+        "{r:?}"
+    );
+    assert_eq!(sessions(&mut c).await.len(), 1);
+    shell(&mut c).await;
+    shell(&mut c).await;
+    refused(&call(&mut c, create_cmd("/bin/sh", 80, 24)).await);
+}
+
+#[tokio::test]
+async fn an_existing_checkpoint_over_the_size_limit_still_works() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let id = shell(&mut c).await;
+    let cp = checkpoint(&mut c, id, "cp").await;
+    let path = d.path().join("checkpoints").join(format!("{cp}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["screen_text"] = "x".repeat(MAX_CHECKPOINT_BYTES + 1).into();
+    std::fs::write(&path, record.to_string()).unwrap();
+    let listed = list(&mut c, None).await;
+    assert!(listed.iter().any(|i| i.id == cp), "{listed:?}");
+    let r = call(&mut c, restore(cp)).await;
+    assert!(matches!(r, CommandResult::Session(_)), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_automatic_checkpoint_over_the_size_limit_warns_once() {
+    let d = Daemon::start_with(&[("AIBTERM_AUTOCHECKPOINT_SECS", "1"), ("RUST_LOG", "warn")]);
+    let mut c = d.client().await;
+    let small = shell(&mut c).await;
+    // A session restored from an oversized record carries it along.
+    let cp = checkpoint(&mut c, small, "cp").await;
+    let path = d.path().join("checkpoints").join(format!("{cp}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["info"]["agent_meta"]["notes"] = "x".repeat(MAX_CHECKPOINT_BYTES).into();
+    std::fs::write(&path, record.to_string()).unwrap();
+    let big = match call(&mut c, restore(cp)).await {
+        CommandResult::Session(s) => s.id,
+        other => panic!("restore: {other:?}"),
+    };
+
+    let log = d.path().join("aibtermd.log");
+    let warnings = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("record is too large")
+            .count()
+    };
+    let deadline = Instant::now() + LIMIT * 3;
+    // Both screens change in every round, and a round lasts until the small
+    // session has a new checkpoint: the big one is tried again and again.
+    let mut rounds = 0;
+    while rounds < 3 || warnings() == 0 {
+        let before = list(&mut c, Some(small)).await.len();
+        for id in [big, small] {
+            write(&mut c, id, "echo changed\n").await;
+        }
+        while list(&mut c, Some(small)).await.len() == before {
+            assert!(Instant::now() < deadline, "no autocheckpoint");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        rounds += 1;
+    }
+    assert_eq!(warnings(), 1);
+    assert!(list(&mut c, Some(big)).await.is_empty());
+}

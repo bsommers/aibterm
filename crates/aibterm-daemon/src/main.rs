@@ -76,15 +76,7 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let max_sessions = match std::env::var("AIBTERM_MAX_SESSIONS") {
-        Ok(v) => v.parse().ok().filter(|n| *n > 0).with_context(|| {
-            format!("AIBTERM_MAX_SESSIONS must be a positive integer, not `{v}`")
-        })?,
-        Err(std::env::VarError::NotPresent) => aibterm_core::MAX_SESSIONS,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            anyhow::bail!("AIBTERM_MAX_SESSIONS must be a positive integer")
-        }
-    };
+    let max_sessions = aibterm_core::max_sessions_from_env()?;
     ensure_data_dirs()?;
     let log_target = if args.no_log_file {
         None
@@ -227,6 +219,7 @@ fn main() -> Result<()> {
                         &cp_state,
                         "auto",
                         std::time::Duration::from_secs(5),
+                        true,
                     )
                     .await;
                     if saved > 0 {
@@ -300,6 +293,7 @@ fn main() -> Result<()> {
                 &state,
                 "shutdown",
                 std::time::Duration::from_secs(1),
+                false,
             )
             .await;
         }
