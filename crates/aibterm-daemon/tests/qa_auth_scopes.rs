@@ -36,9 +36,7 @@ fn min_scope(c: &Command) -> Min {
         | C::LayoutGet
         | C::CheckpointList { .. }
         | C::HarnessList
-        | C::AgentList { .. }
-        | C::MailboxDeadLetters { .. }
-        | C::MailboxDeadLetterReplay { dry_run: true, .. } => Min::Readonly,
+        | C::AgentList { .. } => Min::Readonly,
         C::SessionCreate { .. }
         | C::SessionAttach { .. }
         | C::SessionWrite { .. }
@@ -54,6 +52,8 @@ fn min_scope(c: &Command) -> Min {
         | C::MailboxRecv { .. }
         | C::MailboxAck { .. }
         | C::MailboxNack { .. }
+        | C::MailboxDeadLetters { .. }
+        | C::MailboxDeadLetterReplay { dry_run: true, .. }
         | C::AgentMetaUpdate { .. }
         | C::Ui { .. } => Min::Agent,
         C::DaemonShutdown
@@ -65,6 +65,7 @@ fn min_scope(c: &Command) -> Min {
         | C::CheckpointRestore { .. }
         | C::CheckpointGc { .. }
         | C::MailboxDeadLetterReplay { dry_run: false, .. }
+        | C::MailboxDeadLetterPurge { .. }
         | C::SwarmLaunch { .. }
         | C::HarnessSpawn { .. }
         | C::HarnessSignal { .. } => Min::Admin,
@@ -193,7 +194,12 @@ fn all_commands() -> Vec<Command> {
             lease_token: None,
             requeue: true,
         },
-        C::MailboxDeadLetters { agent: None },
+        C::MailboxDeadLetters {
+            agent: None,
+            limit: None,
+            after: None,
+        },
+        C::MailboxDeadLetterPurge { agent: None },
         C::MailboxDeadLetterReplay {
             id: "none".into(),
             dry_run: true,

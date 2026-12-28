@@ -11,6 +11,33 @@ pub const MAX_RESPONSE_LINE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SCREENS_READ: usize = 256;
 /// Largest terminal width or height, in cells, that the daemon accepts.
 pub const MAX_TERM_CELLS: u16 = 1000;
+/// Sessions, running or ended, the daemon holds before it refuses new ones, unless `AIBTERM_MAX_SESSIONS` says otherwise.
+pub const MAX_SESSIONS: usize = 128;
+/// The session limit that `AIBTERM_MAX_SESSIONS` asks for, or [`MAX_SESSIONS`].
+/// The daemon reads it at start; clients check it before they start one.
+pub fn max_sessions_from_env() -> AibResult<usize> {
+    match std::env::var_os("AIBTERM_MAX_SESSIONS") {
+        None => Ok(MAX_SESSIONS),
+        Some(value) => value
+            .to_str()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                AibError::msg(format!(
+                    "AIBTERM_MAX_SESSIONS must be a positive integer, not `{}`",
+                    value.to_string_lossy()
+                ))
+            }),
+    }
+}
+/// Longest checkpoint label, in bytes.
+pub const MAX_CHECKPOINT_LABEL_BYTES: usize = 256;
+/// Largest stored checkpoint record that is written.
+pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
+/// Checkpoints the store holds; no more are written beyond this.
+pub const MAX_CHECKPOINTS: usize = 500;
+/// Automatic checkpoints older than this are removed in the background.
+pub const AUTOMATIC_CHECKPOINT_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Checks a terminal size at the daemon boundary: each side is `1..=MAX_TERM_CELLS`.
 ///

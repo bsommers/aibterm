@@ -103,3 +103,30 @@ def test_blocked_session_does_not_stall_others(box, record):
                 assert got["p95"] < record.budget(budgets_ms.get(name, 50)), name
     finally:
         box.kill(9)
+
+
+def test_empty_receives_do_not_retain_memory(box, record):
+    box.start()
+    pid = box.proc.pid
+    name_bytes, count = 20_000, 2_000
+    with box.rpc() as rpc:
+        # Warm the request buffers before taking the baseline.
+        for _ in range(count):
+            rpc.call("mailbox_recv", agent="a" * name_bytes, wait_ms=0)
+        before = proc_status(pid, "VmRSS")
+        for i in range(count):
+            name = f"{i:08d}" + "a" * (name_bytes - 8)
+            got = rpc.call("mailbox_recv", agent=name, wait_ms=0)
+            assert got["ok"] == "error" and "256 bytes" in got["message"], got
+            got = rpc.call("mailbox_recv", agent=f"nobody-{i}", wait_ms=0)
+            assert got["ok"] == "mail_empty", got
+        grown = (proc_status(pid, "VmRSS") - before) / 1024
+    record(
+        "mail.rss_after_unknown_agent_recvs",
+        grown,
+        "MiB",
+        names=count,
+        name_bytes=name_bytes,
+    )
+    # 40 MB of names were sent and nothing was stored for any of them.
+    assert grown < 15

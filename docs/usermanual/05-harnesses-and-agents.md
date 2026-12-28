@@ -101,7 +101,7 @@ See [permissions and tool arguments](../interfaces.md) before assigning scopes.
 ## MCP
 
 ```bash
-aibterm-mcp   # stdio JSON-RPC 2.0 (27 typed tools)
+aibterm-mcp   # stdio JSON-RPC 2.0 (28 typed tools)
 ```
 
-`aibterm-mcp` exposes 27 JSON-Schema-typed tools (including `layout_get`, `daemon_health`, `checkpoint_gc`, `mailbox_ack`, `mailbox_nack`, `mailbox_dead_letters`, `mailbox_dead_letter_replay`, `agent_list`, and `swarm_launch`), lazy-connects to `aibtermd` on the first `tools/call` (so `initialize` and `tools/list` never block), and auto-reconnects after daemon restarts (idempotent reads replay; mutations are never replayed). Agents should prefer MCP/`session_screen` over scraping TTYs. Full driver rules: [AGENTS.md](../../AGENTS.md).
+`aibterm-mcp` exposes 28 JSON-Schema-typed tools (including `layout_get`, `daemon_health`, `checkpoint_gc`, `mailbox_ack`, `mailbox_nack`, `mailbox_dead_letters`, `mailbox_dead_letter_replay`, `mailbox_dead_letter_purge`, `agent_list`, and `swarm_launch`), lazy-connects to `aibtermd` on the first `tools/call` (so `initialize` and `tools/list` never block), and auto-reconnects after daemon restarts (idempotent reads replay; mutations are never replayed). Agents should prefer MCP/`session_screen` over scraping TTYs. Full driver rules: [AGENTS.md](../../AGENTS.md).

@@ -60,7 +60,7 @@ Roadmap & audit records:
 | `aibterm-cli` | `aibterm` CLI (`init`, `doctor`, `guide`, `health`, `daemon` + `service`, `session`, `layout`, `checkpoint` + `gc`, `mail` v2, `harness`, `agent`, `swarm`, `remote`) |
 | `aibterm-tui` | `ratatui` TUI with `Ctrl-b` chords, command palette, `SessionResize`, auto-reconnect |
 | `aibterm-gui` | `egui`+`wgpu` GUI (`main.rs`, `rpc.rs`, `terminal_view.rs`, `layout_view.rs`, `chrome.rs`, `input.rs`) |
-| `aibterm-mcp` | JSON-RPC 2.0 stdio MCP server (**27** tools, lazy connect, auto-reconnect) |
+| `aibterm-mcp` | JSON-RPC 2.0 stdio MCP server (**28** tools, lazy connect, auto-reconnect) |
 
 ---
 

@@ -58,6 +58,7 @@ Screen output comes from `ghostty-vt` (plain viewport text by default; styled sc
 
 Limits:
 
+- **Sessions:** the daemon holds at most 128 sessions. A session whose program has ended counts as long as it is listed. Beyond the limit `session create`, `harness spawn`, `swarm launch` and `checkpoint restore` fail with `session limit reached`, and a swarm that does not fit starts no agent. The error says how many sessions are held and how many of them have ended. Free a place with `aibterm session kill <id>`, or start the daemon with `AIBTERM_MAX_SESSIONS=N` in its environment (a value that is not a positive integer stops the start). Sessions that the daemon restores when it starts are never refused, also when there are more than the limit; new ones are then refused until enough are removed.
 - **Size:** `--cols` and `--rows` must each be 1 to 1000. The same range applies to resize and to harness and swarm sizes; anything else is refused with an error.
 - **Input:** the daemon holds at most 4 MiB of input that a session's program has not read yet. Further writes, pastes and keys for that session fail with `session input backlog is full` until the program reads again. Other sessions, `session kill` and daemon shutdown are not affected by a program that stops reading. With `--pty-backend shim` the shim process holds unread input instead and this limit does not apply to it.
 

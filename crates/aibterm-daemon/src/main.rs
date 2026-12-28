@@ -64,7 +64,8 @@ struct Args {
     #[arg(long, default_value_t = 300, env = "AIBTERM_AUTOCHECKPOINT_SECS")]
     autocheckpoint_secs: u64,
 
-    /// Number of checkpoints retained per session by autocheckpoint GC
+    /// Automatic checkpoints kept per session; those older than 30 days are also
+    /// removed. 0 keeps all of them
     #[arg(long, default_value_t = 20, env = "AIBTERM_AUTOCHECKPOINT_KEEP")]
     autocheckpoint_keep: usize,
 
@@ -75,6 +76,7 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let max_sessions = aibterm_core::max_sessions_from_env()?;
     ensure_data_dirs()?;
     let log_target = if args.no_log_file {
         None
@@ -171,6 +173,7 @@ fn main() -> Result<()> {
             conns.clone(),
             active_log.map(|p| p.display().to_string()),
         )?));
+        state.lock().await.max_sessions = max_sessions;
 
         if !args.no_restore {
             let restored = state::restore_from_journal(&state).await;
@@ -216,6 +219,7 @@ fn main() -> Result<()> {
                         &cp_state,
                         "auto",
                         std::time::Duration::from_secs(5),
+                        true,
                     )
                     .await;
                     if saved > 0 {
@@ -289,6 +293,7 @@ fn main() -> Result<()> {
                 &state,
                 "shutdown",
                 std::time::Duration::from_secs(1),
+                false,
             )
             .await;
         }

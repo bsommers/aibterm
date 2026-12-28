@@ -47,6 +47,21 @@ def test_onboarding_init_start_doctor_health_stop(sandbox):
     sandbox.cli("health", check=False)
 
 
+def test_daemon_start_names_a_bad_session_limit(sandbox):
+    done = sandbox.cli("daemon", "start", env={"AIBTERM_MAX_SESSIONS": "0"}, check=False)
+    assert done.returncode != 0
+    assert "AIBTERM_MAX_SESSIONS must be a positive integer" in done.stderr
+
+
+def test_daemon_restart_with_a_bad_session_limit_keeps_the_daemon(daemon):
+    sid = daemon.json("session", "create")["id"]
+    bad = {"AIBTERM_MAX_SESSIONS": "abc"}
+    done = daemon.cli("daemon", "restart", "-y", env=bad, check=False)
+    assert done.returncode != 0
+    assert "AIBTERM_MAX_SESSIONS must be a positive integer" in done.stderr
+    assert [s["id"] for s in daemon.json("session", "list")["sessions"]] == [sid]
+
+
 def test_help_and_guide_need_no_daemon(sandbox):
     assert "mail recv" in sandbox.cli("help", check=True).stdout
     assert "daemon start" in sandbox.cli("guide", check=True).stdout

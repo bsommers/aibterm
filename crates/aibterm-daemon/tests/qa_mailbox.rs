@@ -25,11 +25,13 @@ async fn dead(c: &mut Client, agent: Option<&str>) -> Vec<MailEnvelope> {
         c,
         Command::MailboxDeadLetters {
             agent: agent.map(to),
+            limit: None,
+            after: None,
         },
     )
     .await
     {
-        CommandResult::MailList { messages } => messages,
+        CommandResult::MailList { messages, .. } => messages,
         other => panic!("{other:?}"),
     }
 }
@@ -495,4 +497,296 @@ async fn racing_nack_and_receive_leave_disk_matching_memory() {
     for e in &held {
         assert_eq!(ack(&mut c, e).await, CommandResult::Empty, "missing {e:?}");
     }
+}
+
+async fn page(
+    c: &mut Client,
+    limit: Option<u32>,
+    after: Option<String>,
+) -> (Vec<String>, Option<String>) {
+    let cmd = Command::MailboxDeadLetters {
+        agent: None,
+        limit,
+        after,
+    };
+    match call(c, cmd).await {
+        CommandResult::MailList {
+            messages,
+            next_cursor,
+        } => (messages.into_iter().map(|e| e.id).collect(), next_cursor),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 66 bodies of 512 KiB are more than one reply line may carry.
+#[tokio::test]
+async fn large_dead_letter_queue_is_still_listable() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let body = "b".repeat(MAIL_MAX_BODY_BYTES);
+    let mut sent = Vec::new();
+    for _ in 0..66 {
+        let mut m = msg("big", &body);
+        m.ttl_secs = Some(0);
+        sent.push(send_msg(&mut c, "a", m).await.id);
+    }
+    let (mut got, mut next) = page(&mut c, None, None).await;
+    assert!(
+        next.is_some(),
+        "one page cannot hold {} letters",
+        sent.len()
+    );
+    while let Some(cursor) = next {
+        let (more, after) = page(&mut c, Some(500), Some(cursor)).await;
+        assert!(!more.is_empty());
+        got.extend(more);
+        next = after;
+    }
+    assert_eq!(got, sent);
+}
+
+#[tokio::test]
+async fn sends_over_a_size_limit_are_refused_and_store_nothing() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let long = "x".repeat(MAIL_MAX_BODY_BYTES + 1);
+    for (name, m, limit) in [
+        ("a", msg("s", &long), "524288"),
+        ("a", msg(&long[..MAIL_MAX_SUBJECT_BYTES + 1], "b"), "1024"),
+        ("a\tb", msg("s", "b"), "control characters"),
+    ] {
+        let r = call(
+            &mut c,
+            Command::MailboxSend {
+                to: to(name),
+                msg: m,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&r, CommandResult::Error { message } if message.contains(limit)),
+            "{r:?}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(d.path().join("mail")).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn a_leased_message_is_not_settled_without_its_token() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    send(&mut c, "a", "one").await;
+    let e = recv(&mut c, "a", Some(60_000)).await.unwrap();
+    let mut anonymous = e.clone();
+    anonymous.lease_token = None;
+    assert!(is_error(&ack(&mut c, &anonymous).await));
+    assert!(is_error(&nack(&mut c, &anonymous, false).await));
+    assert_eq!(ack(&mut c, &e).await, CommandResult::Empty);
+}
+
+#[tokio::test]
+async fn dead_letters_are_paged_and_purged() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let mut sent = Vec::new();
+    for name in ["a", "b", "b"] {
+        let mut m = msg("s", "b");
+        m.ttl_secs = Some(0);
+        sent.push(send_msg(&mut c, name, m).await.id);
+    }
+    let (first, next) = page(&mut c, Some(2), None).await;
+    assert_eq!(first, sent[..2]);
+    let (rest, end) = page(&mut c, Some(2), next).await;
+    assert_eq!((rest.as_slice(), end), (&sent[2..], None));
+    for (agent, removed) in [(Some("b"), 2), (None, 1), (None, 0)] {
+        let cmd = Command::MailboxDeadLetterPurge {
+            agent: agent.map(to),
+        };
+        assert_eq!(
+            call(&mut c, cmd).await,
+            CommandResult::MailPurged { removed }
+        );
+    }
+    assert!(dead(&mut c, None).await.is_empty());
+}
+
+/// A message as it lies on disk, `dead_secs` after it became a dead letter.
+fn stored(to_name: &str, dead_secs: Option<i64>) -> MailEnvelope {
+    let now = chrono::Utc::now();
+    let at = |secs| (now - chrono::Duration::seconds(secs)).to_rfc3339();
+    MailEnvelope {
+        id: CheckpointId::new().0.to_string(),
+        to: to(to_name),
+        from: None,
+        subject: "s".into(),
+        body: "b".into(),
+        created_at: at(dead_secs.unwrap_or(0)),
+        lease_token: None,
+        lease_expires_at: None,
+        delivery_count: 0,
+        max_deliveries: None,
+        expires_at: None,
+        dead_letter_reason: dead_secs.map(|_| "nacked".into()),
+        replayed_from: None,
+        replayed_to: None,
+        dead_lettered_at: dead_secs.map(at),
+    }
+}
+
+/// Start a daemon on a home that already holds `mail`.
+fn seeded(mail: &[MailEnvelope]) -> Daemon {
+    let home = tempfile::tempdir().unwrap();
+    let dead_letters = home.path().join("mail/dead-letter");
+    std::fs::create_dir_all(&dead_letters).unwrap();
+    for env in mail {
+        let dir = match env.dead_lettered_at {
+            Some(_) => dead_letters.clone(),
+            None => home.path().join("mail"),
+        };
+        let data = serde_json::to_vec(env).unwrap();
+        std::fs::write(dir.join(format!("{}.json", env.id)), data).unwrap();
+    }
+    Daemon::start_in(home, &[])
+}
+
+/// A directory with a file in it cannot be deleted as a file.
+fn make_undeletable(d: &Daemon, env: &MailEnvelope) -> std::path::PathBuf {
+    let file = d.path().join(format!("mail/dead-letter/{}.json", env.id));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("keep"), "").unwrap();
+    file
+}
+
+/// A full set of dead letters whose oldest file cannot be deleted, and one
+/// expired message that the next request moves there.
+async fn prune_will_fail(d: &Daemon, c: &mut Client, oldest: &MailEnvelope) {
+    let mut m = msg("expired", "");
+    m.ttl_secs = Some(0);
+    send_msg(c, "a", m).await;
+    make_undeletable(d, oldest);
+}
+
+async fn assert_prune_failure_is_only_counted(c: &mut Client, oldest: &MailEnvelope) {
+    assert_eq!(health(c).await.mailbox.persistence_failures, 1);
+    assert_eq!(health(c).await.mailbox.dead_letters, 1000);
+    let (first, _) = page(c, Some(1), None).await;
+    assert_ne!(first[0], oldest.id);
+}
+
+fn full_dead_letters() -> Vec<MailEnvelope> {
+    (0..1000).map(|i| stored("old", Some(2000 - i))).collect()
+}
+
+#[tokio::test]
+async fn failed_prune_delete_does_not_fail_a_send() {
+    let mail = full_dead_letters();
+    let d = seeded(&mail);
+    let mut c = d.client().await;
+    prune_will_fail(&d, &mut c, &mail[0]).await;
+    send(&mut c, "b", "unrelated").await;
+    assert_prune_failure_is_only_counted(&mut c, &mail[0]).await;
+    assert_eq!(recv(&mut c, "b", None).await.unwrap().subject, "unrelated");
+}
+
+#[tokio::test]
+async fn failed_prune_delete_does_not_fail_a_receive() {
+    let mail = full_dead_letters();
+    let d = seeded(&mail);
+    let mut c = d.client().await;
+    send(&mut c, "b", "unrelated").await;
+    prune_will_fail(&d, &mut c, &mail[0]).await;
+    let got = recv(&mut c, "b", Some(60_000)).await.unwrap();
+    assert_eq!(got.subject, "unrelated");
+    assert_prune_failure_is_only_counted(&mut c, &mail[0]).await;
+}
+
+#[tokio::test]
+async fn purge_forgets_what_it_deleted_and_keeps_the_rest() {
+    let mail: Vec<_> = (0..3).map(|i| stored("a", Some(30 - i))).collect();
+    let d = seeded(&mail);
+    let mut c = d.client().await;
+    let file = make_undeletable(&d, &mail[1]);
+    let purge = Command::MailboxDeadLetterPurge { agent: None };
+    let r = call(&mut c, purge.clone()).await;
+    assert!(
+        matches!(&r, CommandResult::Error { message }
+            if message.contains("removed 2") && message.contains("1 could not")),
+        "{r:?}"
+    );
+    assert_eq!(page(&mut c, None, None).await.0, [mail[1].id.clone()]);
+    let h = health(&mut c).await.mailbox;
+    assert_eq!((h.dead_letters, h.persistence_failures), (1, 1));
+    std::fs::remove_dir_all(file).unwrap();
+    assert_eq!(
+        call(&mut c, purge).await,
+        CommandResult::MailPurged { removed: 1 }
+    );
+}
+
+fn replay(id: &str, dry_run: bool) -> Command {
+    Command::MailboxDeadLetterReplay {
+        id: id.into(),
+        dry_run,
+    }
+}
+
+#[tokio::test]
+async fn queue_limit_applies_to_send_and_replay_through_the_daemon() {
+    let mut mail: Vec<_> = (0..1000).map(|_| stored("a", None)).collect();
+    let letter = stored("a", Some(1));
+    mail.push(letter.clone());
+    let d = seeded(&mail);
+    let mut c = d.client().await;
+    let refused = |r: CommandResult| {
+        matches!(&r, CommandResult::Error { message }
+            if message.contains("1000 messages for one recipient"))
+    };
+    let send_to_full = Command::MailboxSend {
+        to: to("a"),
+        msg: msg("s", "b"),
+    };
+    assert!(refused(call(&mut c, send_to_full).await));
+    assert!(refused(call(&mut c, replay(&letter.id, false)).await));
+    assert_eq!(health(&mut c).await.mailbox.pending, 1000);
+    send(&mut c, "other", "fits").await;
+}
+
+#[tokio::test]
+async fn preview_reclaims_like_a_live_replay() {
+    // Three seconds short of the age at which it is pruned.
+    let letter = stored("a", Some(7 * 24 * 60 * 60 - 3));
+    let d = seeded(std::slice::from_ref(&letter));
+    let mut c = d.client().await;
+    let first = call(&mut c, replay(&letter.id, true)).await;
+    assert!(!is_error(&first), "{first:?}");
+    let deadline = Instant::now() + LIMIT;
+    while !is_error(&call(&mut c, replay(&letter.id, true)).await) {
+        assert!(
+            Instant::now() < deadline,
+            "preview never saw the letter age out"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn replay_to_an_invalid_stored_name_is_refused() {
+    let letter = stored("a\tb", Some(1));
+    let d = seeded(std::slice::from_ref(&letter));
+    let mut c = d.client().await;
+    for dry_run in [true, false] {
+        let r = call(&mut c, replay(&letter.id, dry_run)).await;
+        assert!(
+            matches!(&r, CommandResult::Error { message }
+                if message.contains("recipient name is invalid")),
+            "{r:?}"
+        );
+    }
+    assert_eq!(health(&mut c).await.mailbox.pending, 0);
+    let purge = Command::MailboxDeadLetterPurge { agent: None };
+    assert_eq!(
+        call(&mut c, purge).await,
+        CommandResult::MailPurged { removed: 1 }
+    );
 }

@@ -150,7 +150,12 @@ def test_thousands_of_mailbox_messages(daemon):
         with daemon.rpc(timeout=60) as rpc:
             for n in range(500):
                 message = {"subject": f"{worker}-{n}", "body": "x" * 1000}
-                if rpc.call("mailbox_send", to="q", msg=message)["ok"] != "mail":
+                got = rpc.call("mailbox_send", to="q", msg=message)
+                # A queue holds 1000 messages; wait for the consumers.
+                while "queue is full" in got.get("message", ""):
+                    time.sleep(0.01)
+                    got = rpc.call("mailbox_send", to="q", msg=message)
+                if got["ok"] != "mail":
                     errors.append((worker, n))
 
     received = []

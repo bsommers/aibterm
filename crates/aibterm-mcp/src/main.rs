@@ -257,10 +257,10 @@ fn tool_defs() -> Vec<Value> {
             "mailbox_send",
             "Send mailbox message",
             json!({
-                "to": { "type": "string", "description": "Recipient agent address (default \"broadcast\")" },
-                "subject": { "type": "string", "description": "Message subject" },
-                "body": { "type": "string", "description": "Message body" },
-                "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional message TTL in seconds" },
+                "to": { "type": "string", "maxLength": aibterm_core::MAIL_MAX_AGENT_NAME_BYTES, "description": "Recipient agent address (default \"broadcast\")" },
+                "subject": { "type": "string", "maxLength": aibterm_core::MAIL_MAX_SUBJECT_BYTES, "description": "Message subject (at most 1 KiB)" },
+                "body": { "type": "string", "maxLength": aibterm_core::MAIL_MAX_BODY_BYTES, "description": "Message body (at most 512 KiB)" },
+                "ttl_secs": { "type": "integer", "minimum": 1, "description": "Message TTL in seconds (default and maximum 2592000, 30 days)" },
                 "max_deliveries": { "type": "integer", "minimum": 1, "maximum": 4294967295u64, "description": "Optional max delivery attempts before dead-letter (default 3)" }
             }),
             &[],
@@ -269,7 +269,7 @@ fn tool_defs() -> Vec<Value> {
             "mailbox_recv",
             "Receive mailbox message (optionally leased)",
             json!({
-                "agent": { "type": "string", "description": "Recipient agent address (default \"broadcast\")" },
+                "agent": { "type": "string", "maxLength": aibterm_core::MAIL_MAX_AGENT_NAME_BYTES, "description": "Recipient agent address (default \"broadcast\")" },
                 "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Long-poll duration in ms (0..30000, default 200)" },
                 "lease_ms": { "type": "integer", "minimum": 1, "description": "Optional lease duration in ms; requires mailbox_ack or mailbox_nack" }
             }),
@@ -298,7 +298,17 @@ fn tool_defs() -> Vec<Value> {
             "mailbox_dead_letters",
             "List dead-lettered mailbox messages",
             json!({
-                "agent": { "type": "string", "description": "Optional recipient agent filter" }
+                "agent": { "type": "string", "maxLength": aibterm_core::MAIL_MAX_AGENT_NAME_BYTES, "description": "Optional recipient agent filter" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": aibterm_core::DEAD_LETTER_PAGE_MAX, "description": "Page size (default 100)" },
+                "after": { "type": "string", "description": "next_cursor of the previous page" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "mailbox_dead_letter_purge",
+            "Delete dead-lettered mailbox messages",
+            json!({
+                "agent": { "type": "string", "maxLength": aibterm_core::MAIL_MAX_AGENT_NAME_BYTES, "description": "Only those of this recipient (default: all)" }
             }),
             &[],
         ),
@@ -605,6 +615,11 @@ fn build_command(name: &str, args: &Value) -> Result<Command> {
         },
         "mailbox_dead_letters" => Command::MailboxDeadLetters {
             agent: str_arg(args, "agent").map(AgentAddr::named),
+            limit: int_arg(args, "limit")?,
+            after: str_arg(args, "after"),
+        },
+        "mailbox_dead_letter_purge" => Command::MailboxDeadLetterPurge {
+            agent: str_arg(args, "agent").map(AgentAddr::named),
         },
         "mailbox_dead_letter_replay" => Command::MailboxDeadLetterReplay {
             id: required_str(args, "id")?,
@@ -732,7 +747,7 @@ mod tests {
         .await
         .expect("tools/list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 27);
+        assert_eq!(tools.len(), 28);
         assert!(tools.iter().any(|t| t["name"] == "layout_get"));
         assert!(tools.iter().any(|t| t["name"] == "daemon_health"));
         assert!(tools.iter().any(|t| t["name"] == "checkpoint_gc"));
@@ -851,7 +866,7 @@ mod tests {
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "aibterm");
         assert_eq!(lines[1]["id"], 2);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 27);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 28);
         assert_eq!(lines[2]["error"]["code"], -32700);
         assert_eq!(lines[3]["id"], 3);
         assert_eq!(lines[3]["result"], json!({}));
@@ -1143,6 +1158,16 @@ mod tests {
                 "`to` must be of type string (got null)",
             ),
             (
+                "mailbox_send",
+                json!({ "subject": "s".repeat(1025) }),
+                "`subject` must have at most 1024",
+            ),
+            (
+                "mailbox_dead_letters",
+                json!({ "limit": 501 }),
+                "`limit` must be at most 500",
+            ),
+            (
                 "mailbox_recv",
                 json!({ "lease_ms": 0 }),
                 "`lease_ms` must be at least 1",
@@ -1225,7 +1250,11 @@ mod tests {
                 "mailbox_nack",
                 json!({ "id": id, "lease_token": "t", "requeue": false }),
             ),
-            ("mailbox_dead_letters", json!({ "agent": "a" })),
+            (
+                "mailbox_dead_letters",
+                json!({ "agent": "a", "limit": 500, "after": "1:2:x" }),
+            ),
+            ("mailbox_dead_letter_purge", json!({ "agent": "a" })),
             (
                 "mailbox_dead_letter_replay",
                 json!({ "id": id, "dry_run": true }),
