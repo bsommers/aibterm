@@ -343,8 +343,8 @@ async fn main() -> Result<()> {
         }
         Commands::Daemon { action } => cmd_daemon(action, opts).await,
         Commands::Health { json } => cmd_health(opts, json).await,
-        Commands::Tui => exec_sibling("aibterm-tui"),
-        Commands::Gui => exec_sibling("aibterm-gui"),
+        Commands::Tui => exec_sibling("aibterm-tui", &opts),
+        Commands::Gui => exec_sibling("aibterm-gui", &opts),
         Commands::Remote { action } => match action {
             RemoteCmd::Ssh {
                 user_host,
@@ -515,7 +515,7 @@ async fn main() -> Result<()> {
                 Commands::Harness { action } => match action {
                     HarnessCmd::List => Command::HarnessList,
                     HarnessCmd::Spawn { kind, cwd } => Command::HarnessSpawn {
-                        kind: HarnessKind::parse(&kind),
+                        kind: HarnessKind::parse_name(&kind)?,
                         opts: HarnessOpts {
                             cwd: match cwd.as_deref() {
                                 Some(dir) => Some(from_caller_dir(dir)?),
@@ -581,9 +581,22 @@ fn resolve_sibling_bin(name: &str) -> Result<PathBuf> {
     })
 }
 
-fn exec_sibling(name: &str) -> Result<()> {
+/// Run a sibling front end against the same daemon as this command. The
+/// connection flags go through the environment, where other users cannot read
+/// the token.
+fn exec_sibling(name: &str, opts: &ConnectOpts) -> Result<()> {
     let bin = resolve_sibling_bin(name)?;
-    let status = std::process::Command::new(&bin).status()?;
+    let mut cmd = std::process::Command::new(&bin);
+    if let Some(socket) = &opts.unix {
+        cmd.env("AIBTERM_SOCK", socket);
+    }
+    if let Some(addr) = &opts.tcp {
+        cmd.env("AIBTERM_TCP", addr);
+    }
+    if let Some(token) = &opts.auth_token {
+        cmd.env("AIBTERM_TOKEN", token);
+    }
+    let status = cmd.status()?;
     match failure_exit_code(status) {
         Ok(None) => Ok(()),
         Ok(Some(code)) => std::process::exit(code),

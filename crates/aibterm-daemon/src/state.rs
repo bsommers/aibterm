@@ -1771,46 +1771,57 @@ async fn dispatch_inner(
             })
             .await?;
             let stagger = Duration::from_millis(spec.stagger_ms);
-            let mut spawned_ids = Vec::with_capacity(expanded.len());
-            let mut spawned_infos = Vec::with_capacity(expanded.len());
+            // Every harness must resolve before the first agent is started.
+            let (launches, backend) = {
+                let st = state.lock().await;
+                let launches = expanded
+                    .into_iter()
+                    .map(|agent| {
+                        let opts = HarnessOpts {
+                            cwd: agent.cwd,
+                            args: agent.args,
+                            env: agent.env,
+                            cols: agent.cols,
+                            rows: agent.rows,
+                            agent_meta: AgentMeta {
+                                harness: Some(agent.harness.clone()),
+                                label: Some(agent.id.clone()),
+                                notes: None,
+                                agent_id: Some(agent.id.clone()),
+                                parent: agent.parent,
+                                group: agent.group,
+                                role: agent.role,
+                                status: AgentStatus::Running,
+                                restart_policy: agent.restart_policy,
+                                resume_id: None,
+                                restart_count: 0,
+                            },
+                        };
+                        match st.harnesses.resolve_spawn(&agent.harness, &opts) {
+                            Ok(resolved) => Ok((agent.id, resolved, opts)),
+                            Err(e) => Err(AibError::HarnessUnavailable(format!(
+                                "swarm agent `{}`: {e}",
+                                agent.id
+                            ))),
+                        }
+                    })
+                    .collect::<AibResult<Vec<_>>>()?;
+                (launches, st.pty_backend)
+            };
+            let names: Vec<String> = launches.iter().map(|(name, ..)| name.clone()).collect();
+            let mut spawned_ids = Vec::with_capacity(names.len());
+            let mut spawned_infos = Vec::with_capacity(names.len());
+            let mut failure = None;
 
-            for (idx, agent) in expanded.into_iter().enumerate() {
+            for (idx, (_, (program, args, cwd), opts)) in launches.into_iter().enumerate() {
                 if idx > 0 && !stagger.is_zero() {
                     tokio::time::sleep(stagger).await;
                 }
-                let opts = HarnessOpts {
-                    cwd: agent.cwd,
-                    args: agent.args,
-                    env: agent.env.clone(),
-                    cols: agent.cols,
-                    rows: agent.rows,
-                    agent_meta: AgentMeta {
-                        harness: Some(agent.harness.clone()),
-                        label: Some(agent.id.clone()),
-                        notes: None,
-                        agent_id: Some(agent.id),
-                        parent: agent.parent,
-                        group: agent.group,
-                        role: agent.role,
-                        status: AgentStatus::Running,
-                        restart_policy: agent.restart_policy,
-                        resume_id: None,
-                        restart_count: 0,
-                    },
-                };
-                let ((program, args, cwd), backend) = {
-                    let st = state.lock().await;
-                    let resolved = st
-                        .harnesses
-                        .resolve_spawn(&agent.harness, &opts)
-                        .map_err(AibError::HarnessUnavailable)?;
-                    (resolved, st.pty_backend)
-                };
                 let cols = opts.cols.unwrap_or(80);
                 let rows = opts.rows.unwrap_or(24);
                 let env = opts.env;
                 let agent_meta = opts.agent_meta;
-                let sess = run_blocking(move || {
+                let spawned = run_blocking(move || {
                     let cwd = requested_cwd_or_home(cwd)?;
                     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                     Session::spawn_spec(SpawnSpec {
@@ -1828,7 +1839,14 @@ async fn dispatch_inner(
                     })
                     .map_err(|e| AibError::msg(e.to_string()))
                 })
-                .await?;
+                .await;
+                let sess = match spawned {
+                    Ok(sess) => sess,
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                };
                 let info = sess.info();
                 let id = sess.id;
                 {
@@ -1847,6 +1865,25 @@ async fn dispatch_inner(
                 }
             }
             persist_journal(state).await;
+            // Agents that did start keep running, so the error has to name them.
+            if let Some(e) = failure {
+                let started: Vec<String> = names
+                    .iter()
+                    .zip(&spawned_ids)
+                    .map(|(name, id)| format!("{name} (session {id})"))
+                    .collect();
+                let started = if started.is_empty() {
+                    "none".to_string()
+                } else {
+                    started.join(", ")
+                };
+                return Err(AibError::msg(format!(
+                    "swarm agent `{}` failed to start: {e}; already started and still running: \
+                     {started}; not started: {}",
+                    names[spawned_ids.len()],
+                    names[spawned_ids.len()..].join(", ")
+                )));
+            }
             CommandResult::SessionList {
                 sessions: spawned_infos,
             }

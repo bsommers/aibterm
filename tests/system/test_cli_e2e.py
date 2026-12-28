@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 import uuid
 
@@ -271,3 +272,65 @@ def test_swarm_directories_resolve_against_the_caller(daemon):
     )
     launched = daemon.json("swarm", "launch", str(spec), cwd=here)["sessions"]
     assert [s["cwd"] for s in launched] == [str(here / "sub"), str(here)]
+
+
+@pytest.mark.parametrize("name", ["cursor_agent", "open_code"])
+def test_listed_harness_kind_names_can_be_spawned(daemon, name):
+    # The stubs on the private PATH stand in for the real agent CLIs.
+    daemon.cli("harness", "spawn", name, check=True)
+
+
+def test_daemon_start_honours_the_socket_flag(sandbox):
+    other = str(sandbox.root / "other.sock")
+    try:
+        sandbox.cli("--socket", other, "daemon", "start", check=True)
+        sandbox.cli("--socket", other, "daemon", "status", check=True)
+    finally:
+        sandbox.cli("--socket", other, "daemon", "stop", "--yes")
+
+
+def test_tui_launcher_forwards_connection_flags(sandbox):
+    # A copy, not a symlink: the CLI looks for its sibling next to itself.
+    launcher = sandbox.root / "launcher"
+    launcher.mkdir()
+    shutil.copy2(sandbox.binary("aibterm"), launcher / "aibterm")
+    stub = launcher / "aibterm-tui"
+    stub.write_text('#!/bin/sh\necho "$@ $AIBTERM_TCP $AIBTERM_TOKEN" > seen.txt\n')
+    stub.chmod(0o755)
+    sandbox.bin_dir = launcher
+    sandbox.cli("--tcp", "127.0.0.1:9", "--token", "tok-123", "tui", check=True)
+    seen = (sandbox.work / "seen.txt").read_text()
+    assert "127.0.0.1:9" in seen and "tok-123" in seen
+
+
+def test_daemon_start_passes_the_token_flag_to_the_daemon(sandbox):
+    flags = ("--token", "tok-start")
+    try:
+        sandbox.cli(*flags, "daemon", "start", "--listen", "127.0.0.1:0", check=True)
+        sandbox.cli(*flags, "daemon", "status", check=True)
+    finally:
+        sandbox.cli(*flags, "daemon", "stop", "--yes")
+
+
+def test_swarm_with_an_unusable_agent_starts_nothing(daemon):
+    spec = daemon.work / "swarm.toml"
+    spec.write_text('[[agents]]\nid = "a"\n[[agents]]\nid = "b"\nharness = "grok"\n')
+    result = daemon.cli("swarm", "launch", str(spec))
+    assert result.returncode != 0 and "`b`" in result.stderr, result.stderr
+    assert daemon.json("session", "list")["sessions"] == []
+
+
+def test_swarm_partial_failure_names_what_started(daemon):
+    spec = daemon.work / "swarm.toml"
+    spec.write_text(
+        '[swarm]\nstagger_ms = 0\n[[agents]]\nid = "first"\n'
+        '[[agents]]\nid = "broken"\nharness = "./no-such-program"\n'
+        '[[agents]]\nid = "last"\n'
+    )
+    result = daemon.cli("swarm", "launch", str(spec))
+    assert result.returncode != 0
+    (running,) = daemon.json("session", "list")["sessions"]
+    assert running["agent_meta"]["agent_id"] == "first"
+    assert f"first (session {running['id']})" in result.stderr, result.stderr
+    assert "not started: broken, last" in result.stderr, result.stderr
+

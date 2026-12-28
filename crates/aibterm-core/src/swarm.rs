@@ -4,6 +4,7 @@ use crate::command::{AgentRestartPolicy, HarnessKind};
 use crate::error::{AibError, AibResult};
 use crate::layout::AutoLayoutMode;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub const MAX_SWARM_AGENTS: usize = 64;
 
@@ -24,6 +25,7 @@ fn default_shell_harness() -> HarnessKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SwarmAgentSpec {
     pub id: String,
     #[serde(default = "default_shell_harness")]
@@ -51,6 +53,7 @@ pub struct SwarmAgentSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SwarmSpec {
     #[serde(default = "default_swarm_name")]
     pub name: String,
@@ -124,6 +127,9 @@ impl SwarmSpec {
         let mut spec = Self::default();
         let mut section = Section::Root;
         let mut current: Option<(RawAgent, usize)> = None;
+        // Keys already set in the swarm table and in the current agent table.
+        let mut swarm_keys = HashSet::new();
+        let mut agent_keys = HashSet::new();
 
         for (idx, raw_line) in input.lines().enumerate() {
             let line_no = idx + 1;
@@ -143,6 +149,7 @@ impl SwarmSpec {
                     spec.agents.push(agent.finish(start_line)?);
                 }
                 current = Some((RawAgent::default(), line_no));
+                agent_keys.clear();
                 section = Section::Agent;
                 continue;
             }
@@ -159,6 +166,16 @@ impl SwarmSpec {
             };
             let key = key.trim();
             let val = val.trim();
+
+            let seen = match section {
+                Section::Agent => &mut agent_keys,
+                Section::Root | Section::Swarm => &mut swarm_keys,
+            };
+            if !seen.insert(key) {
+                return Err(AibError::msg(format!(
+                    "swarm.toml line {line_no}: duplicate key `{key}`"
+                )));
+            }
 
             match section {
                 Section::Root | Section::Swarm => match key {
@@ -184,7 +201,9 @@ impl SwarmSpec {
                         "id" => agent.id = Some(parse_toml_string(val, line_no)?),
                         "harness" => {
                             let s = parse_toml_string(val, line_no)?;
-                            agent.harness = Some(HarnessKind::parse(&s));
+                            agent.harness = Some(HarnessKind::parse_name(&s).map_err(|e| {
+                                AibError::msg(format!("swarm.toml line {line_no}: {e}"))
+                            })?);
                         }
                         "role" => agent.role = Some(parse_toml_string(val, line_no)?),
                         "group" => agent.group = Some(parse_toml_string(val, line_no)?),
@@ -251,15 +270,25 @@ impl SwarmSpec {
         Ok(spec)
     }
 
-    /// Expand `count > 1` agent entries into `<id>-1`..`<id>-<count>` and enforce
-    /// `MAX_SWARM_AGENTS`.
+    /// Expand `count > 1` agent entries into `<id>-1`..`<id>-<count>`. Refuses an
+    /// empty swarm, a zero count, repeated ids and more than `MAX_SWARM_AGENTS`.
     pub fn expand_agents(&self) -> AibResult<Vec<SwarmAgentSpec>> {
+        if self.agents.is_empty() {
+            return Err(AibError::msg("swarm has no agents"));
+        }
         let mut out = Vec::new();
+        let mut ids = HashSet::new();
         for agent in &self.agents {
             if agent.id.trim().is_empty() {
                 return Err(AibError::msg("swarm agent id must not be empty"));
             }
-            let count = agent.count.max(1);
+            let count = agent.count;
+            if count == 0 {
+                return Err(AibError::msg(format!(
+                    "swarm agent `{}`: count must be >= 1",
+                    agent.id
+                )));
+            }
             if out.len().saturating_add(count) > MAX_SWARM_AGENTS {
                 return Err(AibError::msg(format!(
                     "swarm exceeds maximum of {MAX_SWARM_AGENTS} agents"
@@ -274,6 +303,12 @@ impl SwarmSpec {
                     cloned.group = Some(self.name.clone());
                 }
                 cloned.count = 1;
+                if !ids.insert(cloned.id.clone()) {
+                    return Err(AibError::msg(format!(
+                        "duplicate swarm agent id `{}`",
+                        cloned.id
+                    )));
+                }
                 out.push(cloned);
             }
         }
@@ -335,12 +370,20 @@ fn parse_toml_string(val: &str, line_no: usize) -> AibResult<String> {
                         )));
                     }
                 }
+            } else if ch == '"' {
+                return Err(AibError::msg(format!(
+                    "swarm.toml line {line_no}: unescaped quote in string `{val}`"
+                )));
             } else {
                 out.push(ch);
             }
         }
         Ok(out)
-    } else if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+    } else if let Some(inner) = val
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .filter(|s| !s.contains('\''))
+    {
         Ok(inner.to_string())
     } else {
         Err(AibError::msg(format!(
@@ -393,9 +436,7 @@ fn parse_toml_string_array(val: &str, line_no: usize) -> AibResult<Vec<String>> 
                 '\'' => in_single = true,
                 ',' => {
                     let elem = trimmed[start..i].trim();
-                    if !elem.is_empty() {
-                        items.push(parse_toml_string(elem, line_no)?);
-                    }
+                    items.push(parse_toml_string(elem, line_no)?);
                     start = i + 1;
                 }
                 _ => {}

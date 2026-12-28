@@ -560,3 +560,11 @@ fn a_metadata_update_changes_only_the_fields_it_names() {
     assert_eq!(patch.restart_policy, Some(AgentRestartPolicy::OnFailure));
     assert_eq!(patch.resume_id.as_deref(), Some("res"));
 }
+
+#[test]
+fn harness_wire_name_parses_back_to_the_same_harness() {
+    for kind in [HarnessKind::CursorAgent, HarnessKind::OpenCode] {
+        let wire = serde_json::to_value(&kind).unwrap();
+        assert_eq!(HarnessKind::parse(wire.as_str().unwrap()), kind);
+    }
+}

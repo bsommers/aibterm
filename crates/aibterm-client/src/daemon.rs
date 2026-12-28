@@ -117,6 +117,14 @@ pub async fn start(opts: &ConnectOpts, listen: Option<&str>, timeout: Duration) 
     }
     let bin = resolve_sibling_bin("aibtermd")?;
     let mut cmd = std::process::Command::new(&bin);
+    // The new daemon must use what this caller will use to reach it. The token
+    // goes through the environment: other users can read a command line.
+    if let Some(socket) = &opts.unix {
+        cmd.arg("--socket").arg(socket);
+    }
+    if let Some(token) = &opts.auth_token {
+        cmd.env("AIBTERM_TOKEN", token);
+    }
     if let Some(addr) = listen {
         cmd.arg("--listen").arg(addr);
     }
