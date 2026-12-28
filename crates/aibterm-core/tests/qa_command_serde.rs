@@ -167,7 +167,11 @@ fn all_commands() -> Vec<Command> {
         },
         Command::AgentMetaUpdate {
             id,
-            agent_meta: meta(),
+            agent_meta: AgentMetaPatch {
+                label: Some("l".into()),
+                restart_policy: Some(AgentRestartPolicy::OnFailure),
+                ..Default::default()
+            },
         },
         Command::SwarmLaunch {
             spec: SwarmSpec::from_toml_str("[[agents]]\nid=\"a\"\nenv=[\"K=V\"]").unwrap(),
@@ -541,4 +545,18 @@ fn git_ref_from_an_older_checkpoint_still_parses() {
             branch: Some("main".into()),
         }
     );
+}
+
+#[test]
+fn a_metadata_update_changes_only_the_fields_it_names() {
+    let patch: AgentMetaPatch = serde_json::from_str(r#"{"label":"x"}"#).unwrap();
+    assert_eq!(patch.label.as_deref(), Some("x"));
+    assert_eq!(patch.restart_policy, None);
+    let patch: AgentMetaPatch = serde_json::from_str(r#"{"restart_policy":"never"}"#).unwrap();
+    assert_eq!(patch.restart_policy, Some(AgentRestartPolicy::Never));
+    // Clients that send a whole `AgentMeta` keep working.
+    let whole = serde_json::to_string(&meta()).unwrap();
+    let patch: AgentMetaPatch = serde_json::from_str(&whole).unwrap();
+    assert_eq!(patch.restart_policy, Some(AgentRestartPolicy::OnFailure));
+    assert_eq!(patch.resume_id.as_deref(), Some("res"));
 }

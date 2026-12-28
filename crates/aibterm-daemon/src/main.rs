@@ -237,6 +237,13 @@ fn main() -> Result<()> {
             anyhow::bail!("unix sockets are not supported on this platform")
         };
 
+        // From here on, a program that ends is taken to have been stopped with
+        // the daemon, not to have finished: it runs again on the next start.
+        state.lock().await.begin_shutdown();
+        // Correct at once a journal that already records such an end: the
+        // steps below take time and the daemon may be killed during them.
+        state::persist_journal(&state).await;
+
         // Graceful exit: best-effort shutdown autocheckpoint for changed sessions,
         // flush final session metadata to journal, drain sessions under lock,
         // kill outside lock, and remove socket.
@@ -254,10 +261,7 @@ fn main() -> Result<()> {
             .await
             .kill_on_exit
             .load(std::sync::atomic::Ordering::SeqCst);
-        let drained: Vec<_> = {
-            let mut st = state.lock().await;
-            st.sessions.drain().map(|(_, s)| s).collect()
-        };
+        let drained = state.lock().await.take_sessions_for_exit();
         let _ = tokio::task::spawn_blocking(move || {
             if kill_on_exit {
                 drop(drained);

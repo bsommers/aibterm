@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WORKER_QUEUE_CAP: usize = 512;
 const MAX_PTY_IN_FLIGHT: usize = 256;
@@ -148,6 +148,8 @@ enum PtyHandle {
     Shim {
         conn: ShimConn,
         alive: Arc<AtomicBool>,
+        /// Set by the reader thread before it clears `alive`.
+        exit: Arc<Mutex<Option<ExitInfo>>>,
         budget: InputBudget,
     },
 }
@@ -216,6 +218,17 @@ impl PtyHandle {
         }
     }
 
+    /// How the program ended, when that is known.
+    fn exit_info(&mut self) -> Option<ExitInfo> {
+        match self {
+            Self::Direct { pty, .. } => pty.try_exit().map(|e| ExitInfo {
+                code: e.code,
+                success: e.success,
+            }),
+            Self::Shim { exit, .. } => *exit.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
     fn kill(&mut self) {
         match self {
             Self::Direct { pty, .. } => {
@@ -249,10 +262,70 @@ pub struct SharedScreen {
     pub title: String,
     pub pwd: Option<String>,
     pub alive: bool,
+    /// Set when the program ended by itself, never by a kill request.
+    pub ended: Option<Ended>,
     pub last_snapshot: Option<Vec<u8>>,
     pub cursor_col: u16,
     pub cursor_row: u16,
     pub cursor_visible: bool,
+}
+
+/// Exit status of a session's program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitInfo {
+    /// The exit code as the backend reports it, for logs; `None` when the
+    /// status was lost.
+    pub code: Option<i32>,
+    /// True only for a normal exit with code 0. A signal is a failure.
+    pub success: bool,
+}
+
+impl ExitInfo {
+    /// A program that ended in a way that left no exit code.
+    const LOST: Self = Self {
+        code: None,
+        success: false,
+    };
+
+    fn from_shim(code: Option<i32>) -> Self {
+        Self {
+            code,
+            success: code == Some(0),
+        }
+    }
+}
+
+/// When a session's program ended by itself, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub at: Instant,
+    /// `None` until the exit status is known: a terminal can close before
+    /// its program has been reaped.
+    pub exit: Option<ExitInfo>,
+}
+
+/// How long the worker waits for the exit status after the terminal closed.
+const EXIT_STATUS_WAIT: Duration = Duration::from_millis(200);
+
+/// Records that the program ended by itself, with its exit status if known.
+fn note_ended(screen: &Arc<Mutex<SharedScreen>>, pty: &mut PtyHandle) {
+    let exit = pty.exit_info();
+    if let Ok(mut g) = screen.lock() {
+        g.alive = false;
+        match g.ended.as_mut() {
+            Some(ended) => {
+                if ended.exit.is_none() {
+                    ended.exit = exit;
+                }
+            }
+            None => {
+                g.ended = Some(Ended {
+                    at: Instant::now(),
+                    exit,
+                });
+            }
+        }
+    }
 }
 
 enum WorkerMsg {
@@ -300,6 +373,13 @@ pub struct Session {
     pub env: Vec<(String, String)>,
     pub last_checkpoint_gen: u64,
     pub restart_timestamps: Vec<std::time::Instant>,
+    /// Identifies the supervisor restart that is in flight for this session
+    /// (0: none). A respawned program replaces the session only while this
+    /// still matches.
+    pub restart_attempt: u64,
+    /// What the supervisor last saw of this session's end, so that the
+    /// journal is rewritten once per change.
+    pub end_noted: Option<Option<ExitInfo>>,
     pub shim_meta: Option<ShimMeta>,
     screen: Arc<Mutex<SharedScreen>>,
     tx: SyncSender<WorkerMsg>,
@@ -410,6 +490,7 @@ impl Session {
             title: format!("session-{id}"),
             pwd: None,
             alive: true,
+            ended: None,
             last_snapshot: None,
             cursor_col: 0,
             cursor_row: 0,
@@ -506,6 +587,8 @@ impl Session {
             env: env.to_vec(),
             last_checkpoint_gen: 0,
             restart_timestamps: Vec::new(),
+            restart_attempt: 0,
+            end_noted: None,
             shim_meta: None,
             screen,
             tx,
@@ -665,6 +748,9 @@ impl Session {
             .try_clone()
             .map_err(|e| anyhow::anyhow!("clone shim socket: {e}"))?;
         let shim_alive = Arc::new(AtomicBool::new(info.alive));
+        // A shim can outlive its program: it then reports the exit on attach.
+        let ended_exit = (!info.alive).then(|| ExitInfo::from_shim(info.exit_code));
+        let shim_exit = Arc::new(Mutex::new(ended_exit));
         let screen = Arc::new(Mutex::new(SharedScreen {
             text: String::new(),
             styled: StyledScreen::default(),
@@ -674,6 +760,10 @@ impl Session {
             title: format!("session-{id}"),
             pwd: None,
             alive: info.alive,
+            ended: ended_exit.map(|exit| Ended {
+                at: Instant::now(),
+                exit: Some(exit),
+            }),
             last_snapshot: None,
             cursor_col: 0,
             cursor_row: 0,
@@ -688,6 +778,7 @@ impl Session {
         let cancelled_r = cancelled.clone();
         let pty_gate_r = pty_gate.clone();
         let alive_r = shim_alive.clone();
+        let exit_r = shim_exit.clone();
         thread::Builder::new()
             .name(format!("sess-sr-{id}"))
             .spawn(move || {
@@ -719,7 +810,9 @@ impl Session {
                                 break;
                             }
                         }
-                        Ok(ShimMsg::Exited { .. }) => {
+                        Ok(ShimMsg::Exited { code }) => {
+                            *exit_r.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(ExitInfo::from_shim(code));
                             alive_r.store(false, Ordering::Relaxed);
                             let _ = tx_r.try_send(WorkerMsg::ChildExited);
                             break;
@@ -730,6 +823,11 @@ impl Session {
                         Ok(ShimMsg::Attached { .. }) => {}
                         Err(_) => {
                             if !cancelled_r.load(Ordering::Relaxed) {
+                                // The shim is gone and its program's status with it.
+                                exit_r
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_or_insert(ExitInfo::LOST);
                                 alive_r.store(false, Ordering::Relaxed);
                                 let _ = tx_r.try_send(WorkerMsg::ChildExited);
                             }
@@ -753,6 +851,7 @@ impl Session {
         let handle = PtyHandle::Shim {
             conn,
             alive: shim_alive,
+            exit: shim_exit,
             budget: input.clone(),
         };
         let (done_tx, worker_done) = mpsc::channel::<()>();
@@ -784,6 +883,8 @@ impl Session {
             env,
             last_checkpoint_gen: 0,
             restart_timestamps: Vec::new(),
+            restart_attempt: 0,
+            end_noted: None,
             shim_meta: Some(shim_meta),
             screen,
             tx,
@@ -800,6 +901,12 @@ impl Session {
         self.screen.lock().unwrap_or_else(|e| e.into_inner()).alive
     }
 
+    /// When and how the program ended by itself; `None` while it runs and
+    /// after a kill request.
+    pub fn ended(&self) -> Option<Ended> {
+        self.screen.lock().unwrap_or_else(|e| e.into_inner()).ended
+    }
+
     pub fn screen_generation(&self) -> u64 {
         self.screen
             .lock()
@@ -807,8 +914,19 @@ impl Session {
             .generation
     }
 
-    pub fn to_journal_record(&self) -> crate::journal::SessionRecord {
+    /// `ends_before`: when set, a program that ended at or after this moment
+    /// is recorded as still running. The daemon sets it while shutting down,
+    /// because whatever stops the daemon often stops its sessions with it,
+    /// and those must come back on the next start.
+    pub fn to_journal_record(&self, ends_before: Option<Instant>) -> crate::journal::SessionRecord {
         let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
+        let ended = g
+            .ended
+            .filter(|ended| ends_before.is_none_or(|limit| ended.at < limit))
+            .map(|ended| crate::journal::EndedRecord {
+                code: ended.exit.and_then(|e| e.code),
+                success: ended.exit.map(|e| e.success),
+            });
         crate::journal::SessionRecord {
             id: self.id,
             cwd: self.cwd.clone(),
@@ -825,6 +943,7 @@ impl Session {
                 .map(|m| m.sock_path.display().to_string()),
             shim_pid: self.shim_meta.as_ref().map(|m| m.shim_pid),
             shim_nonce: self.shim_meta.as_ref().map(|m| encode_nonce_hex(&m.nonce)),
+            ended,
         }
     }
 
@@ -1195,10 +1314,12 @@ fn worker_loop(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                if !pty.alive() {
-                    if let Ok(mut g) = screen.lock() {
-                        g.alive = false;
-                    }
+                let status_known = screen
+                    .lock()
+                    .map(|g| g.ended.is_some_and(|ended| ended.exit.is_some()))
+                    .unwrap_or(true);
+                if !status_known && !pty.alive() {
+                    note_ended(&screen, &mut pty);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -1330,9 +1451,12 @@ fn handle_msg(
             WorkerFlow::Continue
         }
         WorkerMsg::ChildExited => {
-            if let Ok(mut g) = screen.lock() {
-                g.alive = false;
+            // The terminal closes a moment before the program can be reaped.
+            let deadline = Instant::now() + EXIT_STATUS_WAIT;
+            while pty.alive() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
             }
+            note_ended(screen, pty);
             WorkerFlow::Continue
         }
         WorkerMsg::Kill => {

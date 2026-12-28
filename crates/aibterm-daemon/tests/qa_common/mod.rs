@@ -111,6 +111,11 @@ impl Daemon {
         false
     }
 
+    /// Sends `signal` to the daemon process.
+    pub fn signal(&self, signal: i32) {
+        unsafe { libc::kill(self.child.id() as i32, signal) };
+    }
+
     pub fn restart(&mut self, args: &[&str]) {
         self.sigkill();
         self.child = launch(self.home.path(), &self.sock, &self.env, args);

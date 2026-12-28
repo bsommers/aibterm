@@ -21,7 +21,7 @@ Before stopping the daemon, save work inside each shell. The [recovery guide](..
 
 ## Persistence & user service
 
-- **Session journal:** `aibtermd` atomically writes `~/.aibterm/sessions.json` (`0o600`) after session and layout changes and on graceful shutdown, preserving `SessionId`, `cwd`/`pwd`, `argv`, allowlisted env, `cols`×`rows`, `AgentMeta`, and `LayoutSpec`. On restart (including after `SIGKILL`), sessions and layout are automatically restored with the same IDs (pass `--no-restore` or set `AIBTERM_NO_RESTORE=1` to start empty).
+- **Session journal:** `aibtermd` atomically writes `~/.aibterm/sessions.json` (`0o600`) after session and layout changes and on graceful shutdown, preserving `SessionId`, `cwd`/`pwd`, `argv`, allowlisted env, `cols`×`rows`, `AgentMeta`, and `LayoutSpec`. On restart (including after `SIGKILL`), sessions and layout are automatically restored with the same IDs (pass `--no-restore` or set `AIBTERM_NO_RESTORE=1` to start empty). The journal also records which sessions' programs had ended by themselves; those are run again only when their restart policy asks for it (see [Supervision & swarms](05-harnesses-and-agents.md#supervision--swarms)).
 - **Log file:** Structured rotating logs (JSON lines by default, 10 MiB rotation to `.1`, mode `0o600`) are written to `~/.aibterm/aibtermd.log`. Override with `--log-file` / `AIBTERM_LOG_FILE`, `--log-format json|text` / `AIBTERM_LOG_FORMAT`, or `--no-log-file`.
 - **Service units:**
 

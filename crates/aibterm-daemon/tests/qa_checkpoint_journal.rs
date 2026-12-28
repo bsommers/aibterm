@@ -201,7 +201,7 @@ async fn journal_restore_preserves_identity_size_meta_and_layout() {
         &mut c,
         Command::AgentMetaUpdate {
             id: b,
-            agent_meta: AgentMeta {
+            agent_meta: AgentMetaPatch {
                 label: Some("lbl".into()),
                 group: Some("g".into()),
                 ..Default::default()
