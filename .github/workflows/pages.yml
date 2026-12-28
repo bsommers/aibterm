@@ -31,7 +31,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/docs-tests"
           "$RUNNER_TEMP/docs-tests/bin/python" -m pip install pytest==8.4.2
       - name: Verify docs and assets
-        run: "$RUNNER_TEMP/docs-tests/bin/python" -m pytest -q tests/unit/test_docs_assets.py
+        run: |
+          "$RUNNER_TEMP/docs-tests/bin/python" -m pytest -q tests/unit/test_docs_assets.py
 
   deploy:
     needs: verify

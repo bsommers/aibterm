@@ -1,8 +1,12 @@
 //! Portable PTY wrapper (macOS/Linux first).
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+#[cfg(unix)]
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -64,6 +68,9 @@ impl PtySession {
                 cwd.display()
             )));
         }
+        // `portable-pty` loses exec errors and looks for a bare name in `cwd` before
+        // `PATH`, so the program is settled here.
+        let program_path = resolve_program(program, cwd, env)?;
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -74,7 +81,7 @@ impl PtySession {
             })
             .map_err(|e| PtyError::Message(e.to_string()))?;
 
-        let mut cmd = CommandBuilder::new(program);
+        let mut cmd = CommandBuilder::new(&program_path);
         cmd.cwd(cwd);
         for a in args {
             cmd.arg(a);
@@ -220,8 +227,134 @@ impl PtySession {
     pub fn kill(&mut self) -> PtyResult<()> {
         self.child
             .kill()
-            .map_err(|e| PtyError::Message(e.to_string()))
+            .map_err(|e| PtyError::Message(e.to_string()))?;
+        // Wait briefly so a child terminated by kill is reaped before drop
+        // instead of remaining a zombie.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        Ok(())
     }
+}
+
+/// The file to execute for `program` when started in `cwd` with `env` added.
+///
+/// A name without a slash is looked up in the `PATH` the program will run with,
+/// never in `cwd` unless `PATH` says so. A name with a slash is used as given,
+/// relative to `cwd`. Fails if the file cannot be executed: not a regular file,
+/// no execute permission, or a `#!` line naming such a file.
+///
+/// This is a check before the start, not the start itself. A file that passes
+/// can still fail to run, for example a binary for another machine type or one
+/// whose loader is missing; such a program ends at once and the session shows it.
+#[cfg(unix)]
+pub fn resolve_program(program: &str, cwd: &Path, env: &[(String, String)]) -> PtyResult<PathBuf> {
+    let path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"));
+    resolve_program_in(program, cwd, path.as_deref())
+}
+
+/// Search path of a program that is started without `PATH`, as `execvp` uses it.
+#[cfg(unix)]
+const DEFAULT_PATH: &str = "/bin:/usr/bin";
+
+/// [`resolve_program`] with the search path given: `None` means that the program
+/// will run without `PATH`.
+#[cfg(unix)]
+fn resolve_program_in(program: &str, cwd: &Path, path: Option<&OsStr>) -> PtyResult<PathBuf> {
+    let fail = |why: String| PtyError::Message(format!("cannot execute `{program}`: {why}"));
+    if program.is_empty() {
+        return Err(fail("the name is empty".into()));
+    }
+    if program.contains('/') {
+        check_executable(cwd, Path::new(program), 0).map_err(fail)?;
+        return Ok(PathBuf::from(program));
+    }
+    let path = path.unwrap_or(OsStr::new(DEFAULT_PATH));
+    let mut first_failure = None;
+    for dir in std::env::split_paths(path) {
+        // A relative entry is relative to the program's working directory, and
+        // the result must keep a slash so it is not looked up a second time.
+        let candidate = if dir.is_absolute() {
+            dir.join(program)
+        } else {
+            Path::new(".").join(dir).join(program)
+        };
+        if !cwd.join(&candidate).is_file() {
+            continue;
+        }
+        match check_executable(cwd, &candidate, 0) {
+            Ok(()) => return Ok(candidate),
+            Err(why) => first_failure = first_failure.or(Some(why)),
+        }
+    }
+    Err(fail(
+        first_failure.unwrap_or_else(|| "not found in PATH".into()),
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn resolve_program(
+    program: &str,
+    _cwd: &Path,
+    _env: &[(String, String)],
+) -> PtyResult<PathBuf> {
+    Ok(PathBuf::from(program))
+}
+
+/// Whether `execve` can be expected to accept `file`, resolved against `cwd`.
+#[cfg(unix)]
+fn check_executable(cwd: &Path, file: &Path, depth: u8) -> Result<(), String> {
+    let full = cwd.join(file);
+    let shown = full.display();
+    let meta = std::fs::metadata(&full).map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    let c_path = CString::new(full.as_os_str().as_bytes())
+        .map_err(|_| "the path contains a NUL byte".to_string())?;
+    // SAFETY: `c_path` is a NUL-terminated string that outlives the call.
+    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+        return Err(format!("{shown}: {}", std::io::Error::last_os_error()));
+    }
+    let Some(interpreter) = shebang_interpreter(&full) else {
+        return Ok(());
+    };
+    // The kernel gives up on longer chains of scripts.
+    if depth >= 4 {
+        return Err(format!("{shown}: too many levels of `#!` interpreters"));
+    }
+    check_executable(cwd, &interpreter, depth + 1)
+        .map_err(|why| format!("interpreter of {shown}: {why}"))
+}
+
+/// The interpreter named by a `#!` line. `None` for anything else, including a
+/// file that may be executed but not read.
+#[cfg(unix)]
+fn shebang_interpreter(file: &Path) -> Option<PathBuf> {
+    let mut head = Vec::new();
+    // Linux reads this much of a file to find the line.
+    std::fs::File::open(file)
+        .ok()?
+        .take(256)
+        .read_to_end(&mut head)
+        .ok()?;
+    let name = head
+        .strip_prefix(b"#!")?
+        .split(|b| matches!(b, b'\n' | 0))
+        .next()?
+        .split(|b| matches!(b, b' ' | b'\t'))
+        .find(|word| !word.is_empty())?;
+    Some(PathBuf::from(OsStr::from_bytes(name)))
 }
 
 /// Environment variables that identify the *launching* agent/terminal session and must not
@@ -255,8 +388,13 @@ pub fn is_inherited_session_marker(name: &str) -> bool {
     EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
 }
 
-/// Environment variables that carry a token for the daemon.
-pub const CREDENTIAL_ENV_VARS: &[&str] = &["AIBTERM_TOKEN", "AIBTERM_SCOPED_TOKENS"];
+/// Environment variables that carry a token for the daemon, or name its file.
+pub const CREDENTIAL_ENV_VARS: &[&str] = &[
+    "AIBTERM_TOKEN",
+    "AIBTERM_TOKEN_FILE",
+    "AIBTERM_SCOPED_TOKENS",
+    "AIBTERM_SCOPED_TOKENS_FILE",
+];
 
 fn is_credential_env(name: &str) -> bool {
     CREDENTIAL_ENV_VARS.contains(&name)
@@ -285,6 +423,49 @@ fn scrubbed_marker_names_from(keys: impl IntoIterator<Item = std::ffi::OsString>
     names.sort();
     names.dedup();
     names
+}
+
+#[cfg(all(test, unix))]
+mod resolve_tests {
+    use super::resolve_program_in;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// A directory with an executable `sh` of its own, which is no shell.
+    fn dir_with_own_sh(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aib-resolve-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sh");
+        std::fs::write(&file, "#!/bin/sh\nexit 7\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_program_without_path_is_searched_in_the_system_directories() {
+        let dir = dir_with_own_sh("nopath");
+        let found = resolve_program_in("sh", &dir, None).unwrap();
+        assert!(
+            found == Path::new("/bin/sh") || found == Path::new("/usr/bin/sh"),
+            "{found:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_working_directory_is_searched_only_where_path_names_it() {
+        let dir = dir_with_own_sh("empty");
+        // An empty `PATH` entry stands for the working directory.
+        for path in ["", ":/bin", "/no/such/dir:"] {
+            let found = resolve_program_in("sh", &dir, Some(OsStr::new(path))).unwrap();
+            assert_eq!(found, Path::new("./sh"), "PATH={path:?}");
+        }
+        let found = resolve_program_in("sh", &dir, Some(OsStr::new("/bin:"))).unwrap();
+        assert_eq!(found, Path::new("/bin/sh"));
+        assert!(resolve_program_in("sh", &dir, Some(OsStr::new("/no/such/dir"))).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

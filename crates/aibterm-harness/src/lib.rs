@@ -1,8 +1,11 @@
 //! Detect and spawn AI coding agent harnesses.
 
 use aibterm_core::{HarnessKind, HarnessListEntry, HarnessOpts, HarnessSignal};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 pub trait Harness: Send + Sync {
     fn kind(&self) -> HarnessKind;
@@ -20,6 +23,19 @@ pub enum RestartPolicy {
     SignalResume,
 }
 
+/// Maximum byte length accepted for a harness `--resume` session identifier.
+pub const MAX_RESUME_ID_LEN: usize = 128;
+
+/// Returns `true` if `id` is safe to pass as the value of a harness `--resume`
+/// flag: non-empty, bounded length, does not start with `-`, and contains no
+/// whitespace or control characters.
+pub fn is_valid_resume_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_RESUME_ID_LEN
+        && !id.starts_with('-')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumePlan {
     pub program: String,
@@ -28,17 +44,104 @@ pub struct ResumePlan {
     pub warning: Option<String>,
 }
 
+/// How long a `--help` probe may run. Installed agent CLIs answer within 0.1 s
+/// when warm; 5 s leaves room for a cold start of a script-based CLI, and the two
+/// probes a resume can make stay well inside a client's 30 s reply timeout.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How much a probe may print, stdout and stderr together. The longest `--help`
+/// measured among installed agent CLIs was 23 KiB; a few megabytes of help text
+/// are still accepted.
+const PROBE_MAX_OUTPUT: usize = 8 * 1024 * 1024;
+
 fn cli_supports_flag(program: &str, flag: &str) -> bool {
     let mut probe = Command::new(program);
     for name in aibterm_pty::CREDENTIAL_ENV_VARS {
         probe.env_remove(name);
     }
-    let Ok(out) = probe.arg("--help").output() else {
-        return false;
+    probe.arg("--help");
+    bounded_output(probe, PROBE_TIMEOUT, PROBE_MAX_OUTPUT).is_some_and(|(stdout, stderr)| {
+        String::from_utf8_lossy(&stdout).contains(flag)
+            || String::from_utf8_lossy(&stderr).contains(flag)
+    })
+}
+
+/// Run `cmd` and collect its stdout and stderr. `None` if it cannot be started,
+/// or runs longer than `timeout`, or prints more than `max_output` bytes; it is
+/// then killed, with anything it started, and reaped.
+fn bounded_output(
+    mut cmd: Command,
+    timeout: Duration,
+    max_output: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Its own process group, so that a helper holding the pipes dies with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd.spawn().ok()?;
+
+    let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(4);
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as _),
+        child.stderr.take().map(|p| Box::new(p) as _),
+    ];
+    for (stream, pipe) in pipes.into_iter().enumerate() {
+        let Some(mut pipe) = pipe else { continue };
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                if tx.send((stream, buf[..n].to_vec())).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let mut output = [Vec::new(), Vec::new()];
+    let finished = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((stream, chunk)) => {
+                output[stream].extend_from_slice(&chunk);
+                if output[0].len() + output[1].len() > max_output {
+                    break false;
+                }
+            }
+            // Both pipes are closed; the program may still be running.
+            Err(RecvTimeoutError::Disconnected) => break wait_until(&mut child, deadline),
+            Err(RecvTimeoutError::Timeout) => break false,
+        }
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    stdout.contains(flag) || stderr.contains(flag)
+    if !finished {
+        // Before the wait, while the process group id cannot have been reused.
+        #[cfg(unix)]
+        // SAFETY: a negative pid signals the group created for this child above.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let [stdout, stderr] = output;
+    Some((stdout, stderr))
+}
+
+/// Reap `child` if it exits before `deadline`.
+fn wait_until(child: &mut Child, deadline: Instant) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn which_bin(names: &[&str]) -> Option<PathBuf> {
@@ -267,9 +370,19 @@ impl Registry {
             Vec::new()
         };
 
+        let non_empty_resume_id = resume_id.filter(|s| !s.is_empty());
+        let invalid_resume_id = non_empty_resume_id.is_some_and(|id| !is_valid_resume_id(id));
+        let valid_resume_id = non_empty_resume_id.filter(|id| is_valid_resume_id(id));
+        let invalid_warning = || {
+            invalid_resume_id.then(|| {
+                "ignoring invalid resume_id (must not start with '-', contain whitespace/control chars, or exceed 128 bytes)"
+                    .to_string()
+            })
+        };
+
         match kind {
             Some(HarnessKind::Claude) => {
-                if let Some(id) = resume_id.filter(|s| !s.is_empty()) {
+                if let Some(id) = valid_resume_id {
                     if probe(&program, "--resume") {
                         return ResumePlan {
                             program,
@@ -284,17 +397,19 @@ impl Registry {
                         program,
                         args: vec!["--continue".into()],
                         strategy: "claude-continue".into(),
-                        warning: None,
+                        warning: invalid_warning(),
                     }
                 } else {
+                    let msg = if invalid_resume_id {
+                        "ignored invalid resume_id and claude binary does not advertise --resume/--continue; relaunching without resume flag"
+                    } else {
+                        "claude binary does not advertise --resume/--continue; relaunching without resume flag"
+                    };
                     ResumePlan {
                         program,
                         args: base_args,
                         strategy: "relaunch-fallback".into(),
-                        warning: Some(
-                            "claude binary does not advertise --resume/--continue; relaunching without resume flag"
-                                .into(),
-                        ),
+                        warning: Some(msg.into()),
                     }
                 }
             }
@@ -320,7 +435,7 @@ impl Registry {
             }
             Some(HarnessKind::CursorAgent) => {
                 if probe(&program, "--resume") {
-                    let args = if let Some(id) = resume_id.filter(|s| !s.is_empty()) {
+                    let args = if let Some(id) = valid_resume_id {
                         vec!["--resume".into(), id.to_string()]
                     } else {
                         vec!["--resume".into()]
@@ -329,17 +444,19 @@ impl Registry {
                         program,
                         args,
                         strategy: "cursor-agent-resume".into(),
-                        warning: None,
+                        warning: invalid_warning(),
                     }
                 } else {
+                    let msg = if invalid_resume_id {
+                        "ignored invalid resume_id and cursor-agent binary does not advertise --resume; relaunching without resume flag"
+                    } else {
+                        "cursor-agent binary does not advertise --resume; relaunching without resume flag"
+                    };
                     ResumePlan {
                         program,
                         args: base_args,
                         strategy: "relaunch-fallback".into(),
-                        warning: Some(
-                            "cursor-agent binary does not advertise --resume; relaunching without resume flag"
-                                .into(),
-                        ),
+                        warning: Some(msg.into()),
                     }
                 }
             }
@@ -363,6 +480,65 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_prints_too_much_is_cut_off() {
+        let long = Duration::from_secs(60);
+        let (out, err) = bounded_output(sh("echo out; echo err >&2"), long, 64).unwrap();
+        assert_eq!((out, err), (b"out\n".to_vec(), b"err\n".to_vec()));
+        let start = Instant::now();
+        assert_eq!(
+            bounded_output(sh("while :; do echo --resume; done"), long, 4096),
+            None
+        );
+        assert!(start.elapsed() < long);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_runs_too_long_is_stopped() {
+        let start = Instant::now();
+        assert_eq!(
+            bounded_output(sh("sleep 60"), Duration::from_millis(300), 4096),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_probe_takes_its_helpers_with_it() {
+        let file = std::env::temp_dir().join(format!("aib-probe-{}", std::process::id()));
+        // The helper holds the pipes, and outlives a kill of the shell alone. The shell
+        // goes over the output limit only after it has written the helper's pid, so the
+        // file is complete when the probe is stopped, however slow the machine is.
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; while :; do echo filler; done",
+            file.display()
+        );
+        assert_eq!(
+            bounded_output(sh(&script), Duration::from_secs(60), 4096),
+            None
+        );
+        let pid = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(pid.trim().parse::<u32>().is_ok(), "{pid:?}");
+        let stat = format!("/proc/{}/stat", pid.trim());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Gone, or a zombie waiting for whoever adopted it.
+        while std::fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z ")) {
+            assert!(Instant::now() < deadline, "helper survived the probe");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn shell_always_available() {
@@ -509,5 +685,52 @@ mod tests {
         assert_eq!(p.args, vec!["-l"]);
         assert_eq!(p.strategy, "cwd-only");
         assert!(p.warning.is_none());
+    }
+
+    #[test]
+    fn resume_id_validation_rejects_unsafe_values() {
+        assert!(is_valid_resume_id("sess-42"));
+        assert!(is_valid_resume_id("abc_123.def:9"));
+        let max_ok = "a".repeat(MAX_RESUME_ID_LEN);
+        assert!(is_valid_resume_id(&max_ok));
+
+        let too_long = "a".repeat(MAX_RESUME_ID_LEN + 1);
+        let invalid = [
+            "",
+            "-c",
+            "--resume",
+            "--exec=sh",
+            "id with space",
+            "id\twith\ttab",
+            "id\nnewline",
+            "id\rreturn",
+            "id\x1b[31m",
+            "id\x00nul",
+            "id\x7fdel",
+            too_long.as_str(),
+        ];
+        let reg = Registry::new();
+        for bad in invalid {
+            assert!(!is_valid_resume_id(bad), "expected invalid: {bad:?}");
+            let p = reg.resolve_resume_with_probe(
+                Some(&HarnessKind::Claude),
+                &["claude".into()],
+                Some(bad),
+                |_, flag| flag == "--resume" || flag == "--continue",
+            );
+            assert_eq!(p.args, vec!["--continue"], "claude for {bad:?}");
+            assert_eq!(p.strategy, "claude-continue");
+            assert_eq!(p.warning.is_some(), !bad.is_empty());
+
+            let p = reg.resolve_resume_with_probe(
+                Some(&HarnessKind::CursorAgent),
+                &["agent".into()],
+                Some(bad),
+                |_, flag| flag == "--resume",
+            );
+            assert_eq!(p.args, vec!["--resume"], "cursor-agent for {bad:?}");
+            assert_eq!(p.strategy, "cursor-agent-resume");
+            assert_eq!(p.warning.is_some(), !bad.is_empty());
+        }
     }
 }

@@ -107,14 +107,14 @@ jobs:
         uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
       - name: Build release binaries
         run: |
-          cargo build --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui
+          cargo build --release -p aibterm-daemon -p aibterm-cli -p aibterm-tui -p aibterm-mcp -p aibterm-gui -p aibterm-shim
       - name: Package release archive
         run: |
           set -euo pipefail
           archive="aibterm-${TAG}-${TARGET}.tar.gz"
           stage="dist/aibterm-${TAG}-${TARGET}"
           mkdir -p "$stage"
-          for bin in aibtermd aibterm aibterm-tui aibterm-mcp aibterm-gui; do
+          for bin in aibtermd aibterm aibterm-tui aibterm-mcp aibterm-gui aibterm-shim; do
             cp "target/release/$bin" "$stage/"
           done
           cp README.md LICENSE "$stage/"

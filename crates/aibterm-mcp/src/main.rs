@@ -332,7 +332,7 @@ fn tool_defs() -> Vec<Value> {
             "harness_spawn",
             "Spawn an AI harness",
             json!({
-                "kind": { "type": "string", "enum": ["shell", "cursor-agent", "claude", "opencode"], "description": "Harness kind (default \"shell\")" },
+                "kind": { "type": "string", "enum": ["shell", "cursor-agent", "claude", "opencode", "cursor_agent", "open_code"], "description": "Harness kind (default \"shell\"); \"cursor_agent\" and \"open_code\", as harness_list reports them, are accepted too" },
                 "cwd": { "type": "string", "minLength": 1, "description": "Working directory for the harness (default: the MCP server's directory)" },
                 "agent_id": { "type": "string", "description": "Optional logical agent id" },
                 "group": { "type": "string", "description": "Optional agent group name" },
@@ -376,7 +376,7 @@ fn swarm_spec_schema() -> Value {
                     "required": ["id"],
                     "properties": {
                         "id": { "type": "string" },
-                        "harness": { "description": "Harness kind, for example \"shell\", \"claude\", \"cursor_agent\" or \"open_code\"" },
+                        "harness": { "description": "Harness kind: \"shell\", \"claude\", \"cursor-agent\" or \"opencode\"" },
                         "role": { "type": "string" },
                         "group": { "type": "string" },
                         "parent": { "type": "string" },
@@ -1249,6 +1249,8 @@ mod tests {
                 json!({ "kind": "cursor-agent", "cwd": "/", "agent_id": "a",
                 "group": "g", "role": "r", "parent": "p", "restart_policy": "always" }),
             ),
+            ("harness_spawn", json!({ "kind": "cursor_agent" })),
+            ("harness_spawn", json!({ "kind": "open_code" })),
             ("harness_signal", json!({ "id": id, "signal": "pause" })),
             ("harness_list", json!({})),
         ];

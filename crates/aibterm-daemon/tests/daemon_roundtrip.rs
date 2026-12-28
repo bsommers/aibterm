@@ -2017,3 +2017,247 @@ async fn mailbox_concurrent_requeue_recv_ack_restart_consistency() {
     unsafe { libc::kill(child2.id() as i32, libc::SIGKILL) };
     let _ = child2.wait();
 }
+
+#[tokio::test]
+async fn drop_paths_rejects_control_characters() {
+    let g = start_daemon();
+    let mut c = Client::connect_retry(
+        ConnectOpts {
+            unix: Some(g.sock.clone()),
+            tcp: None,
+            auth_token: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let sid = match c
+        .call(Command::SessionCreate {
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected Session, got {other:?}"),
+    };
+
+    for bad in [
+        "/tmp/a\nb",
+        "/tmp/a\rb",
+        "/tmp/a\0b",
+        "/tmp/a\x1b[31mb",
+        "/tmp/a\x7fb",
+        "/tmp/a\x01b",
+        "/tmp/a\u{009b}b",
+    ] {
+        let reply = c
+            .call(Command::Ui {
+                action: UiAction::DropPaths {
+                    session_id: sid,
+                    paths: vec![bad.to_string()],
+                },
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, CommandResult::Error { .. }),
+            "expected error for {bad:?}, got {reply:?}"
+        );
+    }
+
+    let ok = c
+        .call(Command::Ui {
+            action: UiAction::DropPaths {
+                session_id: sid,
+                paths: vec!["/tmp/normal file.txt".into()],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(ok, CommandResult::UiAck { .. }), "got {ok:?}");
+}
+
+#[tokio::test]
+async fn agent_meta_update_rejects_invalid_resume_id() {
+    let g = start_daemon();
+    let mut c = Client::connect_retry(
+        ConnectOpts {
+            unix: Some(g.sock.clone()),
+            tcp: None,
+            auth_token: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let sid = match c
+        .call(Command::SessionCreate {
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap()
+    {
+        CommandResult::Session(s) => s.id,
+        other => panic!("expected Session, got {other:?}"),
+    };
+
+    let too_long = "x".repeat(129);
+    for bad in ["--exec=sh", "-c", "has space", "has\nnewline", &too_long] {
+        let reply = c
+            .call(Command::AgentMetaUpdate {
+                id: sid,
+                agent_meta: AgentMetaPatch {
+                    resume_id: Some(bad.to_string()),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, CommandResult::Error { .. }),
+            "expected error for {bad:?}, got {reply:?}"
+        );
+    }
+
+    let ok = c
+        .call(Command::AgentMetaUpdate {
+            id: sid,
+            agent_meta: AgentMetaPatch {
+                resume_id: Some("sess-ok-42".into()),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    match ok {
+        CommandResult::Session(info) => {
+            assert_eq!(info.agent_meta.resume_id.as_deref(), Some("sess-ok-42"));
+        }
+        other => panic!("expected Session, got {other:?}"),
+    }
+
+    let cleared = c
+        .call(Command::AgentMetaUpdate {
+            id: sid,
+            agent_meta: AgentMetaPatch {
+                resume_id: Some(String::new()),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    match cleared {
+        CommandResult::Session(info) => {
+            assert_eq!(info.agent_meta.resume_id, None);
+        }
+        other => panic!("expected Session, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auth_token_file_and_scoped_tokens_file_authenticate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().expect("tmpdir");
+    let sock = home.path().join("aibtermd.sock");
+    let admin_file = home.path().join("admin.token");
+    let scoped_file = home.path().join("scoped.tokens");
+    std::fs::write(&admin_file, "file-admin-tok\n").unwrap();
+    std::fs::set_permissions(&admin_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&scoped_file, "# scoped tokens\nreadonly:file-ro-tok\n").unwrap();
+    std::fs::set_permissions(&scoped_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_aibtermd");
+    let mut child = ProcessCommand::new(bin)
+        .arg("--auth-token-file")
+        .arg(&admin_file)
+        .arg("--scoped-tokens-file")
+        .arg(&scoped_file)
+        .env("AIBTERM_HOME", home.path())
+        .env("AIBTERM_SOCK", &sock)
+        .env("RUST_LOG", "error")
+        .env_remove("AIBTERM_TOKEN")
+        .env_remove("AIBTERM_SCOPED_TOKENS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn aibtermd");
+    wait_for_socket(&mut child, &sock);
+    let _guard = DaemonGuard {
+        child,
+        sock: sock.clone(),
+        _home: home,
+    };
+
+    // Unauthenticated rejected.
+    let mut c_none = connect_raw(ConnectOpts {
+        unix: Some(sock.clone()),
+        tcp: None,
+        auth_token: None,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        c_none.call(Command::DaemonStatus).await.unwrap(),
+        CommandResult::Error { .. }
+    ));
+
+    // Readonly scoped token from file allows status, denies SessionCreate.
+    let mut c_ro = Client::connect_retry(
+        ConnectOpts {
+            unix: Some(sock.clone()),
+            tcp: None,
+            auth_token: Some("file-ro-tok".into()),
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        c_ro.call(Command::DaemonStatus).await.unwrap(),
+        CommandResult::DaemonStatus(_)
+    ));
+    assert!(matches!(
+        c_ro.call(Command::SessionCreate {
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".into()),
+        })
+        .await
+        .unwrap(),
+        CommandResult::Error { .. }
+    ));
+
+    // Admin token from file allows SessionCreate.
+    let mut c_admin = Client::connect_retry(
+        ConnectOpts {
+            unix: Some(sock),
+            tcp: None,
+            auth_token: Some("file-admin-tok".into()),
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        c_admin
+            .call(Command::SessionCreate {
+                cwd: "/tmp".into(),
+                cols: 80,
+                rows: 24,
+                shell: Some("/bin/sh".into()),
+            })
+            .await
+            .unwrap(),
+        CommandResult::Session(_)
+    ));
+}

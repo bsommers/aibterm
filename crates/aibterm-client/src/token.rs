@@ -36,7 +36,8 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>> {
     file.take(MAX_TOKEN_BYTES)
         .read_to_string(&mut text)
         .with_context(what)?;
-    let token = text.trim();
+    // A byte-order mark is not part of the token; the daemon drops it as well.
+    let token = text.strip_prefix('\u{feff}').unwrap_or(&text).trim();
     Ok((!token.is_empty()).then(|| token.to_string()))
 }
 
@@ -57,6 +58,11 @@ mod tests {
         std::fs::write(&path, "secret\n").unwrap();
         chmod(0o600);
         assert_eq!(read(&path).unwrap().as_deref(), Some("secret"));
+        // The daemon ignores a byte-order mark in a token file, so the client must too.
+        std::fs::write(&path, "\u{feff}secret\n").unwrap();
+        assert_eq!(read(&path).unwrap().as_deref(), Some("secret"));
+        std::fs::write(&path, "\u{feff}\n").unwrap();
+        assert_eq!(read(&path).unwrap(), None);
         for mode in [0o640, 0o604, 0o620] {
             chmod(mode);
             assert!(read(&path).is_err(), "{mode:o}");

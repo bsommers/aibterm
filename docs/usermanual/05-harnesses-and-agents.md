@@ -18,6 +18,8 @@ aibterm harness signal <id> restart
 Phase 1 **spawn**: `shell`, `cursor-agent`, `claude`, `opencode` (when binary on PATH).  
 Phase 1 **detect-only**: `grok`, `agy`, `pi`, `devin`.
 
+**Harness names.** `aibterm harness spawn` and the `harness` key of a swarm manifest take a harness name or the path of a program. The names are `shell`, `cursor-agent` (also `cursor_agent`, `cursor`, `agent`), `claude` and `opencode` (also `open_code`), in any letter case. A program must be written with a slash, for example `./tool` or `/usr/bin/htop`. A word that is neither a harness name nor a path is refused as an unknown harness, so a misspelled name is not run as a program. The detect-only names are known but cannot be started. The MCP tool `harness_spawn` takes only the names its schema lists and no path. A JSON swarm spec names a program as `{"custom": "PROGRAM"}`; there the slash is not required, and a program that cannot be executed is refused (see [Which program runs](02-daemon-and-sessions.md#session-lifecycle)). Replies and `--json` output show the names `cursor_agent` and `open_code`.
+
 ## Supervision & swarms
 
 `AgentMeta` tracks `agent_id`, `parent`, `group`, `role`, `status`, `restart_policy`, `resume_id`, and `restart_count`. A background supervisor acts when a session's program ends by itself, according to `restart_policy`, and trips `CrashLoop` after `AIBTERM_CRASH_LOOP_MAX` (default `5`) restarts within `AIBTERM_CRASH_LOOP_WINDOW_SECS` (default `60`).
@@ -29,6 +31,10 @@ Phase 1 **detect-only**: `grok`, `agy`, `pi`, `devin`.
 | `always` | Restarted whatever the exit status. |
 
 A restart keeps the session id. A session that you kill while its restart is in flight stays killed, and a policy that you set to `never` in that moment cancels the restart. A metadata update changes only the fields it names, so an update without `restart_policy` leaves the policy as it is.
+
+**Restart on request.** `aibterm harness signal <id> restart` stops the session's program and starts it again as a new session with a new id, in the same pane. The program is checked first: if it can no longer be executed (see [Which program runs](02-daemon-and-sessions.md#session-lifecycle)), the command fails with `cannot execute ...`, the running program is not touched and no checkpoint is made. If the start fails after that check, the old program has already been stopped: the session is removed, as after `aibterm session kill`, and the error says so. Its checkpoints remain, including the one that is made just before a restart while automatic checkpoints are on.
+
+**Resume probe.** When a checkpoint of an agent session is restored, the daemon first runs the agent CLI with `--help` to see whether its resume option exists. The run is looked up in the daemon's own `PATH`, gets no terminal and no token variables, and is stopped after 5 seconds or 8 MiB of output, together with anything it started. A CLI that is stopped this way counts as not supporting resume: the session is started with its saved arguments and no added resume option, and the daemon logs a warning that the CLI does not advertise the option.
 
 **After a daemon restart.** A session whose program had already ended is run again only if its policy asks for that (`always`, or `on_failure` after a failure). Otherwise it is not restored and no longer appears in the session list; its checkpoints remain. With the shim backend, a session whose shim is still running is attached again and stays listed, whatever the state of its program. A session that runs again starts as `Running`: a `CrashLoop` stop holds only for the daemon run that made it, so such a session is supervised afresh. A program that ended during shutdown, or about a second or less before it began, is treated as stopped together with the daemon and is run again on the next start, because a service manager stops the daemon and its sessions at the same moment. Nothing is restarted while the daemon shuts down.
 
@@ -50,6 +56,10 @@ restart_policy = "never"
 
 The [manifest parser](../../crates/aibterm-core/src/swarm.rs) supports a subset of TOML. Use quoted strings and unique IDs. The example expands to `worker-1` and `worker-2`. At most 64 agents may be expanded. Optional agent fields include `parent`, `group`, `cwd`, `args`, `env` (an array of `KEY=value` strings), `cols` and `rows`. Keep secrets out of saved manifests.
 
+A manifest is refused, and nothing is started, when it has a key the parser does not know, a key given twice in one table, an empty array element such as `[,]`, an unescaped quote inside a string, `count = 0`, two agents with the same id after expansion, or no agents. A manifest written for an earlier version may need a correction, most often `harness = "bash"`, which is now written as a path (`harness = "/bin/bash"`). A parse error names the line. When the parser cannot read a value (a string, an array, a number or an `env` entry), the error does not repeat it, because it could be a token. An unknown harness, layout or restart policy is named in the error.
+
+**What a launch checks.** Before the first agent is started, the daemon checks every agent: terminal size, working directory, harness and program. If one of them cannot be started, nothing is started and the error names the agent. If an agent still fails to start after this check (for example because its program was removed in the meantime), the launch stops there. The agents that did start keep running, and the error names them with their session ids and lists the agents that were not started. Stop those sessions, or correct the manifest and launch only the missing agents; launching the whole manifest again starts the running agents a second time.
+
 Launch and inspect the group with the following commands. To clean up, match each agent to its session and use `aibterm session kill ID` for those shells.
 
 ```bash
@@ -60,11 +70,11 @@ aibterm agent list [--group my-group]
 
 ## Scoped tokens
 
-Start `aibtermd` with repeatable `--scoped-token SCOPE:TOKEN` flags (or comma-separated `AIBTERM_SCOPED_TOKENS`) where `SCOPE` is `admin`, `agent`, or `readonly` to limit which commands a caller's token may send.
+Start `aibtermd` with repeatable `--scoped-token SCOPE:TOKEN` flags (or comma-separated `AIBTERM_SCOPED_TOKENS`) where `SCOPE` is `admin`, `agent`, or `readonly` to limit which commands a caller's token may send. To keep tokens out of the process list, put them in a private file and use `--scoped-tokens-file` ([token files](../running.md#token-files)).
 
 Scopes guard against mistakes. They are not a security boundary against a hostile caller. An `agent` token can start programs and type into any session, so it can do anything the daemon's user can do. Every program running as that user, including every session, can reach the Unix socket and can get hold of a token (the token file, the daemon's command line, its environment). Give mutually untrusted users separate OS accounts and separate daemons.
 
-Session programs do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS` from the daemon, so an agent is not handed the admin token by accident. To let an agent call the daemon with a limited token, name it yourself in the harness or swarm `env`, for example `AIBTERM_TOKEN=<readonly token>`. When the daemon's own token came from `--auth-token` or `AIBTERM_TOKEN` there is no token file, and an `aibterm` client inside a session is refused unless you do this ([details](../running.md#environment)).
+Session programs do not inherit `AIBTERM_TOKEN`, `AIBTERM_SCOPED_TOKENS`, `AIBTERM_TOKEN_FILE` or `AIBTERM_SCOPED_TOKENS_FILE` from the daemon, so an agent is not handed the admin token by accident. To let an agent call the daemon with a limited token, name it yourself in the harness or swarm `env`, for example `AIBTERM_TOKEN=<readonly token>`. When the daemon's own token came from `--auth-token`, `AIBTERM_TOKEN` or a token file, the daemon writes no `auth.token`, and an `aibterm` client inside a session is refused unless you do this ([details](../running.md#environment)).
 
 See [permissions and tool arguments](../interfaces.md) before assigning scopes.
 

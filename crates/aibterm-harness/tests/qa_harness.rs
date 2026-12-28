@@ -4,7 +4,8 @@ use aibterm_core::{HarnessKind, HarnessOpts};
 use aibterm_harness::{Registry, ResumePlan};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 /// `PATH` is process-wide, and serialising also avoids ETXTBSY on fresh stubs.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -147,4 +148,14 @@ fn a_missing_saved_program_falls_back_with_a_warning() {
     let p = Registry::new().resolve_resume(Some(&HarnessKind::Claude), &argv, Some("x"));
     assert_eq!(p.args, ["--keep"]);
     assert!(p.warning.is_some());
+}
+
+#[test]
+fn a_hanging_help_probe_is_bounded() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(resume("exec /bin/sleep 12", HarnessKind::OpenCode, &[]));
+    });
+    let got = rx.recv_timeout(Duration::from_secs(8));
+    assert!(got.is_ok(), "resolve_resume still blocked after 8s");
 }

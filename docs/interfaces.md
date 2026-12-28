@@ -22,7 +22,7 @@ Inspect `result.content` and `result.isError` as well as JSON-RPC errors. After 
 
 The following inventory comes from `tools/list`. Check each tool's `inputSchema` for types and constraints. A dash means no fields in that category.
 
-Arguments are checked against the tool's `inputSchema` before the daemon is contacted. A call is refused with `isError: true`, naming the argument, when it has an argument the schema does not list, a value of the wrong JSON type (an explicit `null` included), a number out of range, a value outside an enumeration (enumerations are case-sensitive and take no aliases) or a missing required argument. A relative `cwd` is resolved against the MCP server's own working directory; `harness_spawn` without `cwd` uses that directory.
+Arguments are checked against the tool's `inputSchema` before the daemon is contacted. A call is refused with `isError: true`, naming the argument, when it has an argument the schema does not list, a value of the wrong JSON type (an explicit `null` included), a number out of range, a value outside an enumeration (enumerations are case-sensitive and take no aliases; the `kind` of `harness_spawn` lists both spellings of two harnesses, `cursor-agent` or `cursor_agent` and `opencode` or `open_code`) or a missing required argument. A relative `cwd` is resolved against the MCP server's own working directory; `harness_spawn` without `cwd` uses that directory.
 
 | Tool | Required fields | Optional fields |
 |---|---|---|
@@ -54,7 +54,7 @@ Arguments are checked against the tool's `inputSchema` before the daemon is cont
 | `harness_signal` | `id` | `signal` |
 | `harness_list` | — | — |
 
-For `swarm_launch` provide a structured `spec` or a `toml` string. For a new terminal, call `session_create`, store the returned ID, and use it for `session_write` and `session_screen`. Send an actual newline at the end of a command in the JSON string using `\n`. Poll for expected output with a deadline. A terminal echo alone does not prove a command completed.
+For `swarm_launch` provide a structured `spec` or a `toml` string. In `spec`, an agent's `harness` is `shell`, `claude`, `cursor-agent` or `cursor_agent`, `opencode` or `open_code`, or `{"custom": "PROGRAM"}` for another program. The daemon checks every agent before it starts the first one. If a start still fails after that, the error lists the agents that are running, with their session ids, and the agents that were not started; read it before you launch again. For a new terminal, call `session_create`, store the returned ID, and use it for `session_write` and `session_screen`. Send an actual newline at the end of a command in the JSON string using `\n`. Poll for expected output with a deadline. A terminal echo alone does not prove a command completed.
 
 ## Daemon wire format
 
@@ -77,13 +77,13 @@ The response echoes `id` and includes `v` and `result`. The `result.ok` discrimi
 See [the permission match](../crates/aibterm-daemon/src/server.rs). Scopes limit which commands a token may send. They protect against mistakes by a well-meaning caller. They are not a security boundary against a hostile one:
 
 - An `agent` token can start programs and type into any session, so it can do anything the daemon's user can do.
-- Every program running as the daemon's user, including the program in every session, can reach the Unix socket and can get hold of a token: from the token file (`auth.token`, which holds the admin token when the daemon generated it), from the daemon's command line in the process list, or on Linux from the daemon's environment under `/proc`. A client on the Unix socket that has no token of its own uses the token file.
+- Every program running as the daemon's user, including the program in every session, can reach the Unix socket and can get hold of a token: from the token file (`auth.token`, which holds the admin token when the daemon generated it), from the daemon's command line in the process list, on Linux from the daemon's environment under `/proc`, or from a [token file](running.md#token-files) given to the daemon. A client on the Unix socket that has no token of its own uses the token file.
 - Sessions have no owners and no operating-system isolation from each other. Screen reads and dead-letter listings can expose sensitive content.
 
 Mutually untrusted users need separate OS accounts and separate daemons.
 
-Programs that the daemon starts do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS` from it. This avoids handing a token to a program by accident; it does not stop a program from finding one as described above. A caller that wants a session's program to hold a token names it in the request's `env` (harness options or a swarm agent's `env`): that value is the caller's own and reaches the program. Prefer a `readonly` or `agent` token there. See [environment](running.md#environment) for what this means for `aibterm` clients run inside a session.
+Programs that the daemon starts do not inherit `AIBTERM_TOKEN`, `AIBTERM_SCOPED_TOKENS`, `AIBTERM_TOKEN_FILE` or `AIBTERM_SCOPED_TOKENS_FILE` from it. This avoids handing a token to a program by accident; it does not stop a program from finding one as described above. A caller that wants a session's program to hold a token names it in the request's `env` (harness options or a swarm agent's `env`): that value is the caller's own and reaches the program. Prefer a `readonly` or `agent` token there. See [environment](running.md#environment) for what this means for `aibterm` clients run inside a session.
 
-Local clients on the Unix socket that were given no token use the token in `auth.token` automatically (the file must be a regular file owned by the caller with mode `0600`); TCP clients must be given the token (`AIBTERM_TOKEN`).
+Local clients on the Unix socket that were given no token use the token in `auth.token` automatically (the file must be a regular file owned by the caller with mode `0600`); TCP clients must be given the token (`AIBTERM_TOKEN`). Clients do not read the daemon's [token files](running.md#token-files).
 
-Without primary or scoped tokens, the local socket grants administrative access to callers that can reach it. With TCP enabled and no explicit primary token, the daemon generates one in `auth.token`. Keep TCP on loopback and use [SSH forwarding](how-to.md#ssh-remote).
+Without primary or scoped tokens, the local socket grants administrative access to callers that can reach it. With TCP enabled and no explicit primary token (flag, variable or file), the daemon generates one in `auth.token`. Keep TCP on loopback and use [SSH forwarding](how-to.md#ssh-remote).

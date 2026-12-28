@@ -192,6 +192,14 @@ fn a_child_that_ignores_hangup_is_still_killed() {
     assert_eq!(cycles(script, 5, true), (0, 0));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn kill_then_drop_reaps_the_child() {
+    let _g = serial();
+    let script = "trap '' HUP; echo ready; exec sleep 30";
+    assert_eq!(cycles(script, 5, false), (0, 0));
+}
+
 #[test]
 fn missing_cwd_is_an_error() {
     let _g = serial();
@@ -204,4 +212,75 @@ fn missing_cwd_is_an_error() {
         &[],
     );
     assert!(got.is_err(), "spawned in a directory that does not exist");
+}
+
+#[test]
+fn exec_failures_are_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = serial();
+    let script = std::env::temp_dir().join(format!("aib-qa-shebang-{}", std::process::id()));
+    std::fs::write(&script, "#!/no/such/interpreter\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut accepted = Vec::new();
+    for bad in ["/", "", script.to_str().unwrap()] {
+        if let Ok(p) = PtySession::spawn(Path::new("/"), bad, &[], 80, 24, &[]) {
+            drop(Kill(p));
+            accepted.push(bad.to_string());
+        }
+    }
+    std::fs::remove_file(&script).unwrap();
+    assert!(accepted.is_empty(), "reported as spawned: {accepted:?}");
+}
+
+#[test]
+fn bare_program_names_come_from_path_not_the_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("aib-qa-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let planted = dir.join("true");
+    std::fs::write(&planted, "#!/bin/sh\necho PLANTED\n").unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let p = Kill(PtySession::spawn(&dir, "true", &[], 80, 24, &[]).unwrap());
+    let out = read_until(&p.0, None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        !out.contains("PLANTED"),
+        "ran ./true instead of the one on PATH"
+    );
+}
+
+#[test]
+fn program_lookup_follows_the_given_path_and_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("aib-qa-path-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    for (file, mode) in [("bin/tool", 0o755), ("bin/plain", 0o644)] {
+        let file = dir.join(file);
+        std::fs::write(&file, "#!/bin/sh\necho FOUND\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let path = |p: &str| vec![("PATH".to_string(), p.to_string())];
+    let absolute = dir.join("bin").display().to_string();
+    // An absolute `PATH` entry, a relative one, and a name with a slash.
+    for (program, env) in [
+        ("tool", path(&absolute)),
+        ("tool", path("bin")),
+        ("bin/tool", vec![]),
+        ("./bin/tool", vec![]),
+    ] {
+        let p = Kill(PtySession::spawn(&dir, program, &[], 80, 24, &env).unwrap());
+        assert!(
+            read_until(&p.0, None).contains("FOUND"),
+            "{program} {env:?}"
+        );
+    }
+    for (program, env) in [("tool", path("/no/such/dir")), ("plain", path("bin"))] {
+        assert!(
+            PtySession::spawn(&dir, program, &[], 80, 24, &env).is_err(),
+            "spawned {program} {env:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

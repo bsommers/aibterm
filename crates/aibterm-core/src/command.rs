@@ -345,8 +345,12 @@ pub struct TerminalMouseEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessKind {
+    // The wire names stay `cursor_agent` and `open_code` for older clients; the
+    // names users type are read as well.
+    #[serde(alias = "cursor-agent")]
     CursorAgent,
     Claude,
+    #[serde(alias = "opencode")]
     OpenCode,
     Grok,
     Agy,
@@ -373,15 +377,30 @@ impl HarnessKind {
 
     pub fn parse(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
-            "cursor-agent" | "cursor" | "agent" => Self::CursorAgent,
+            "cursor-agent" | "cursor_agent" | "cursor" | "agent" => Self::CursorAgent,
             "claude" => Self::Claude,
-            "opencode" => Self::OpenCode,
+            "opencode" | "open_code" => Self::OpenCode,
             "grok" => Self::Grok,
             "agy" => Self::Agy,
             "pi" => Self::Pi,
             "devin" => Self::Devin,
             "shell" => Self::Shell,
-            other => Self::Custom(other.to_string()),
+            _ => Self::Custom(s.to_string()),
+        }
+    }
+
+    /// Like [`Self::parse`] for a name a user typed: a program that is not a
+    /// known harness must be given as a path, so that a misspelled name is
+    /// refused instead of being run.
+    pub fn parse_name(s: &str) -> crate::error::AibResult<Self> {
+        match Self::parse(s) {
+            Self::Custom(program) if !program.contains(std::path::is_separator) => {
+                Err(crate::error::AibError::msg(format!(
+                    "unknown harness `{program}` (expected shell, cursor-agent, claude, opencode, \
+                     or the path of a program, for example `./{program}`)"
+                )))
+            }
+            kind => Ok(kind),
         }
     }
 }

@@ -29,7 +29,9 @@ fn launch(home: &Path, sock: &Path, env: &[(String, String)], args: &[&str]) -> 
     for k in [
         "AIBTERM_LISTEN",
         "AIBTERM_TOKEN",
+        "AIBTERM_TOKEN_FILE",
         "AIBTERM_SCOPED_TOKENS",
+        "AIBTERM_SCOPED_TOKENS_FILE",
         "AIBTERM_NO_RESTORE",
         "AIBTERM_LOG_FILE",
         "AIBTERM_MAX_CONNECTIONS",

@@ -59,7 +59,7 @@ aibterm swarm list [--group GROUP]
 aibterm remote ssh user@host   # SSH -L tunnel helper
 ```
 
-Daemon flags: `aibtermd --scoped-token readonly:<tok>` (repeatable; `admin|agent|readonly`, or `AIBTERM_SCOPED_TOKENS`), `--autocheckpoint-secs 300` (`0` disables), `--autocheckpoint-keep 20`, `--pty-backend direct|shim` (default `direct`, or `AIBTERM_PTY_BACKEND`; opt-in live PTY survival across `kill -9` on macOS/Linux via `aibterm-shim`).
+Daemon flags: `aibtermd --scoped-token readonly:<tok>` (repeatable; `admin|agent|readonly`, or `AIBTERM_SCOPED_TOKENS`), `--auth-token-file PATH` / `--scoped-tokens-file PATH` (private `0600` files; or `AIBTERM_TOKEN_FILE` / `AIBTERM_SCOPED_TOKENS_FILE`; clients do not read them), `--autocheckpoint-secs 300` (`0` disables), `--autocheckpoint-keep 20`, `--pty-backend direct|shim` (default `direct`, or `AIBTERM_PTY_BACKEND`; opt-in live PTY survival across `kill -9` on macOS/Linux via `aibterm-shim`).
 
 ## SSH remote
 
