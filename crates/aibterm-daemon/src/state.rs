@@ -1,4 +1,4 @@
-use crate::checkpoint::{base64_decode, CheckpointOrigin, CheckpointStore, StoreFull};
+use crate::checkpoint::{base64_decode, CheckpointOrigin, CheckpointStore, StoreFull, TooLarge};
 use crate::journal::{
     JournalLoad, JournalStore, SessionJournal, SessionRecord, JOURNAL_SCHEMA_VERSION,
 };
@@ -21,6 +21,8 @@ pub struct DaemonState {
     /// See `reserve_sessions`.
     pub max_sessions: usize,
     pending_sessions: Arc<AtomicUsize>,
+    /// Sessions already warned about: their checkpoints are over the size limit.
+    oversized: HashSet<SessionId>,
     pub layout: LayoutSpec,
     pub mailbox: Mailbox,
     pub mailbox_notify: Arc<Notify>,
@@ -80,6 +82,7 @@ impl DaemonState {
             sessions: HashMap::new(),
             max_sessions: MAX_SESSIONS,
             pending_sessions: Arc::default(),
+            oversized: HashSet::new(),
             layout: LayoutSpec::default(),
             mailbox: Mailbox::new()?,
             mailbox_notify: Arc::new(Notify::new()),
@@ -208,6 +211,8 @@ pub enum AutoCheckpoint {
     NoSession,
     /// Skipped: the store holds its limit of checkpoints.
     StoreFull,
+    /// Skipped: the record is over the size limit (already logged).
+    TooLarge,
 }
 
 /// Snapshot a single session into `CheckpointStore` off-lock.
@@ -245,7 +250,7 @@ pub async fn autocheckpoint_one(
         .map_err(|_| AibError::msg("session worker dead"))?
         .ok_or_else(|| AibError::msg("snapshot failed"))?;
     let label_s = label.to_string();
-    let saved = run_blocking(move || {
+    let (outcome, oversize) = run_blocking(move || {
         match checkpoints.create(
             CheckpointOrigin::Automatic,
             session_id,
@@ -259,27 +264,40 @@ pub async fn autocheckpoint_one(
             text,
             snap,
         ) {
-            Ok(_) => Ok(true),
-            Err(e) if e.is::<StoreFull>() => Ok(false),
+            Ok(_) => Ok((AutoCheckpoint::Saved, None)),
+            Err(e) if e.is::<StoreFull>() => Ok((AutoCheckpoint::StoreFull, None)),
+            Err(e) if e.is::<TooLarge>() => Ok((AutoCheckpoint::TooLarge, Some(e.to_string()))),
             Err(e) => Err(AibError::msg(e.to_string())),
         }
     })
     .await?;
-    if !saved {
-        return Ok(AutoCheckpoint::StoreFull);
+    let mut st = state.lock().await;
+    // It happens on every pass while the screen keeps changing: say it once.
+    if let Some(error) = oversize {
+        if st.oversized.insert(session_id) {
+            tracing::warn!(
+                session_id = %session_id,
+                %error,
+                "no automatic checkpoints for this session while its record is too large"
+            );
+        }
     }
-    if let Some(s) = state.lock().await.sessions.get_mut(&session_id) {
-        s.last_checkpoint_gen = current_gen;
+    if matches!(outcome, AutoCheckpoint::Saved) {
+        if let Some(s) = st.sessions.get_mut(&session_id) {
+            s.last_checkpoint_gen = current_gen;
+        }
     }
-    Ok(AutoCheckpoint::Saved)
+    Ok(outcome)
 }
 
 /// Checkpoint every session whose screen generation changed since its last
 /// checkpoint, then run retention: the per-session count and the age limit.
+/// Without `retain_when_idle` a pass that saved nothing leaves retention out.
 pub async fn autocheckpoint_changed_sessions(
     state: &Arc<Mutex<DaemonState>>,
     label: &str,
     timeout_per_session: Duration,
+    retain_when_idle: bool,
 ) -> usize {
     let (dirty_ids, checkpoints, keep) = {
         let st = state.lock().await;
@@ -296,22 +314,25 @@ pub async fn autocheckpoint_changed_sessions(
     for id in dirty_ids {
         match autocheckpoint_one(state, id, label, timeout_per_session).await {
             Ok(AutoCheckpoint::Saved) => count += 1,
-            Ok(AutoCheckpoint::NoSession) => {}
+            Ok(AutoCheckpoint::NoSession | AutoCheckpoint::TooLarge) => {}
             Ok(AutoCheckpoint::StoreFull) => skipped += 1,
             Err(e) => {
                 tracing::warn!(session_id = %id, label, error = %e, "autocheckpoint failed");
             }
         }
     }
-    // Also when nothing was saved: checkpoints expire in an idle daemon too.
-    let retention = run_blocking(move || {
-        checkpoints
-            .gc_automatic(keep)
-            .map_err(|e| AibError::msg(e.to_string()))
-    })
-    .await;
-    if let Err(e) = retention {
-        tracing::warn!(error = %e, "checkpoint retention failed");
+    // Also when idle, so that checkpoints expire. Not at shutdown, where reading
+    // the store would only delay the exit.
+    if count > 0 || retain_when_idle {
+        let retention = run_blocking(move || {
+            checkpoints
+                .gc_automatic(keep)
+                .map_err(|e| AibError::msg(e.to_string()))
+        })
+        .await;
+        if let Err(e) = retention {
+            tracing::warn!(error = %e, "checkpoint retention failed");
+        }
     }
     if skipped > 0 {
         tracing::warn!(
