@@ -34,6 +34,7 @@ cargo test -p aibterm-daemon --test daemon_roundtrip
 - Update affected docs (`README.md`, `docs/`, `AGENTS.md`, `CHANGELOG.md`) when commands, flags, keybindings, or MCP tools change.
 - Keep protocol changes additive (`#[serde(default)]`) so older CLI/TUI/GUI/MCP clients stay compatible.
 - Do not commit secrets, tokens, credentials, or machine-local paths.
+- `main` accepts changes only through pull requests, and only after the `verify` check has passed. GitHub rejects a direct push. For a pull request that changes only documentation, `verify` runs the documentation checks (`./scripts/verify.sh --only unit:test_docs_assets`) instead of the whole gate.
 - Do not force-push or delete the default branch (`main`).
 - Include the command output summary from `./scripts/ci-local.sh` in your PR description.
 

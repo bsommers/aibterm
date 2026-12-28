@@ -73,7 +73,19 @@ def test_community_and_changelog_files_exist() -> None:
 
 
 def test_markdown_links_resolve() -> None:
-    for page in [ROOT / "README.md", ROOT / "AGENTS.md", *DOCS.rglob("*.md")]:
+    root_pages = [
+        ROOT / name
+        for name in (
+            "README.md",
+            "AGENTS.md",
+            "CHANGELOG.md",
+            "CODE_OF_CONDUCT.md",
+            "CONTRIBUTING.md",
+            "HANDOFF.md",
+            "SECURITY.md",
+        )
+    ]
+    for page in [*root_pages, *DOCS.rglob("*.md")]:
         for link in re.findall(r"\]\(([^)\s]+)\)", page.read_text(encoding="utf-8")):
             path = link.split("#", 1)[0]
             if path and not path.startswith(("http:", "https:", "mailto:")):
