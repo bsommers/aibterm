@@ -82,8 +82,8 @@ impl PtySession {
         // The daemon outlives whoever started it. Drop per-session identity variables it
         // inherited (e.g. started from inside Claude Code) so child agents don't think
         // they are nested in someone else's session. Its tokens are dropped too, so a
-        // session program is not handed one by accident. Explicit `env` below still wins;
-        // the daemon refuses credential variables there before it gets this far.
+        // session program is not handed one by accident. Explicit `env` below still wins:
+        // a caller that names a token there hands over its own, on purpose.
         for (k, _) in std::env::vars_os() {
             if k.to_str().is_some_and(is_scrubbed_env) {
                 cmd.env_remove(&k);
@@ -258,7 +258,7 @@ pub fn is_inherited_session_marker(name: &str) -> bool {
 /// Environment variables that carry a token for the daemon.
 pub const CREDENTIAL_ENV_VARS: &[&str] = &["AIBTERM_TOKEN", "AIBTERM_SCOPED_TOKENS"];
 
-pub fn is_credential_env(name: &str) -> bool {
+fn is_credential_env(name: &str) -> bool {
     CREDENTIAL_ENV_VARS.contains(&name)
 }
 

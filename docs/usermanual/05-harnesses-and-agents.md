@@ -62,9 +62,9 @@ aibterm agent list [--group my-group]
 
 Start `aibtermd` with repeatable `--scoped-token SCOPE:TOKEN` flags (or comma-separated `AIBTERM_SCOPED_TOKENS`) where `SCOPE` is `admin`, `agent`, or `readonly` to limit which commands a caller's token may send.
 
-Scopes guard against mistakes. They are not a security boundary against a hostile caller. An `agent` token can start programs and type into any session, so it can do anything the daemon's user can do. Every program running as that user, including every session, can reach the Unix socket and read the token file. Give mutually untrusted users separate OS accounts and separate daemons.
+Scopes guard against mistakes. They are not a security boundary against a hostile caller. An `agent` token can start programs and type into any session, so it can do anything the daemon's user can do. Every program running as that user, including every session, can reach the Unix socket and can get hold of a token (the token file, the daemon's command line, its environment). Give mutually untrusted users separate OS accounts and separate daemons.
 
-Session programs do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS` from the daemon, and a harness or swarm `env` entry that sets either one is refused.
+Session programs do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS` from the daemon, so an agent is not handed the admin token by accident. To let an agent call the daemon with a limited token, name it yourself in the harness or swarm `env`, for example `AIBTERM_TOKEN=<readonly token>`. When the daemon's own token came from `--auth-token` or `AIBTERM_TOKEN` there is no token file, and an `aibterm` client inside a session is refused unless you do this ([details](../running.md#environment)).
 
 See [permissions and tool arguments](../interfaces.md) before assigning scopes.
 

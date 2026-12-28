@@ -450,7 +450,6 @@ impl Session {
 
     pub fn spawn_spec(spec: SpawnSpec<'_>) -> anyhow::Result<Self> {
         aibterm_core::validate_size(spec.cols, spec.rows)?;
-        reject_credential_env(spec.env)?;
         let SpawnSpec {
             id,
             cwd,
@@ -1161,15 +1160,6 @@ fn short_session_stem(id: SessionId) -> String {
     } else {
         hex
     }
-}
-
-/// A daemon token must not be handed to a session through a request's `env`.
-/// Only the variable name appears in the error.
-pub(crate) fn reject_credential_env(env: &[(String, String)]) -> anyhow::Result<()> {
-    if let Some((name, _)) = env.iter().find(|(k, _)| aibterm_pty::is_credential_env(k)) {
-        anyhow::bail!("env `{name}` carries a daemon token and cannot be passed to a session");
-    }
-    Ok(())
 }
 
 fn resolve_shim_bin() -> anyhow::Result<PathBuf> {

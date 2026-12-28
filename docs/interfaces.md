@@ -77,12 +77,12 @@ The response echoes `id` and includes `v` and `result`. The `result.ok` discrimi
 See [the permission match](../crates/aibterm-daemon/src/server.rs). Scopes limit which commands a token may send. They protect against mistakes by a well-meaning caller. They are not a security boundary against a hostile one:
 
 - An `agent` token can start programs and type into any session, so it can do anything the daemon's user can do.
-- Every program running as the daemon's user, including the program in every session, can reach the Unix socket and read the token file (`auth.token`). A client on the Unix socket that has no token of its own may use that file, which holds the admin token.
+- Every program running as the daemon's user, including the program in every session, can reach the Unix socket and can get hold of a token: from the token file (`auth.token`, which holds the admin token when the daemon generated it), from the daemon's command line in the process list, or on Linux from the daemon's environment under `/proc`. A client on the Unix socket that has no token of its own uses the token file.
 - Sessions have no owners and no operating-system isolation from each other. Screen reads and dead-letter listings can expose sensitive content.
 
 Mutually untrusted users need separate OS accounts and separate daemons.
 
-Programs that the daemon starts do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS`, and a harness or swarm request that sets either in `env` is refused. This avoids handing a token to a program by accident; it does not stop a program from reading `auth.token`.
+Programs that the daemon starts do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS` from it. This avoids handing a token to a program by accident; it does not stop a program from finding one as described above. A caller that wants a session's program to hold a token names it in the request's `env` (harness options or a swarm agent's `env`): that value is the caller's own and reaches the program. Prefer a `readonly` or `agent` token there. See [environment](running.md#environment) for what this means for `aibterm` clients run inside a session.
 
 Local clients on the Unix socket that were given no token use the token in `auth.token` automatically (the file must be a regular file owned by the caller with mode `0600`); TCP clients must be given the token (`AIBTERM_TOKEN`).
 

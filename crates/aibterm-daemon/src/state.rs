@@ -1746,8 +1746,6 @@ async fn dispatch_inner(
             // Refuse the whole launch before any agent is started.
             for agent in &expanded {
                 aibterm_core::validate_size(agent.cols.unwrap_or(80), agent.rows.unwrap_or(24))?;
-                crate::session::reject_credential_env(&agent.env)
-                    .map_err(|e| AibError::msg(e.to_string()))?;
             }
             let cwds: Vec<Option<PathBuf>> = expanded
                 .iter()

@@ -319,9 +319,10 @@ async fn unauthenticated_tcp_peers_cannot_starve_the_unix_socket() {
     let mut watcher = d.client_as(Some("adm-tok")).await;
     let deadline = std::time::Instant::now() + LIMIT;
     let mut idle = Vec::new();
-    // Keep adding peers until every slot is held (an early one can be shed
-    // while the startup probe still owns a permit). Bounded, because a fixed
-    // daemon may never count them against this limit.
+    // Keep adding peers until every TCP slot is held: four of them, next to
+    // the watcher's own connection (an early peer can be shed while the
+    // startup probe still owns a permit). Bounded, because a daemon with one
+    // shared pool never gets that far.
     while idle.len() < 50 {
         match std::net::TcpStream::connect(&addr) {
             Ok(s) => idle.push(s),
@@ -329,7 +330,7 @@ async fn unauthenticated_tcp_peers_cannot_starve_the_unix_socket() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         match call(&mut watcher, Command::DaemonHealth).await {
-            CommandResult::DaemonHealth(h) if h.connections_active >= 4 => break,
+            CommandResult::DaemonHealth(h) if h.connections_active >= 5 => break,
             _ => {}
         }
     }

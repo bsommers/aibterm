@@ -1,4 +1,5 @@
-//! Programs started by the daemon must not inherit its tokens.
+//! Programs started by the daemon must not inherit its tokens; a caller may
+//! still name one for a program on purpose.
 
 #![cfg(unix)]
 
@@ -188,49 +189,80 @@ async fn session_programs_do_not_inherit_daemon_tokens() {
 
 #[tokio::test]
 async fn shim_session_programs_do_not_inherit_daemon_tokens() {
+    let shim = shim_bin();
+    tokens_are_withheld(&[("AIBTERM_PTY_BACKEND", "shim"), ("AIBTERM_SHIM_BIN", &shim)]).await;
+}
+
+fn shim_bin() -> String {
     let shim = Path::new(env!("CARGO_BIN_EXE_aibtermd")).with_file_name("aibterm-shim");
     assert!(
         shim.is_file(),
         "missing {}: run `cargo build -p aibterm-shim` first",
         shim.display()
     );
-    let shim = shim.display().to_string();
-    tokens_are_withheld(&[("AIBTERM_PTY_BACKEND", "shim"), ("AIBTERM_SHIM_BIN", &shim)]).await;
+    shim.display().to_string()
+}
+
+/// A caller may hand a session a token on purpose: an entry in the request's
+/// `env` is the caller's own value. It reaches the program in place of what
+/// the daemon holds, and it is not written to disk.
+async fn a_named_token_is_handed_over(extra: &[(&str, &str)]) {
+    let bin = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let given = dumper(bin.path(), "given", out.path());
+    let mut env = vec![("AIBTERM_TOKEN", ADMIN), ("AIBTERM_SCOPED_TOKENS", SCOPED)];
+    env.extend_from_slice(extra);
+    let d = Daemon::start_with(&env);
+    let mut c = d.client_as(Some(ADMIN)).await;
+    let id = spawn(
+        &mut c,
+        Command::HarnessSpawn {
+            kind: HarnessKind::Shell,
+            opts: HarnessOpts {
+                cwd: Some(tmp()),
+                args: vec!["-c".into(), format!("exec {given}")],
+                env: vec![("AIBTERM_TOKEN".into(), "handed-over-value".into())],
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    let seen = dumps(out.path(), "given", false, 1).await;
+    assert!(
+        seen[0]
+            .lines()
+            .any(|l| l == "AIBTERM_TOKEN=handed-over-value"),
+        "the named token did not reach the program"
+    );
+    assert!(
+        !seen[0].contains("secret-value") && !seen[0].contains("AIBTERM_SCOPED_TOKENS"),
+        "a daemon token reached the program"
+    );
+    let journal = d.path().join("sessions.json");
+    let deadline = Instant::now() + LIMIT;
+    while !std::fs::read_to_string(&journal).is_ok_and(|j| j.contains(&id.to_string())) {
+        assert!(
+            Instant::now() < deadline,
+            "the session was never journalled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let journalled = std::fs::read_to_string(&journal).unwrap();
+    assert!(
+        !journalled.contains("handed-over-value"),
+        "token in journal"
+    );
+    call(&mut c, Command::SessionKill { id }).await;
 }
 
 #[tokio::test]
-async fn a_request_that_passes_a_token_variable_is_refused() {
-    let d = Daemon::start();
-    let mut c = d.client().await;
-    for name in ["AIBTERM_TOKEN", "AIBTERM_SCOPED_TOKENS"] {
-        let r = call(
-            &mut c,
-            Command::HarnessSpawn {
-                kind: HarnessKind::Shell,
-                opts: HarnessOpts {
-                    cwd: Some(tmp()),
-                    env: vec![(name.into(), "passed-value".into())],
-                    ..Default::default()
-                },
-            },
-        )
+async fn a_token_named_in_a_request_reaches_the_program() {
+    a_named_token_is_handed_over(&[]).await;
+}
+
+#[tokio::test]
+async fn a_token_named_in_a_request_reaches_the_shim_program() {
+    let shim = shim_bin();
+    a_named_token_is_handed_over(&[("AIBTERM_PTY_BACKEND", "shim"), ("AIBTERM_SHIM_BIN", &shim)])
         .await;
-        assert!(
-            matches!(&r, CommandResult::Error { message }
-                if message.contains(name) && !message.contains("passed-value")),
-            "{r:?}"
-        );
-        // One bad agent refuses the whole swarm, before anything starts.
-        let spec = SwarmSpec::from_toml_str(&format!(
-            "[[agents]]\nid = \"ok\"\nharness = \"shell\"\n\
-             [[agents]]\nid = \"bad\"\nharness = \"shell\"\nenv = [\"{name}=passed-value\"]"
-        ))
-        .unwrap();
-        let r = call(&mut c, Command::SwarmLaunch { spec }).await;
-        assert!(
-            matches!(&r, CommandResult::Error { message } if message.contains(name)),
-            "{r:?}"
-        );
-    }
-    assert!(sessions(&mut c).await.is_empty());
 }
