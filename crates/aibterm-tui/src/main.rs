@@ -2,8 +2,8 @@ use aibterm_client::{Client, ConnectOpts};
 use aibterm_core::*;
 use anyhow::Result;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -34,6 +34,8 @@ struct App {
     cache: std::collections::HashMap<SessionId, (u64, String)>,
     /// Current terminal dimensions (cols, rows).
     term_size: (u16, u16),
+    /// Last fetched daemon layout tree, when available.
+    layout: Option<LayoutSpec>,
     /// Last sent size per session so `SessionResize` only fires on change.
     last_sizes: std::collections::HashMap<SessionId, (u16, u16)>,
     /// Timestamp of the last `SessionList` poll.
@@ -143,8 +145,7 @@ impl App {
                 }
             }
             PalAction::Layout(mode) => {
-                let _ = self.client.call(Command::LayoutAuto { mode }).await?;
-                self.status = "layout updated".into();
+                self.set_auto_layout(mode, "layout updated").await?;
             }
             PalAction::SaveLayout => {
                 let _ = self
@@ -189,6 +190,7 @@ impl App {
                     )
                     .await?;
                     self.focus = 0;
+                    self.layout = None;
                     self.cache.clear();
                     self.last_sizes.clear();
                     self.refresh().await?;
@@ -223,6 +225,7 @@ async fn main() -> Result<()> {
         cache: Default::default(),
         confirm: None,
         term_size,
+        layout: None,
         last_sizes: Default::default(),
         last_session_list: Instant::now(),
     };
@@ -231,20 +234,47 @@ async fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    if let Err(e) = set_terminal_modes(&mut stdout, true) {
+        let _ = disable_raw_mode();
+        return Err(e.into());
+    }
+    let _terminal_guard = TerminalGuard;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let result = run_loop(&mut terminal, &mut app).await;
-
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    drop(terminal);
+    drop(_terminal_guard);
     result
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = set_terminal_modes(&mut stdout, false);
+        let _ = execute!(stdout, crossterm::cursor::Show);
+    }
+}
+
+fn set_terminal_modes(w: &mut impl io::Write, enable: bool) -> io::Result<()> {
+    if enable {
+        execute!(
+            w,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )
+    } else {
+        execute!(
+            w,
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        )
+    }
 }
 
 fn is_connection_error(e: &anyhow::Error) -> bool {
@@ -367,38 +397,19 @@ async fn run_loop_inner(
                                 }
                             }
                             KeyCode::Char('%') => {
-                                let _ = app
-                                    .client
-                                    .call(Command::LayoutAuto {
-                                        mode: AutoLayoutMode::Tile,
-                                    })
+                                app.set_auto_layout(AutoLayoutMode::Tile, "layout: tile")
                                     .await?;
-                                app.status = "layout: tile".into();
                             }
                             KeyCode::Char('"') => {
-                                let _ = app
-                                    .client
-                                    .call(Command::LayoutAuto {
-                                        mode: AutoLayoutMode::Grid,
-                                    })
+                                app.set_auto_layout(AutoLayoutMode::Grid, "layout: grid")
                                     .await?;
-                                app.status = "layout: grid".into();
                             }
                             KeyCode::Char('s') => {
-                                let _ = app
-                                    .client
-                                    .call(Command::LayoutAuto {
-                                        mode: AutoLayoutMode::Stack,
-                                    })
+                                app.set_auto_layout(AutoLayoutMode::Stack, "layout: stack")
                                     .await?;
-                                app.status = "layout: stack".into();
                             }
                             KeyCode::Char('g') => {
-                                let _ = app
-                                    .client
-                                    .call(Command::LayoutAuto {
-                                        mode: AutoLayoutMode::Grid,
-                                    })
+                                app.set_auto_layout(AutoLayoutMode::Grid, "layout: grid")
                                     .await?;
                             }
                             KeyCode::Char('w') => {
@@ -464,34 +475,45 @@ async fn run_loop_inner(
                         }
                     }
                 }
+                Event::Paste(text) => {
+                    let focused = app.sessions.get(app.focus).map(|s| s.id);
+                    let action = plan_paste(
+                        app.help,
+                        app.context_menu.is_some(),
+                        app.confirm.is_some(),
+                        app.palette.is_some(),
+                        focused,
+                        text,
+                    );
+                    if !matches!(action, PasteAction::Ignore) {
+                        app.prefix = false;
+                    }
+                    match action {
+                        PasteAction::Ignore => {}
+                        PasteAction::PaletteQuery(sanitized) => {
+                            if let Some(pal) = app.palette.as_mut() {
+                                pal.query.push_str(&sanitized);
+                                pal.sel = 0;
+                            }
+                        }
+                        PasteAction::SessionPaste { id, text } => {
+                            let _ = app.client.call(Command::SessionPaste { id, text }).await?;
+                        }
+                    }
+                }
                 Event::Mouse(m) => match m.kind {
                     MouseEventKind::Down(MouseButton::Right) => {
                         app.context_menu = Some((m.column, m.row));
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
                         app.context_menu = None;
-                        // Focus pane by rough column split.
-                        if !app.sessions.is_empty() {
-                            let idx = (m.column as usize * app.sessions.len()
-                                / terminal.size()?.width.max(1) as usize)
-                                .min(app.sessions.len() - 1);
-                            app.focus = idx;
-                        }
-                    }
-                    MouseEventKind::Drag(MouseButton::Left) => {
-                        // Drag = reorder via UiAction
-                        if let Some(s) = app.sessions.get(app.focus).cloned() {
-                            let target = (m.column as usize / 20).min(app.sessions.len());
-                            let _ = app
-                                .client
-                                .call(Command::Ui {
-                                    action: UiAction::DragSession {
-                                        session_id: s.id,
-                                        target_index: target,
-                                    },
-                                })
-                                .await?;
-                            app.refresh().await?;
+                        let size = terminal.size()?;
+                        let area = Rect::new(0, 0, size.width, size.height);
+                        let panes = app.visible_panes(area);
+                        if let Some(id) = pane_at(&panes, m.column, m.row) {
+                            if let Some(idx) = app.sessions.iter().position(|s| s.id == id) {
+                                app.focus = idx;
+                            }
                         }
                     }
                     _ => {}
@@ -512,6 +534,19 @@ async fn run_loop_inner(
 }
 
 impl App {
+    async fn set_auto_layout(&mut self, mode: AutoLayoutMode, label: &str) -> Result<()> {
+        if let CommandResult::Layout(spec) = self.client.call(Command::LayoutAuto { mode }).await? {
+            self.layout = Some(spec);
+            self.sync_sizes().await?;
+        }
+        self.status = label.into();
+        Ok(())
+    }
+
+    fn visible_panes(&self, area: Rect) -> Vec<(SessionId, Rect)> {
+        layout_panes(self.layout.as_ref(), &self.sessions, area)
+    }
+
     async fn refresh_session_list(&mut self) -> Result<bool> {
         self.last_session_list = Instant::now();
         let prev_ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
@@ -530,8 +565,15 @@ impl App {
             CommandResult::Error { message } => self.status = message,
             _ => {}
         }
+        let mut layout_changed = false;
+        if let CommandResult::Layout(spec) = self.client.call(Command::LayoutGet).await? {
+            if self.layout.as_ref() != Some(&spec) {
+                self.layout = Some(spec);
+                layout_changed = true;
+            }
+        }
         let next_ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
-        let changed = prev_ids != next_ids;
+        let changed = prev_ids != next_ids || layout_changed;
         if changed {
             self.sync_sizes().await?;
         }
@@ -544,14 +586,13 @@ impl App {
     }
 
     async fn sync_sizes(&mut self) -> Result<()> {
-        let ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
-        self.last_sizes.retain(|id, _| ids.contains(id));
-        if ids.is_empty() {
+        let live_ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
+        self.last_sizes.retain(|id, _| live_ids.contains(id));
+        if live_ids.is_empty() {
             return Ok(());
         }
         let area = Rect::new(0, 0, self.term_size.0, self.term_size.1);
-        let rects = pane_rects(area, ids.len());
-        for (id, rect) in ids.into_iter().zip(rects) {
+        for (id, rect) in self.visible_panes(area) {
             let (cols, rows) = inner_grid_size(rect);
             if self.last_sizes.get(&id) != Some(&(cols, rows)) {
                 let _ = self
@@ -645,6 +686,7 @@ impl App {
             let wait = match connect_res {
                 Ok(c) => {
                     self.client = c;
+                    self.layout = None;
                     self.cache.clear();
                     self.last_sizes.clear();
                     self.refresh().await?;
@@ -736,19 +778,146 @@ impl App {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PasteAction {
+    Ignore,
+    PaletteQuery(String),
+    SessionPaste { id: SessionId, text: String },
+}
+
+fn plan_paste(
+    help: bool,
+    context_menu: bool,
+    confirm: bool,
+    palette_open: bool,
+    focused: Option<SessionId>,
+    text: String,
+) -> PasteAction {
+    if text.is_empty() || help || context_menu || confirm {
+        return PasteAction::Ignore;
+    }
+    if palette_open {
+        let sanitized: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        if sanitized.is_empty() {
+            PasteAction::Ignore
+        } else {
+            PasteAction::PaletteQuery(sanitized)
+        }
+    } else if let Some(id) = focused {
+        PasteAction::SessionPaste { id, text }
+    } else {
+        PasteAction::Ignore
+    }
+}
+
+fn content_area(area: Rect) -> Rect {
+    Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(area)[0]
+}
+
+fn split_rect(rect: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect) {
+    let r = if ratio.is_finite() {
+        ratio.clamp(0.05, 0.95)
+    } else {
+        0.5
+    };
+    let (direction, total) = match dir {
+        // Match the GUI layout view: Horizontal splits top/bottom; Vertical splits left/right.
+        SplitDir::Horizontal => (Direction::Vertical, rect.height),
+        SplitDir::Vertical => (Direction::Horizontal, rect.width),
+    };
+    let first = if total <= 1 {
+        total
+    } else {
+        ((total as f32 * r).round() as u16).clamp(1, total - 1)
+    };
+    let parts = Layout::default()
+        .direction(direction)
+        .constraints([Constraint::Length(first), Constraint::Min(0)])
+        .split(rect);
+    (parts[0], parts[1])
+}
+
+fn collect_layout_panes(
+    node: &LayoutNode,
+    rect: Rect,
+    live: &[SessionId],
+    out: &mut Vec<(SessionId, Rect)>,
+) {
+    match node {
+        LayoutNode::Pane { session_id } => {
+            if let Some(id) = session_id {
+                if live.contains(id) {
+                    out.push((*id, rect));
+                }
+            }
+        }
+        LayoutNode::Split {
+            dir,
+            ratio,
+            children,
+        } => {
+            let (first, second) = split_rect(rect, *dir, *ratio);
+            collect_layout_panes(&children.0, first, live, out);
+            collect_layout_panes(&children.1, second, live, out);
+        }
+        LayoutNode::Stack { panes, active } => {
+            if !panes.is_empty() {
+                let idx = (*active).min(panes.len() - 1);
+                collect_layout_panes(&panes[idx], rect, live, out);
+            }
+        }
+    }
+}
+
+/// Resolve visible session panes from the daemon layout, falling back to equal columns.
+fn layout_panes(
+    layout: Option<&LayoutSpec>,
+    sessions: &[SessionInfo],
+    area: Rect,
+) -> Vec<(SessionId, Rect)> {
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    if let Some(spec) = layout {
+        let live: Vec<SessionId> = sessions.iter().map(|s| s.id).collect();
+        let mut out = Vec::new();
+        collect_layout_panes(&spec.root, content_area(area), &live, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    sessions
+        .iter()
+        .zip(pane_rects(area, sessions.len()))
+        .map(|(s, r)| (s.id, r))
+        .collect()
+}
+
+fn pane_at(panes: &[(SessionId, Rect)], col: u16, row: u16) -> Option<SessionId> {
+    panes
+        .iter()
+        .find(|(_, r)| {
+            col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
+        })
+        .map(|(id, _)| *id)
+}
+
 fn pane_rects(area: Rect, n: usize) -> Vec<Rect> {
     if n == 0 {
         return Vec::new();
     }
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
-        .split(area);
+    let content = content_area(area);
     let constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Ratio(1, n as u32)).collect();
     Layout::default()
         .direction(Direction::Horizontal)
         .constraints(constraints)
-        .split(chunks[0])
+        .split(content)
         .to_vec()
 }
 
@@ -770,32 +939,31 @@ fn ui(f: &mut Frame, app: &App) {
             .block(Block::default().borders(Borders::ALL).title("aibterm"));
         f.render_widget(p, chunks[0]);
     } else {
-        let panes = pane_rects(f.area(), app.sessions.len());
-        for (i, area) in panes.iter().enumerate() {
-            let title = app
-                .sessions
-                .get(i)
-                .map(|s| {
-                    format!(
-                        "{}{}",
-                        if i == app.focus { "▶ " } else { "" },
-                        &s.id.to_string()[..8]
-                    )
-                })
-                .unwrap_or_default();
-            let border = if i == app.focus {
+        let panes = app.visible_panes(f.area());
+        for (id, area) in panes {
+            let idx = app.sessions.iter().position(|s| s.id == id);
+            let focused = idx == Some(app.focus);
+            let title = format!(
+                "{}{}",
+                if focused { "▶ " } else { "" },
+                &id.to_string()[..8]
+            );
+            let border = if focused {
                 Style::default().fg(Color::Cyan)
             } else {
                 Style::default()
             };
-            let body = app.screens.get(i).cloned().unwrap_or_default();
+            let body = idx
+                .and_then(|i| app.screens.get(i))
+                .cloned()
+                .unwrap_or_default();
             let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .title(title)
                     .border_style(border),
             );
-            f.render_widget(p, *area);
+            f.render_widget(p, area);
         }
     }
 
@@ -1096,5 +1264,180 @@ mod palette_tests {
         assert_eq!(two[0].width + two[1].width, 100);
         assert_eq!(two[0].height, 29);
         assert_eq!(inner_grid_size(two[0]), (48, 27));
+    }
+
+    fn fake_session(id: SessionId) -> SessionInfo {
+        SessionInfo {
+            id,
+            title: String::new(),
+            cwd: "/tmp".into(),
+            pwd: None,
+            cols: 80,
+            rows: 24,
+            alive: true,
+            harness: None,
+            created_at: String::new(),
+            agent_meta: AgentMeta::default(),
+        }
+    }
+
+    #[test]
+    fn layout_panes_renders_split_directions_and_ratio() {
+        let a = SessionId::new();
+        let b = SessionId::new();
+        let sessions = vec![fake_session(a), fake_session(b)];
+        let area = Rect::new(0, 0, 100, 21);
+
+        // Horizontal split divides top/bottom (matches GUI layout view).
+        let h_spec = LayoutSpec {
+            name: None,
+            root: LayoutNode::Split {
+                dir: SplitDir::Horizontal,
+                ratio: 0.4,
+                children: Box::new((
+                    LayoutNode::Pane {
+                        session_id: Some(a),
+                    },
+                    LayoutNode::Pane {
+                        session_id: Some(b),
+                    },
+                )),
+            },
+            focused: Some(a),
+        };
+        let h_panes = layout_panes(Some(&h_spec), &sessions, area);
+        assert_eq!(h_panes.len(), 2);
+        assert_eq!(h_panes[0], (a, Rect::new(0, 0, 100, 8)));
+        assert_eq!(h_panes[1], (b, Rect::new(0, 8, 100, 12)));
+        assert_eq!(pane_at(&h_panes, 50, 3), Some(a));
+        assert_eq!(pane_at(&h_panes, 50, 15), Some(b));
+
+        // Vertical split divides left/right.
+        let v_spec = LayoutSpec {
+            name: None,
+            root: LayoutNode::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.3,
+                children: Box::new((
+                    LayoutNode::Pane {
+                        session_id: Some(a),
+                    },
+                    LayoutNode::Pane {
+                        session_id: Some(b),
+                    },
+                )),
+            },
+            focused: Some(b),
+        };
+        let v_panes = layout_panes(Some(&v_spec), &sessions, area);
+        assert_eq!(v_panes.len(), 2);
+        assert_eq!(v_panes[0], (a, Rect::new(0, 0, 30, 20)));
+        assert_eq!(v_panes[1], (b, Rect::new(30, 0, 70, 20)));
+        assert_eq!(pane_at(&v_panes, 10, 5), Some(a));
+        assert_eq!(pane_at(&v_panes, 80, 5), Some(b));
+    }
+
+    #[test]
+    fn layout_panes_shows_active_stack_pane_and_falls_back_when_stale() {
+        let a = SessionId::new();
+        let b = SessionId::new();
+        let stale = SessionId::new();
+        let sessions = vec![fake_session(a), fake_session(b)];
+        let area = Rect::new(0, 0, 80, 25);
+
+        let stack = LayoutSpec {
+            name: None,
+            root: LayoutNode::Stack {
+                panes: vec![
+                    LayoutNode::Pane {
+                        session_id: Some(a),
+                    },
+                    LayoutNode::Pane {
+                        session_id: Some(b),
+                    },
+                ],
+                active: 99,
+            },
+            focused: Some(b),
+        };
+        let panes = layout_panes(Some(&stack), &sessions, area);
+        assert_eq!(panes, vec![(b, Rect::new(0, 0, 80, 24))]);
+
+        let stale_layout = LayoutSpec::single_pane(stale);
+        let fallback = layout_panes(Some(&stale_layout), &sessions, area);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].0, a);
+        assert_eq!(fallback[1].0, b);
+    }
+
+    #[test]
+    fn plan_paste_routes_multiline_text_and_respects_modals() {
+        let id = SessionId::new();
+        assert_eq!(
+            plan_paste(false, false, false, false, Some(id), "line1\nline2".into()),
+            PasteAction::SessionPaste {
+                id,
+                text: "line1\nline2".into(),
+            }
+        );
+        assert_eq!(
+            plan_paste(false, false, false, false, Some(id), String::new()),
+            PasteAction::Ignore
+        );
+        assert_eq!(
+            plan_paste(true, false, false, false, Some(id), "ls\n".into()),
+            PasteAction::Ignore
+        );
+        assert_eq!(
+            plan_paste(false, true, false, false, Some(id), "ls\n".into()),
+            PasteAction::Ignore
+        );
+        assert_eq!(
+            plan_paste(false, false, true, false, Some(id), "ls\n".into()),
+            PasteAction::Ignore
+        );
+        assert_eq!(
+            plan_paste(false, false, false, true, Some(id), "foo\r\nbar".into()),
+            PasteAction::PaletteQuery("foobar".into())
+        );
+        assert_eq!(
+            plan_paste(false, false, false, false, None, "hello".into()),
+            PasteAction::Ignore
+        );
+    }
+
+    #[test]
+    fn terminal_modes_toggle_bracketed_paste() {
+        let mut enabled = Vec::new();
+        set_terminal_modes(&mut enabled, true).unwrap();
+        let enabled_str = String::from_utf8(enabled).unwrap();
+        assert!(enabled_str.contains("\x1b[?2004h"));
+
+        let mut disabled = Vec::new();
+        set_terminal_modes(&mut disabled, false).unwrap();
+        let disabled_str = String::from_utf8(disabled).unwrap();
+        assert!(disabled_str.contains("\x1b[?2004l"));
+    }
+
+    #[test]
+    fn split_rect_handles_tiny_areas_and_bad_ratios() {
+        let zero = split_rect(Rect::new(0, 0, 0, 0), SplitDir::Vertical, 0.5);
+        assert_eq!(zero, (Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)));
+
+        let one = split_rect(Rect::new(2, 3, 1, 1), SplitDir::Horizontal, 0.5);
+        assert_eq!(one, (Rect::new(2, 3, 1, 1), Rect::new(2, 4, 1, 0)));
+
+        let nan = split_rect(Rect::new(0, 0, 100, 20), SplitDir::Vertical, f32::NAN);
+        assert_eq!(nan, (Rect::new(0, 0, 50, 20), Rect::new(50, 0, 50, 20)));
+
+        let low = split_rect(Rect::new(0, 0, 100, 20), SplitDir::Vertical, -2.0);
+        assert_eq!(low, (Rect::new(0, 0, 5, 20), Rect::new(5, 0, 95, 20)));
+
+        let high = split_rect(Rect::new(0, 0, 100, 20), SplitDir::Vertical, 5.0);
+        assert_eq!(high, (Rect::new(0, 0, 95, 20), Rect::new(95, 0, 5, 20)));
+
+        let max_rect = Rect::new(u16::MAX - 2, u16::MAX - 2, 10, 10);
+        let id = SessionId::new();
+        assert_eq!(pane_at(&[(id, max_rect)], u16::MAX, u16::MAX), None);
     }
 }
