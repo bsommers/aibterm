@@ -29,7 +29,11 @@ pub struct ResumePlan {
 }
 
 fn cli_supports_flag(program: &str, flag: &str) -> bool {
-    let Ok(out) = Command::new(program).arg("--help").output() else {
+    let mut probe = Command::new(program);
+    for name in aibterm_pty::CREDENTIAL_ENV_VARS {
+        probe.env_remove(name);
+    }
+    let Ok(out) = probe.arg("--help").output() else {
         return false;
     };
     let stdout = String::from_utf8_lossy(&out.stdout);

@@ -74,7 +74,15 @@ The response echoes `id` and includes `v` and `result`. The `result.ok` discrimi
 | `agent` | Read operations plus session creation, attachment, input, resizing and scrolling, checkpoint creation, mailbox operations (except live dead-letter replay), metadata updates and UI requests |
 | `admin` | All commands, including shutdown, session kill, restore, garbage collection, live dead-letter replay and swarm launch |
 
-See [the permission match](../crates/aibterm-daemon/src/server.rs). Scopes apply to commands across the daemon. They do not isolate individual sessions. Screen reads and dead-letter listings can expose sensitive content. Session input can execute shell commands as the daemon user. Use separate OS accounts for mutually untrusted operators.
+See [the permission match](../crates/aibterm-daemon/src/server.rs). Scopes limit which commands a token may send. They protect against mistakes by a well-meaning caller. They are not a security boundary against a hostile one:
+
+- An `agent` token can start programs and type into any session, so it can do anything the daemon's user can do.
+- Every program running as the daemon's user, including the program in every session, can reach the Unix socket and read the token file (`auth.token`). A client on the Unix socket that has no token of its own may use that file, which holds the admin token.
+- Sessions have no owners and no operating-system isolation from each other. Screen reads and dead-letter listings can expose sensitive content.
+
+Mutually untrusted users need separate OS accounts and separate daemons.
+
+Programs that the daemon starts do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS`, and a harness or swarm request that sets either in `env` is refused. This avoids handing a token to a program by accident; it does not stop a program from reading `auth.token`.
 
 Local clients on the Unix socket that were given no token use the token in `auth.token` automatically (the file must be a regular file owned by the caller with mode `0600`); TCP clients must be given the token (`AIBTERM_TOKEN`).
 

@@ -122,7 +122,7 @@ fn main() -> Result<()> {
             }
         }
 
-        let (conns, max_conns) = server::new_conns();
+        let conns = server::Conns::from_env();
         let state = Arc::new(Mutex::new(DaemonState::new(
             sock.display().to_string(),
             args.listen.clone(),
@@ -131,7 +131,6 @@ fn main() -> Result<()> {
             args.autocheckpoint_keep,
             args.pty_backend,
             conns.clone(),
-            max_conns,
             active_log.map(|p| p.display().to_string()),
         )?));
 

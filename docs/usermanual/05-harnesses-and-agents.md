@@ -60,7 +60,11 @@ aibterm agent list [--group my-group]
 
 ## Scoped tokens
 
-Start `aibtermd` with repeatable `--scoped-token SCOPE:TOKEN` flags (or comma-separated `AIBTERM_SCOPED_TOKENS`) where `SCOPE` is `admin`, `agent`, or `readonly` to restrict remote or agent callers.
+Start `aibtermd` with repeatable `--scoped-token SCOPE:TOKEN` flags (or comma-separated `AIBTERM_SCOPED_TOKENS`) where `SCOPE` is `admin`, `agent`, or `readonly` to limit which commands a caller's token may send.
+
+Scopes guard against mistakes. They are not a security boundary against a hostile caller. An `agent` token can start programs and type into any session, so it can do anything the daemon's user can do. Every program running as that user, including every session, can reach the Unix socket and read the token file. Give mutually untrusted users separate OS accounts and separate daemons.
+
+Session programs do not inherit `AIBTERM_TOKEN` or `AIBTERM_SCOPED_TOKENS` from the daemon, and a harness or swarm `env` entry that sets either one is refused.
 
 See [permissions and tool arguments](../interfaces.md) before assigning scopes.
 

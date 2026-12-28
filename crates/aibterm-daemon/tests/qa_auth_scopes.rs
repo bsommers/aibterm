@@ -2,8 +2,11 @@
 
 mod qa_common;
 
+use aibterm_client::{Client, ConnectOpts};
 use aibterm_core::*;
 use qa_common::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const ENV: &[(&str, &str)] = &[
     ("AIBTERM_TOKEN", "adm-tok"),
@@ -297,4 +300,90 @@ async fn scoped_tokens_alone_still_require_a_token() {
     assert!(is_error(&call(&mut anon, Command::SessionList).await));
     let mut ro = d.client_as(Some("ro-tok")).await;
     assert!(!is_error(&call(&mut ro, Command::SessionList).await));
+}
+
+#[tokio::test]
+async fn unauthenticated_tcp_peers_cannot_starve_the_unix_socket() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let d = Daemon::start_with(&[
+        ("AIBTERM_LISTEN", &addr),
+        ("AIBTERM_TOKEN", "adm-tok"),
+        ("AIBTERM_MAX_CONNECTIONS", "4"),
+    ]);
+    // An already connected admin watches the peers take up slots.
+    let mut watcher = d.client_as(Some("adm-tok")).await;
+    let deadline = std::time::Instant::now() + LIMIT;
+    let mut idle = Vec::new();
+    // Keep adding peers until every slot is held (an early one can be shed
+    // while the startup probe still owns a permit). Bounded, because a fixed
+    // daemon may never count them against this limit.
+    while idle.len() < 50 {
+        match std::net::TcpStream::connect(&addr) {
+            Ok(s) => idle.push(s),
+            Err(e) => assert!(std::time::Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        match call(&mut watcher, Command::DaemonHealth).await {
+            CommandResult::DaemonHealth(h) if h.connections_active >= 4 => break,
+            _ => {}
+        }
+    }
+    let mut admin = d.client_as(Some("adm-tok")).await;
+    let r = admin.call(Command::DaemonHealth).await;
+    assert!(
+        matches!(r, Ok(CommandResult::DaemonHealth(_))),
+        "{:?}",
+        r.map_err(|e| e.to_string())
+    );
+}
+
+#[tokio::test]
+async fn idle_unauthenticated_tcp_peers_are_closed_and_authenticated_ones_kept() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let d = Daemon::start_with(&[("AIBTERM_LISTEN", &addr), ("AIBTERM_TOKEN", "adm-tok")]);
+    let opts = ConnectOpts {
+        unix: None,
+        tcp: Some(addr.clone()),
+        auth_token: Some("adm-tok".into()),
+    };
+    // The TCP listener may come up just after the Unix socket.
+    let mut authed = Client::connect_retry(opts, LIMIT).await.unwrap();
+    let r = call(&mut authed, Command::DaemonStatus).await;
+    assert!(!is_error(&r), "{r:?}");
+
+    let connected = std::time::Instant::now();
+    let mut silent = TcpStream::connect(&addr).await.unwrap();
+    let mut half_line = TcpStream::connect(&addr).await.unwrap();
+    half_line.write_all(b"{\"v\":1,").await.unwrap();
+    let mut wrong_token = TcpStream::connect(&addr).await.unwrap();
+    wrong_token
+        .write_all(b"{\"v\":1,\"id\":1,\"cmd\":{\"cmd\":\"daemon_status\"},\"auth\":\"nope\"}\n")
+        .await
+        .unwrap();
+    for peer in [&mut silent, &mut half_line, &mut wrong_token] {
+        let mut sink = Vec::new();
+        // EOF or a reset both mean the daemon let go of the connection.
+        let _ = tokio::time::timeout(LIMIT, peer.read_to_end(&mut sink))
+            .await
+            .expect("unauthenticated connection was never closed");
+    }
+    assert!(connected.elapsed() >= std::time::Duration::from_secs(5));
+
+    // Idle for longer than the deadline, but it has authenticated.
+    let r = call(&mut authed, Command::DaemonHealth).await;
+    match r {
+        CommandResult::DaemonHealth(h) => assert_eq!(h.connections_active, 1, "{h:?}"),
+        other => panic!("{other:?}"),
+    }
+    drop(d);
 }
