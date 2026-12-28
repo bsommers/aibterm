@@ -840,7 +840,7 @@ async fn cmd_daemon(action: DaemonCmd, opts: ConnectOpts) -> Result<()> {
             let pid = daemon::start(&opts, listen.as_deref(), T).await?;
             println!("started aibtermd pid {pid}");
         }
-        DaemonCmd::Status => match daemon::status(&opts).await {
+        DaemonCmd::Status => match daemon::status(&opts).await? {
             Some(s) => println!(
                 "running: pid {} v{} sessions {} uptime {}s socket {}{}",
                 s.pid,
@@ -1044,7 +1044,7 @@ async fn cmd_health(opts: ConnectOpts, json: bool) -> Result<()> {
 /// Sessions die with the daemon, so require consent when any are running.
 async fn confirm_if_sessions(opts: &ConnectOpts, yes: bool, verb: &str) -> Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
-    let Some(s) = aibterm_client::daemon::status(opts).await else {
+    let Some(s) = aibterm_client::daemon::status(opts).await? else {
         return Ok(());
     };
     if s.session_count == 0 || yes {

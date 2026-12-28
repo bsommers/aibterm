@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import stat
+import subprocess
 import uuid
 
 
@@ -84,9 +86,67 @@ def test_tcp_requires_the_right_token(sandbox):
     tcp = ("--tcp", f"127.0.0.1:{port}")
     assert "auth" in sandbox.cli(*tcp, "status", check=False).stderr
     assert sandbox.json(*tcp, "--token", token, "status")["pid"] == sandbox.proc.pid
-    # A token on the TCP listener also protects the Unix socket.
-    sandbox.cli("status", check=False)
+    # A token on the TCP listener also protects the Unix socket; the local
+    # client presents the one in the token file.
+    with sandbox.rpc() as anonymous:
+        assert anonymous.call("session_list")["ok"] == "error"
+    assert sandbox.json("status")["pid"] == sandbox.proc.pid
     assert sandbox.json("status", env={"AIBTERM_TOKEN": token})["session_count"] == 0
+
+
+def test_daemon_start_with_listen_reports_success(sandbox):
+    listen = f"127.0.0.1:{free_port()}"
+    sandbox.cli("daemon", "start", "--listen", listen, check=True)
+
+
+def test_status_does_not_deny_a_running_daemon(sandbox):
+    start_tcp(sandbox)
+    done = sandbox.cli("daemon", "stop", "-y")
+    assert "was not running" not in done.stdout
+
+
+def test_a_refused_client_is_not_told_the_daemon_is_absent(sandbox):
+    start_tcp(sandbox)
+    wrong = {"AIBTERM_TOKEN": "wrong"}
+    for args in (("status",), ("daemon", "status"), ("daemon", "stop", "-y")):
+        done = sandbox.cli(*args, env=wrong, check=False)
+        output = done.stdout + done.stderr
+        assert "auth" in output and "not running" not in output, (args, output)
+    done = sandbox.cli("daemon", "start", env=wrong, check=False)
+    assert "is running" in done.stderr, done.stderr
+    assert sandbox.proc.poll() is None
+
+
+def test_the_token_file_is_never_sent_over_tcp(sandbox):
+    port = start_tcp(sandbox)
+    token = (sandbox.home / "auth.token").read_text()
+    assert token and os.access(sandbox.home / "auth.token", os.R_OK)
+    for args in (("status",), ("daemon", "status"), ("daemon", "stop", "-y")):
+        done = sandbox.cli("--tcp", f"127.0.0.1:{port}", *args, check=False)
+        assert "auth" in done.stdout + done.stderr, (args, done.stderr)
+    assert sandbox.proc.poll() is None
+
+    # What actually goes over the wire, as seen by a listener of our own.
+    with socket.socket() as fake:
+        fake.bind(("127.0.0.1", 0))
+        fake.listen()
+        fake.settimeout(20)
+        cli = subprocess.Popen(
+            [sandbox.binary("aibterm"), "--tcp", "127.0.0.1:%d" % fake.getsockname()[1], "status"],
+            env=sandbox.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            peer, _ = fake.accept()
+            with peer, peer.makefile("rb") as reader:
+                peer.settimeout(20)
+                line = reader.readline()
+        finally:
+            cli.kill()
+            cli.wait()
+    assert json.loads(line)["auth"] is None
+    assert token.strip().encode() not in line
 
 
 def test_scoped_tokens_limit_commands(sandbox):

@@ -188,3 +188,16 @@ def test_lazy_connect_starts_the_daemon_and_survives_restart(sandbox, mcp_factor
     assert client.ok("session_list")["sessions"][0]["id"] == sid
     sandbox.cli("daemon", "stop", "-y", check=True)
     assert client.ok("daemon_status")["session_count"] == 1
+
+
+def test_server_recovers_after_a_daemon_stall(daemon, mcp_factory):
+    client = mcp_factory()
+    client.initialize()
+    client.ok("daemon_status")
+    daemon.stall()
+    try:
+        failed, text = client.tool("daemon_status", timeout=60)  # 30s client limit
+    finally:
+        daemon.resume()
+    assert failed and "timed out" in text
+    client.ok("daemon_status")
