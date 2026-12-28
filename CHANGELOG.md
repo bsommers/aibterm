@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### CI
+- **The `verify` check reports on every pull request.** The workflow no longer filters pull requests by path, because a required check that never starts blocks the merge. For a pull request into `main` that changes only documentation (Markdown files, and `docs/` outside `docs/assets/`), `verify` now runs the documentation checks instead of the whole gate; before, such a pull request ran nothing. `scripts/ci-needs-gate.sh` decides, in the version on the base branch. `docs/interfaces.md` counts as code, because a test compiles it in. Any error in that decision runs the whole gate.
+
 ### Documentation and installation
 - Added the workspace guide, operations runbook and agent protocol reference. Updated the manual, Pages examples and built-in instructions to start the daemon before checking its reachability.
 - The installer now honors absolute and workspace-relative `CARGO_TARGET_DIR` values when locating release binaries.
