@@ -570,7 +570,7 @@ async fn mailbox_recv_inner(
             let (owed, mail_dir, dl_dir) = {
                 let st = state.lock().await;
                 (
-                    st.mailbox.owed_deletes(),
+                    st.mailbox.owed_deletes(&agent),
                     st.mailbox.dir().to_path_buf(),
                     st.mailbox.dead_letter_dir().to_path_buf(),
                 )
@@ -585,7 +585,7 @@ async fn mailbox_recv_inner(
                     st.mailbox.record_persistence_failure();
                     return Err(e);
                 }
-                st.mailbox.clear_owed_deletes();
+                st.mailbox.clear_owed_deletes(&agent);
             }
             let (staged, next_exp) = {
                 let mut st = state.lock().await;
@@ -660,6 +660,7 @@ async fn mailbox_recv_inner(
 pub async fn settle_delivery(state: &Arc<Mutex<DaemonState>>, msg: Unconfirmed, written: bool) {
     let mail_io = state.lock().await.mailbox_io_lock.clone();
     let _io_guard = mail_io.lock().await;
+    let to = msg.original.to.clone();
     let (mail_dir, dl_dir) = {
         let mut st = state.lock().await;
         if !written {
@@ -677,14 +678,14 @@ pub async fn settle_delivery(state: &Arc<Mutex<DaemonState>>, msg: Unconfirmed, 
     };
     let path = path.clone();
     let op = msg.delete;
-    // The reply is already sent, so the next receive reports a failure.
+    // The reply is already sent, so the recipient's next receive reports a failure.
     if run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op]))
         .await
         .is_err()
     {
         let mut st = state.lock().await;
         st.mailbox.record_persistence_failure();
-        st.mailbox.owe_delete(path);
+        st.mailbox.owe_delete(&to, path);
     }
 }
 

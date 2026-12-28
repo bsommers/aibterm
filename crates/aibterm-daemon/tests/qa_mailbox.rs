@@ -333,6 +333,14 @@ async fn health(c: &mut Client) -> DaemonHealth {
     }
 }
 
+async fn wait_connections(c: &mut Client, want: usize) {
+    let deadline = Instant::now() + LIMIT;
+    while health(c).await.connections_active != want {
+        assert!(Instant::now() < deadline, "never {want} connections");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 const PARKED_RECV: &[u8] =
     b"{\"v\":1,\"id\":1,\"cmd\":{\"cmd\":\"mailbox_recv\",\"agent\":\"a\",\"wait_ms\":20000}}\n";
 
@@ -342,6 +350,8 @@ async fn disconnected_waiter_does_not_swallow_mail() {
     let mut c = d.client().await;
     let mut gone = d.raw().await;
     gone.send(PARKED_RECV).await;
+    // The daemon must have the waiter's connection before it is abandoned.
+    wait_connections(&mut c, 2).await;
     drop(gone);
     // Wait for the daemon to finish with the abandoned connection. Give up
     // quietly so that a swallowed message fails the assertion below.
@@ -364,14 +374,13 @@ async fn mail_whose_reply_cannot_be_written_stays_deliverable() {
     let mut gone = d.raw().await;
     gone.send(PARKED_RECV).await;
     gone.send(PARKED_RECV).await;
+    // The daemon must have the waiter's connection before it is abandoned,
+    // or the message below could be received before the waiter exists.
+    wait_connections(&mut c, 2).await;
     drop(gone);
     let sent = send(&mut c, "a", "precious").await;
     // The abandoned connection ends once its write has failed.
-    let deadline = Instant::now() + LIMIT;
-    while health(&mut c).await.connections_active > 1 {
-        assert!(Instant::now() < deadline, "abandoned waiter never ended");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_connections(&mut c, 1).await;
     let got = recv(&mut c, "a", None).await;
     assert_eq!(got.map(|e| e.id), Some(sent.id));
 }
@@ -403,6 +412,37 @@ async fn receive_that_cannot_delete_is_reported_by_the_next_receive() {
     assert!(is_error(&r), "{r:?}");
     assert_eq!(recv(&mut c, "a", None).await.unwrap().subject, "second");
     assert!(recv(&mut c, "a", None).await.is_none());
+}
+
+/// A message file that cannot be deleted holds up its own recipient only.
+#[tokio::test]
+async fn an_undeletable_message_holds_up_only_its_recipient() {
+    let d = Daemon::start();
+    let mut c = d.client().await;
+    let stuck = send(&mut c, "a", "stuck").await;
+    send(&mut c, "a", "later").await;
+    // A directory that is not empty cannot be removed as a file.
+    let file = d.path().join("mail").join(format!("{}.json", stuck.id));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("keep"), "").unwrap();
+    assert_eq!(recv(&mut c, "a", None).await.unwrap().subject, "stuck");
+
+    send(&mut c, "b", "other").await;
+    assert_eq!(recv(&mut c, "b", None).await.unwrap().subject, "other");
+    let r = call(
+        &mut c,
+        Command::MailboxRecv {
+            agent: to("a"),
+            wait_ms: None,
+            lease_ms: None,
+        },
+    )
+    .await;
+    assert!(is_error(&r), "{r:?}");
+
+    std::fs::remove_dir_all(&file).unwrap();
+    assert_eq!(recv(&mut c, "a", None).await.unwrap().subject, "later");
 }
 
 /// Every round races a nack-with-requeue against a receive of the same message,
