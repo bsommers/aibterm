@@ -480,6 +480,78 @@ async fn respawn_survives_a_removed_directory() {
 }
 
 #[tokio::test]
+async fn a_restore_without_the_saved_directory_passes_no_saved_argument() {
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("args");
+    // A stand-in `claude` that records the arguments of each start.
+    script(
+        bin.path(),
+        "claude",
+        &format!(
+            "case \"$1\" in --help) echo ' --resume --continue'; exit 0;; esac\n\
+             echo \"$*\" >> '{}'\nexec sleep 30",
+            log.display()
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let d = Daemon::start_with(&[("PATH", path.as_str())]);
+    let mut c = d.client().await;
+    let dir = tempfile::tempdir().unwrap();
+    let starts = |want: usize| {
+        let log = log.clone();
+        async move {
+            let deadline = Instant::now() + LIMIT;
+            loop {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if text.ends_with('\n') && text.lines().count() >= want {
+                    return text.lines().map(str::to_string).collect::<Vec<_>>();
+                }
+                assert!(Instant::now() < deadline, "starts: {text:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let spawn = Command::HarnessSpawn {
+        kind: HarnessKind::Claude,
+        opts: HarnessOpts {
+            cwd: Some(dir.path().display().to_string()),
+            args: vec!["--add-dir".into(), "..".into()],
+            ..Default::default()
+        },
+    };
+    let CommandResult::Session(first) = call(&mut c, spawn).await else {
+        panic!("spawn failed");
+    };
+    starts(1).await;
+    let CommandResult::Checkpoint(saved) = call(
+        &mut c,
+        Command::CheckpointCreate {
+            session_id: first.id,
+            label: "moved".into(),
+            agent_meta: AgentMeta::default(),
+        },
+    )
+    .await
+    else {
+        panic!("checkpoint failed");
+    };
+    let restore = || Command::CheckpointRestore {
+        checkpoint_id: saved.id,
+    };
+    let r = call(&mut c, restore()).await;
+    assert!(!is_error(&r), "{r:?}");
+    assert_eq!(starts(2).await[1], "--add-dir .. --continue");
+    dir.close().unwrap();
+    let r = call(&mut c, restore()).await;
+    assert!(!is_error(&r), "{r:?}");
+    assert_eq!(starts(3).await[2], "--continue");
+}
+
+#[tokio::test]
 async fn partial_meta_update_keeps_restart_policy() {
     let d = Daemon::start();
     let mut c = d.client().await;
