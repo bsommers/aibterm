@@ -1,8 +1,12 @@
 //! Portable PTY wrapper (macOS/Linux first).
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+#[cfg(unix)]
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -64,6 +68,9 @@ impl PtySession {
                 cwd.display()
             )));
         }
+        // `portable-pty` loses exec errors and looks for a bare name in `cwd` before
+        // `PATH`, so the program is settled here.
+        let program_path = resolve_program(program, cwd, env)?;
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -74,7 +81,7 @@ impl PtySession {
             })
             .map_err(|e| PtyError::Message(e.to_string()))?;
 
-        let mut cmd = CommandBuilder::new(program);
+        let mut cmd = CommandBuilder::new(&program_path);
         cmd.cwd(cwd);
         for a in args {
             cmd.arg(a);
@@ -233,6 +240,106 @@ impl PtySession {
         }
         Ok(())
     }
+}
+
+/// The file to execute for `program` when started in `cwd` with `env` added.
+///
+/// A name without a slash is looked up in the `PATH` the program will run with,
+/// never in `cwd` unless `PATH` says so. A name with a slash is used as given,
+/// relative to `cwd`. Fails if the file cannot be executed: not a regular file,
+/// no execute permission, or a `#!` line naming such a file.
+#[cfg(unix)]
+pub fn resolve_program(program: &str, cwd: &Path, env: &[(String, String)]) -> PtyResult<PathBuf> {
+    let fail = |why: String| PtyError::Message(format!("cannot execute `{program}`: {why}"));
+    if program.is_empty() {
+        return Err(fail("the name is empty".into()));
+    }
+    if program.contains('/') {
+        check_executable(cwd, Path::new(program), 0).map_err(fail)?;
+        return Ok(PathBuf::from(program));
+    }
+    let path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let mut first_failure = None;
+    for dir in std::env::split_paths(&path) {
+        // A relative entry is relative to the program's working directory, and
+        // the result must keep a slash so it is not looked up a second time.
+        let candidate = if dir.is_absolute() {
+            dir.join(program)
+        } else {
+            Path::new(".").join(dir).join(program)
+        };
+        if !cwd.join(&candidate).is_file() {
+            continue;
+        }
+        match check_executable(cwd, &candidate, 0) {
+            Ok(()) => return Ok(candidate),
+            Err(why) => first_failure = first_failure.or(Some(why)),
+        }
+    }
+    Err(fail(
+        first_failure.unwrap_or_else(|| "not found in PATH".into()),
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn resolve_program(
+    program: &str,
+    _cwd: &Path,
+    _env: &[(String, String)],
+) -> PtyResult<PathBuf> {
+    Ok(PathBuf::from(program))
+}
+
+/// Whether `execve` can be expected to accept `file`, resolved against `cwd`.
+#[cfg(unix)]
+fn check_executable(cwd: &Path, file: &Path, depth: u8) -> Result<(), String> {
+    let full = cwd.join(file);
+    let shown = full.display();
+    let meta = std::fs::metadata(&full).map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    let c_path = CString::new(full.as_os_str().as_bytes())
+        .map_err(|_| "the path contains a NUL byte".to_string())?;
+    // SAFETY: `c_path` is a NUL-terminated string that outlives the call.
+    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+        return Err(format!("{shown}: {}", std::io::Error::last_os_error()));
+    }
+    let Some(interpreter) = shebang_interpreter(&full) else {
+        return Ok(());
+    };
+    // The kernel gives up on longer chains of scripts.
+    if depth >= 4 {
+        return Err(format!("{shown}: too many levels of `#!` interpreters"));
+    }
+    check_executable(cwd, &interpreter, depth + 1)
+        .map_err(|why| format!("interpreter of {shown}: {why}"))
+}
+
+/// The interpreter named by a `#!` line. `None` for anything else, including a
+/// file that may be executed but not read.
+#[cfg(unix)]
+fn shebang_interpreter(file: &Path) -> Option<PathBuf> {
+    let mut head = Vec::new();
+    // Linux reads this much of a file to find the line.
+    std::fs::File::open(file)
+        .ok()?
+        .take(256)
+        .read_to_end(&mut head)
+        .ok()?;
+    let name = head
+        .strip_prefix(b"#!")?
+        .split(|b| matches!(b, b'\n' | 0))
+        .next()?
+        .split(|b| matches!(b, b' ' | b'\t'))
+        .find(|word| !word.is_empty())?;
+    Some(PathBuf::from(OsStr::from_bytes(name)))
 }
 
 /// Environment variables that identify the *launching* agent/terminal session and must not

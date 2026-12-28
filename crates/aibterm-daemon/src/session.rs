@@ -615,6 +615,8 @@ impl Session {
         vt_snapshot: Option<Vec<u8>>,
     ) -> anyhow::Result<Self> {
         let shim_bin = resolve_shim_bin()?;
+        // Same lookup as the direct backend.
+        let program_path = aibterm_pty::resolve_program(program, cwd, env)?;
         let shims = aibterm_core::shims_dir();
         aibterm_core::ensure_private_dir(&shims)?;
         let short_id = short_session_stem(id);
@@ -643,7 +645,7 @@ impl Session {
             sock_path: sock_path.clone(),
             lock_path,
             nonce,
-            program: program.to_string(),
+            program: program_path.display().to_string(),
             args: args.iter().map(|s| (*s).to_string()).collect(),
             cwd: cwd.to_path_buf(),
             env: shim_env,

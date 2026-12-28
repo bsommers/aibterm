@@ -4,7 +4,9 @@
 #![cfg(unix)]
 
 use aibterm_client::{Client, ConnectOpts};
-use aibterm_core::{Command, CommandResult, ScreenMode, SessionId};
+use aibterm_core::{
+    Command, CommandResult, HarnessKind, HarnessOpts, ScreenMode, SessionId, SwarmSpec,
+};
 use aibterm_shim::{ShimClient, ShimError};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -44,11 +46,15 @@ impl ShimTestHome {
     }
 
     fn spawn_daemon(&self, extra_env: &[(&str, &str)]) -> Child {
+        self.spawn_daemon_on("shim", extra_env)
+    }
+
+    fn spawn_daemon_on(&self, backend: &str, extra_env: &[(&str, &str)]) -> Child {
         let mut cmd = ProcCommand::new(env!("CARGO_BIN_EXE_aibtermd"));
         cmd.arg("--socket")
             .arg(&self.sock)
             .arg("--pty-backend")
-            .arg("shim")
+            .arg(backend)
             .arg("--autocheckpoint-secs")
             .arg("0")
             .env("AIBTERM_HOME", &self.home)
@@ -469,5 +475,86 @@ async fn multi_session_ten_shims_survive_sigkill() {
     shutdown_daemon(&mut c2, &mut d2).await;
     for pid in pids {
         assert!(wait_pid_dead(pid, Duration::from_secs(5)));
+    }
+}
+
+/// Both backends look a program up the same way, and every request that starts
+/// one reports a program that cannot be executed.
+#[tokio::test]
+async fn unexecutable_programs_are_errors_on_both_backends() {
+    use std::os::unix::fs::PermissionsExt;
+    for backend in ["direct", "shim"] {
+        let env = ShimTestHome::new();
+        let script = |name: &str, text: &str| {
+            let file = env.home.join(name);
+            fs::write(&file, text).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            file.display().to_string()
+        };
+        let broken = script("broken", "#!/no/such/interpreter\n");
+        script("true", "#!/bin/sh\necho PLAN''TED; exec sleep 30\n");
+        let mut daemon = ChildGuard::new(env.spawn_daemon_on(backend, &[]));
+        let mut client = connect_retry(&env.sock).await;
+        let cwd = env.home.display().to_string();
+        let opts = |program_env: Vec<(String, String)>| HarnessOpts {
+            cwd: Some(cwd.clone()),
+            env: program_env,
+            ..Default::default()
+        };
+        let swarm = format!("[[agents]]\nid = \"a\"\nharness = \"{broken}\"\n");
+        for command in [
+            Command::SessionCreate {
+                cwd: cwd.clone(),
+                cols: 80,
+                rows: 24,
+                shell: Some(broken.clone()),
+            },
+            Command::HarnessSpawn {
+                kind: HarnessKind::Custom(broken.clone()),
+                opts: opts(Vec::new()),
+            },
+            // Only the session directory holds this name.
+            Command::HarnessSpawn {
+                kind: HarnessKind::Custom("broken".into()),
+                opts: opts(Vec::new()),
+            },
+            Command::SwarmLaunch {
+                spec: SwarmSpec::from_toml_str(&swarm).unwrap(),
+            },
+        ] {
+            let got = client.call(command.clone()).await;
+            let message = match got {
+                Ok(CommandResult::Error { message }) => message,
+                other => panic!("{backend} {command:?}: {other:?}"),
+            };
+            assert!(message.contains("cannot execute"), "{backend}: {message}");
+        }
+
+        // `true` comes from `PATH`, not from the script of that name in `cwd`.
+        let result = client
+            .call(Command::HarnessSpawn {
+                kind: HarnessKind::Custom("true".into()),
+                opts: opts(Vec::new()),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, CommandResult::Session(_)),
+            "{backend}: {result:?}"
+        );
+        // The `PATH` searched is the one the program is given.
+        let result = client
+            .call(Command::HarnessSpawn {
+                kind: HarnessKind::Custom("true".into()),
+                opts: opts(vec![("PATH".into(), cwd.clone())]),
+            })
+            .await
+            .unwrap();
+        let id = match result {
+            CommandResult::Session(info) => info.id,
+            other => panic!("{backend}: {other:?}"),
+        };
+        wait_for_screen_contains(&mut client, id, "PLANTED").await;
+        shutdown_daemon(&mut client, &mut daemon).await;
     }
 }
