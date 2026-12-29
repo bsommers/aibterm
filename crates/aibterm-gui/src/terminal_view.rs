@@ -1,6 +1,7 @@
 //! Styled VT cell-grid renderer, mouse selection, scrollback, and cursor painting.
 
 use crate::input::to_key_mods;
+use crate::links::Link;
 use crate::prefs::CursorStyle;
 use crate::rpc::PaneScreen;
 use crate::theme::ThemePalette;
@@ -92,6 +93,7 @@ pub enum TerminalContextAction {
 }
 
 pub struct TerminalPaintParams<'a> {
+    pub cwd: &'a str,
     pub session_id: SessionId,
     pub focus_id: Option<egui::Id>,
     pub screen: &'a PaneScreen,
@@ -153,7 +155,29 @@ pub fn paint_terminal_pane(ui: &mut Ui, params: TerminalPaintParams<'_>) -> Term
     painter.rect_filled(rect, CornerRadius::ZERO, bg_color);
 
     let shift_held = ui.input(|i| i.modifiers.shift);
-    let track_mouse = params.screen.styled.mouse_tracking && !shift_held;
+    // Capture once on press. The pointer moves into the popup and the PTY
+    // can replace its contents before the user chooses an action.
+    let key = widget_id.with(("link", params.session_id));
+    let pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+    if pressed && sense.hovered() {
+        let link = ui
+            .input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
+            .and_then(|p| {
+                if p.x < origin.x || p.y < origin.y {
+                    return None;
+                }
+                let col = ((p.x - origin.x) / cells.w) as u16;
+                let row = ((p.y - origin.y) / cells.h) as u16;
+                link_at(&params.screen.styled, row, col, params.cwd)
+            });
+        ui.data_mut(|d| d.insert_temp(key, link));
+    }
+    let menu_open = sense.context_menu_opened();
+    let local_link =
+        (menu_open || sense.secondary_clicked() || ui.input(|i| i.pointer.secondary_down()))
+            && ui.data(|d| d.get_temp::<Option<Link>>(key).flatten().is_some());
+    let track_mouse =
+        params.screen.styled.mouse_tracking && !shift_held && !local_link && !menu_open;
     let mut mouse_events = Vec::new();
     let mut updated_selection: Option<Option<SelectionRange>> = None;
 
@@ -363,6 +387,9 @@ pub fn paint_terminal_pane(ui: &mut Ui, params: TerminalPaintParams<'_>) -> Term
     let mut context_action = None;
     if !track_mouse {
         sense.context_menu(|ui| {
+            if let Some(link) = ui.data(|d| d.get_temp::<Option<Link>>(key).flatten()) {
+                link.menu(ui);
+            }
             if params.has_selection && ui.button("Copy selection").clicked() {
                 context_action = Some(TerminalContextAction::CopySelection);
                 ui.close_menu();
@@ -916,6 +943,74 @@ fn row_units(row: &StyledRow) -> Vec<RowUnit> {
     units
 }
 
+fn link_at(screen: &StyledScreen, row: u16, col: u16, cwd: &str) -> Option<Link> {
+    if let Some(link) = screen
+        .links
+        .iter()
+        .find(|l| l.row == row && (l.start..l.end).contains(&col))
+    {
+        return Link::parse(&link.uri, cwd);
+    }
+    let row = row as usize;
+    let mut first = row;
+    while first > 0 && screen.rows.get(first - 1)?.wrapped {
+        first -= 1;
+    }
+    let mut line = String::new();
+    let mut hit = None;
+    for (y, r) in screen.rows.iter().enumerate().skip(first) {
+        for unit in row_units(r) {
+            if y == row && (unit.start..=unit.end).contains(&col) {
+                hit = Some(line.len());
+            }
+            line.push_str(&unit.text);
+        }
+        if !r.wrapped {
+            break;
+        }
+    }
+    let hit = hit?;
+    // Quoted filenames may contain spaces. Check for a matching pair around the hit.
+    if let Some((start, quote)) = line[..hit]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| matches!(c, '"' | '\'' | '`'))
+    {
+        if let Some(end) = line[hit..].find(quote) {
+            let inner = &line[start + 1..hit + end];
+            if inner.contains(' ')
+                && (inner.starts_with(['/', '~', '.']) || inner.contains(['/', '\\']))
+            {
+                return Link::parse(inner, cwd);
+            }
+        }
+    }
+    let separator = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|');
+    let left = line[..hit]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| separator(*c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let right = hit + line[hit..].find(separator).unwrap_or(line.len() - hit);
+    let raw = &line[left..right];
+    let mut token = raw
+        .split_once("](")
+        .map_or(raw, |(_, target)| target)
+        .trim_start_matches(['(', '[', '{'])
+        .trim_end_matches(['.', ',', ';', ':', '!']);
+    // Keep balanced punctuation in a URL, e.g. a Wikipedia article title.
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        if token.ends_with(close) && token.matches(close).count() > token.matches(open).count() {
+            token = &token[..token.len() - 1];
+        }
+    }
+    let start = left + line[left..right].find(token)?;
+    if !(start..start + token.len()).contains(&hit) {
+        return None;
+    }
+    Link::parse(token, cwd)
+}
+
 fn glyph_at(styled: &StyledScreen, row_idx: u16, col: u16) -> Option<String> {
     let row = styled.rows.get(row_idx as usize)?;
     for unit in row_units(row) {
@@ -988,6 +1083,69 @@ mod tests {
     use super::*;
     use crate::prefs::ThemeId;
     use aibterm_core::{StyledRow, StyledSpan};
+
+    fn link_row(text: &str, wrapped: bool) -> StyledRow {
+        StyledRow {
+            spans: vec![StyledSpan {
+                col: 0,
+                width: text.len() as u16,
+                text: text.into(),
+                fg: None,
+                bg: None,
+                flags: 0,
+            }],
+            wrapped,
+        }
+    }
+
+    #[test]
+    fn links_follow_display_cells_and_soft_wraps() {
+        let mut screen = StyledScreen {
+            rows: vec![
+                link_row("(https://exam", true),
+                link_row("ple.org/a(b)).", false),
+                link_row("next", false),
+            ],
+            ..Default::default()
+        };
+        for (row, col) in [(0, 1), (1, 0), (1, 11)] {
+            assert_eq!(
+                link_at(&screen, row, col, "").unwrap().text,
+                "https://example.org/a(b)"
+            );
+        }
+        assert!(link_at(&screen, 0, 0, "").is_none());
+        assert!(link_at(&screen, 1, 12, "").is_none());
+        assert!(link_at(&screen, 2, 2, "").is_none());
+        screen.links.push(aibterm_core::ScreenLink {
+            row: 0,
+            start: 1,
+            end: 5,
+            uri: "mailto:test@example.org".into(),
+        });
+        assert_eq!(
+            link_at(&screen, 0, 3, "").unwrap().text,
+            "mailto:test@example.org"
+        );
+    }
+
+    #[test]
+    fn quoted_paths_and_markdown_links() {
+        let mut screen = StyledScreen {
+            rows: vec![link_row(r#"see "./a file.pdf""#, false)],
+            ..Default::default()
+        };
+        let cwd = std::env::temp_dir();
+        assert_eq!(
+            link_at(&screen, 0, 10, cwd.to_str().unwrap()).unwrap().text,
+            "./a file.pdf"
+        );
+        screen.rows[0] = link_row("[site](https://example.org)", false);
+        assert_eq!(
+            link_at(&screen, 0, 10, "").unwrap().text,
+            "https://example.org"
+        );
+    }
 
     #[test]
     fn extract_selection_joins_wrapped_lines() {
@@ -1168,6 +1326,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn right_click_link_stays_local_during_mouse_tracking() {
+        let mut screen = mouse_screen();
+        screen
+            .styled
+            .rows
+            .push(link_row("https://example.org", false));
+        let ctx = egui::Context::default();
+        let theme = ThemePalette::for_id(ThemeId::default());
+        let mut accum = 0.;
+        let pos = Pos2::new(40., 18.);
+        run_pane(
+            &ctx,
+            &screen,
+            &theme,
+            &mut accum,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        for pressed in [true, false] {
+            let events = run_pane(
+                &ctx,
+                &screen,
+                &theme,
+                &mut accum,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(events.is_empty(), "{events:?}");
+            screen.styled.rows.clear();
+        }
+        // Let egui finish sizing the popup before locating the actual button.
+        let mut frame = |events| run_frame(&ctx, &screen, &theme, &mut accum, events).1;
+        frame(vec![]);
+        let output = frame(vec![]);
+        let label = |name: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing menu item {name}"))
+        };
+        label("Open");
+        label("Open With…");
+        let pos = label("Copy Link");
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![click(true)]);
+        let result = frame(vec![click(false)]);
+        assert!(result
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd,
+                egui::OutputCommand::CopyText(text) if text == "https://example.org"
+            )));
+    }
+
     fn mouse_screen() -> crate::rpc::PaneScreen {
         crate::rpc::PaneScreen {
             text: String::new(),
@@ -1191,18 +1420,34 @@ mod tests {
         accum: &mut f32,
         events: Vec<egui::Event>,
     ) -> Vec<TerminalMouseEvent> {
+        run_frame(ctx, screen, theme, accum, events).0
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        screen: &crate::rpc::PaneScreen,
+        theme: &ThemePalette,
+        accum: &mut f32,
+        events: Vec<egui::Event>,
+    ) -> (Vec<TerminalMouseEvent>, egui::FullOutput) {
         let mut found = Vec::new();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
             events,
             ..Default::default()
         };
-        let _ = ctx.run(raw, |ctx| {
+        let output = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let out = paint_terminal_pane(
                     ui,
                     TerminalPaintParams {
-                        session_id: SessionId::new(),
+                        cwd: "",
+                        session_id: ui.data_mut(|d| {
+                            *d.get_temp_mut_or_insert_with(
+                                egui::Id::new("test session"),
+                                SessionId::new,
+                            )
+                        }),
                         focus_id: Some(ui.id().with("mouse-release")),
                         screen,
                         alive: true,
@@ -1219,7 +1464,7 @@ mod tests {
                 found = out.mouse_events;
             });
         });
-        found
+        (found, output)
     }
 }
 
@@ -1264,6 +1509,7 @@ mod deadlock_tests {
                         let _ = paint_terminal_pane(
                             ui,
                             TerminalPaintParams {
+                                cwd: "",
                                 session_id: id,
                                 focus_id: None,
                                 screen: &screen,
