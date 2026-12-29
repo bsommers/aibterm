@@ -37,9 +37,14 @@ TUI automatically sends `SessionResize` on terminal resize, handles `Busy` backp
 | Drop files | Paste shell-quoted paths into focused session |
 | Drag splitters / chips | Resize panes / reorder layout |
 | Right-click | Context menu (Copy, Paste, Split, Checkpoint, Restart harness, Kill) |
+| Right-click a link or file path | Open, Open With…, Copy Link |
 | `⌘/` | Help window (`F1` reaches terminal apps like vim) |
 | `View → Input` | Switch between Terminal (direct) and Command line + output |
 | `Daemon` menu | Restart / stop daemon |
+
+Right-click a web address, email address, file path, or labeled terminal link (OSC 8). Check the destination at the top of the menu. Hover over a shortened destination to see it in full. **Open** uses the GUI computer’s default handler. **Open With…** lets you choose a Mac application or browse for an executable on Linux or Windows. **Copy Link** copies the original address or path. For an OSC 8 label, it copies the underlying destination.
+
+Relative paths use the pane’s reported working directory, falling back to its starting directory. With remote sessions, files still open locally. Quoting a path such as `"./project notes/plan.pdf"` keeps spaces together. Right-clicking a link works even when the terminal program captures the mouse. Hold Shift to get the pane menu elsewhere.
 
 GUI uses `Arc<PaneScreen>` snapshots with adaptive polling (`since_generation` / `ScreensRead`), surfaces daemon errors, and reconnects with jittered exponential backoff.
 

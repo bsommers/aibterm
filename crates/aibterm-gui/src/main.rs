@@ -3,6 +3,7 @@
 mod chrome;
 mod input;
 mod layout_view;
+mod links;
 mod prefs;
 mod rpc;
 mod terminal_view;
@@ -549,6 +550,7 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        links::show_error(ctx);
         let theme = ThemePalette::for_id(self.prefs.theme);
         let snap = self.rpc.snapshot();
 

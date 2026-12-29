@@ -62,7 +62,19 @@ pub struct StyledRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenLink {
+    pub row: u16,
+    pub start: u16,
+    /// Exclusive terminal column.
+    pub end: u16,
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyledScreen {
+    /// OSC 8 runs in viewport coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<ScreenLink>,
     #[serde(default)]
     pub rows: Vec<StyledRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,6 +116,7 @@ pub struct StyledScreen {
 impl Default for StyledScreen {
     fn default() -> Self {
         Self {
+            links: Vec::new(),
             rows: Vec::new(),
             default_fg: None,
             default_bg: None,

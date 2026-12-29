@@ -20,7 +20,8 @@ use ghostty_vt::screen::{CellWide, Screen};
 use ghostty_vt::snapshot;
 use ghostty_vt::style::{Palette, PaletteIndex, RgbColor, Style, Underline};
 use ghostty_vt::terminal::{
-    ClipboardWritePolicy, ColorScheme, DeviceAttributes, Mode, ScrollViewport,
+    ClipboardWritePolicy, ColorScheme, DeviceAttributes, Mode, Point, PointCoordinate,
+    ScrollViewport,
 };
 use ghostty_vt::{Error as GhosttyError, Event, RenderState, Terminal, TerminalOptions};
 use thiserror::Error;
@@ -515,16 +516,18 @@ impl VtEmulator {
         let snapshot = self.render_state.update(&self.terminal).map_err(map_err)?;
         let colors = snapshot.colors().ok();
         let cursor = snapshot.cursor().ok();
+        // Bound the added response size even for output with a different URI per cell.
+        let mut links: Vec<aibterm_core::ScreenLink> = Vec::new();
+        let mut link_budget = 64 * 1024;
+        let mut uri_buf = [0u8; 8192];
         let mut rows_out = Vec::with_capacity(self.rows as usize);
 
         {
             let mut rows_it = self.row_iter.update(&snapshot).map_err(map_err)?;
             while let Some(row) = rows_it.next() {
-                let wrapped = row
-                    .raw_row()
-                    .ok()
-                    .and_then(|r| r.is_wrapped().ok())
-                    .unwrap_or(false);
+                let raw = row.raw_row().ok();
+                let wrapped = raw.is_some_and(|r| r.is_wrapped().unwrap_or(false));
+                let has_links = raw.is_some_and(|r| r.has_hyperlink().unwrap_or(false));
                 let mut spans = Vec::new();
                 let mut pending: Option<StyledSpan> = None;
                 let mut col: u16 = 0;
@@ -542,6 +545,42 @@ impl VtEmulator {
                     }
                     let cell_width = if wide == CellWide::Wide { 2 } else { 1 };
 
+                    if has_links
+                        && link_budget > 0
+                        && cell
+                            .raw_cell()
+                            .is_ok_and(|c| c.has_hyperlink().unwrap_or(false))
+                    {
+                        let y = rows_out.len() as u16;
+                        let point = Point::Viewport(PointCoordinate {
+                            x: col,
+                            y: y.into(),
+                        });
+                        if let Some(uri) = self
+                            .terminal
+                            .grid_ref(point)
+                            .ok()
+                            .and_then(|r| r.hyperlink_uri(&mut uri_buf).ok())
+                            .and_then(|n| std::str::from_utf8(&uri_buf[..n]).ok())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let end = col.saturating_add(cell_width);
+                            if let Some(last) = links
+                                .last_mut()
+                                .filter(|l| l.row == y && l.end == col && l.uri == uri)
+                            {
+                                last.end = end;
+                            } else if uri.len() + 64 <= link_budget {
+                                link_budget -= uri.len() + 64;
+                                links.push(aibterm_core::ScreenLink {
+                                    row: y,
+                                    start: col,
+                                    end,
+                                    uri: uri.into(),
+                                });
+                            }
+                        }
+                    }
                     let mut text = String::new();
                     let _ = cell.graphemes_utf8(&mut text);
 
@@ -635,6 +674,7 @@ impl VtEmulator {
             .and_then(|c| c.viewport.map(|vp| (vp.x, vp.y)));
 
         Ok(StyledScreen {
+            links,
             rows: rows_out,
             default_fg: colors
                 .as_ref()
@@ -902,6 +942,22 @@ mod tests {
             unshifted_codepoint: None,
             option_as_alt: true,
         }
+    }
+
+    #[test]
+    fn osc8_links_cover_cells_not_bytes() {
+        let mut vt = VtEmulator::new(40, 10, 200).unwrap();
+        vt.feed("x\x1b]8;;https://example.org\x07A界B\x1b]8;;\x07!".as_bytes());
+        let screen = vt.styled_screen().unwrap();
+        assert_eq!(
+            screen.links,
+            [aibterm_core::ScreenLink {
+                row: 0,
+                start: 1,
+                end: 5,
+                uri: "https://example.org".into()
+            }]
+        );
     }
 
     #[test]
