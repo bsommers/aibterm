@@ -1549,7 +1549,9 @@ async fn dispatch_inner(
             let rec = run_blocking(move || checkpoints.load(checkpoint_id)).await?;
             let slot = state.lock().await.reserve_sessions(1)?;
             let sess = run_blocking(move || {
-                let plan = aibterm_harness::Registry::new().resolve_resume(
+                let registry =
+                    aibterm_harness::Registry::new().directory_gone(!Path::new(&rec.cwd).is_dir());
+                let plan = registry.resolve_resume(
                     rec.info.agent_meta.harness.as_ref(),
                     &rec.argv,
                     rec.info.agent_meta.resume_id.as_deref(),

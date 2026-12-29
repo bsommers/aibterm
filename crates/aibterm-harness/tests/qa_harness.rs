@@ -143,6 +143,27 @@ fn resume_flags_follow_what_help_advertises() {
 }
 
 #[test]
+fn resume_keeps_the_arguments_the_session_was_started_with() {
+    let p = resume(
+        "echo ' --resume'",
+        HarnessKind::Claude,
+        &["--model", "opus", "--permission-mode=plan", "fix the bug"],
+    );
+    assert_eq!(
+        p.args,
+        [
+            "--model",
+            "opus",
+            "--permission-mode=plan",
+            "--resume",
+            "id-1"
+        ]
+    );
+    let warning = p.warning.unwrap();
+    assert!(!warning.contains("fix the bug"), "{warning}");
+}
+
+#[test]
 fn a_missing_saved_program_falls_back_with_a_warning() {
     let argv = vec!["/no/such/claude".to_string(), "--keep".to_string()];
     let p = Registry::new().resolve_resume(Some(&HarnessKind::Claude), &argv, Some("x"));

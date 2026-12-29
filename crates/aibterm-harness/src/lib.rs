@@ -44,6 +44,441 @@ pub struct ResumePlan {
     pub warning: Option<String>,
 }
 
+/// How many of the following arguments a CLI flag takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    Nothing,
+    /// A switch that may be followed by a boolean word.
+    Bool,
+    One,
+    Optional,
+    /// Every following argument up to the next flag.
+    Many,
+}
+
+/// What a resume does with a flag. A flag in no table is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnResume {
+    Keep,
+    /// Listed only so that it can be named in the warning, and its value is not
+    /// read as a flag or a prompt.
+    Drop,
+    /// The session did not run on this machine: a local resume keeps nothing.
+    Cloud,
+}
+
+type Flag = (&'static [&'static str], Takes, OnResume);
+
+/// How a CLI reads the words that follow its options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// `claude` and `cursor-agent`: a required value is the next argument,
+    /// whatever it looks like, and positional arguments are the prompt.
+    AnyValue,
+    /// `opencode`: a value never looks like an option, and the one positional
+    /// argument of the plain program is the directory it starts in.
+    PlainValue,
+}
+
+struct Cli {
+    flags: &'static [Flag],
+    reads: Reads,
+    subcommands: &'static [&'static str],
+}
+
+/// The words `opencode` reads as the value of a switch.
+const BOOLEAN_WORDS: [&str; 10] = [
+    "true", "yes", "on", "1", "y", "false", "no", "off", "0", "n",
+];
+
+/// The subcommands and their aliases, from each CLI's `--help`.
+const CLAUDE_SUBCOMMANDS: &[&str] = &[
+    "accept-program",
+    "agents",
+    "attach",
+    "auth",
+    "auto-mode",
+    "doctor",
+    "gateway",
+    "import",
+    "install",
+    "logs",
+    "mcp",
+    "plugin",
+    "plugins",
+    "purge",
+    "rc",
+    "remote-control",
+    "respawn",
+    "rm",
+    "setup-token",
+    "stop",
+    "kill",
+    "ultrareview",
+    "update",
+    "upgrade",
+];
+const CURSOR_SUBCOMMANDS: &[&str] = &[
+    "persist",
+    "install-shell-integration",
+    "uninstall-shell-integration",
+    "login",
+    "logout",
+    "mcp",
+    "plugin",
+    "worker",
+    "status",
+    "whoami",
+    "models",
+    "team",
+    "bedrock",
+    "about",
+    "update",
+    "create-chat",
+    "generate-rule",
+    "rule",
+    "agent",
+    "ls",
+    "resume",
+    "help",
+];
+const OPENCODE_SUBCOMMANDS: &[&str] = &[
+    "upgrade",
+    "update",
+    "uninstall",
+    "acp",
+    "api",
+    "debug",
+    "auth",
+    "mcp",
+    "plugin",
+    "models",
+    "stats",
+    "mini",
+    "run",
+    "session",
+    "service",
+    "reload",
+    "machine",
+    "pair",
+    "serve",
+];
+
+/// Flags of `claude`, checked against `claude --help` of version 2.1.358: all
+/// that are kept, and every one that takes a value, so that no value is read as
+/// a flag. The two `-file` prompt flags are named only in the text of `--bare`.
+const CLAUDE_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--model"], One, Keep),
+        (&["--fallback-model"], One, Keep),
+        (&["--permission-mode"], One, Keep),
+        (&["--dangerously-skip-permissions"], Nothing, Keep),
+        (&["--allow-dangerously-skip-permissions"], Nothing, Keep),
+        (&["--allowedTools", "--allowed-tools"], Many, Keep),
+        (&["--disallowedTools", "--disallowed-tools"], Many, Keep),
+        (&["--tools"], Many, Keep),
+        (&["--no-chrome"], Nothing, Keep),
+        (&["--disable-slash-commands"], Nothing, Keep),
+        (&["--restricted"], Nothing, Keep),
+        (&["--safe-mode"], Nothing, Keep),
+        (&["--settings"], One, Keep),
+        (&["--setting-sources"], One, Keep),
+        (&["--mcp-config"], Many, Keep),
+        (&["--strict-mcp-config"], Nothing, Keep),
+        (&["--add-dir"], Many, Keep),
+        (&["--bare"], Nothing, Keep),
+        (&["--agent"], One, Keep),
+        (&["--agents"], One, Keep),
+        (&["--system-prompt"], One, Keep),
+        (&["--system-prompt-file"], One, Keep),
+        (&["--append-system-prompt"], One, Keep),
+        (&["--append-system-prompt-file"], One, Keep),
+        (&["-n", "--name"], One, Drop),
+        (&["--autocompact"], One, Drop),
+        (&["--betas"], Many, Drop),
+        (&["--cloud"], Optional, Cloud),
+        (&["-d", "--debug"], Optional, Drop),
+        (&["--debug-file"], One, Drop),
+        (&["--effort"], One, Drop),
+        (&["--environment"], One, Drop),
+        (&["--file"], Many, Drop),
+        (&["--input-format"], One, Drop),
+        (&["--json-schema"], One, Drop),
+        (&["--max-budget-usd"], One, Drop),
+        (&["--output-format"], One, Drop),
+        (&["--permission-prompts"], One, Keep),
+        (&["--plugin-dir"], One, Keep),
+        (&["--plugin-url"], One, Keep),
+        (&["--prompt-suggestions"], Optional, Drop),
+        (&["--remote-control"], Optional, Drop),
+        (&["--remote-control-session-name-prefix"], One, Drop),
+        (&["--system-prompt-snapshot"], One, Drop),
+        (&["-w", "--worktree"], Optional, Keep),
+        (&["-c", "--continue"], Nothing, Drop),
+        (&["-r", "--resume"], Optional, Drop),
+        (&["--session-id"], One, Drop),
+        (&["--fork-session"], Nothing, Drop),
+        (&["--from-pr"], Optional, Drop),
+        (&["--teleport"], Optional, Drop),
+    ]
+};
+
+/// Flags of `opencode`, checked against `opencode --help` and
+/// `opencode --completions bash` of version 2.6.5. `--model` belongs to its
+/// subcommands only: the plain program that a resume starts does not list it.
+const OPENCODE_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--auto"], Bool, Keep),
+        (&["--no-auto"], Bool, Keep),
+        (&["--server"], One, Keep),
+        (&["--standalone"], Bool, Keep),
+        (&["--no-standalone"], Bool, Keep),
+        (&["-p", "--prompt"], One, Drop),
+        (&["-m", "--model"], One, Drop),
+        (&["--agent"], One, Drop),
+        (&["--completions"], One, Drop),
+        (&["--log-level"], One, Drop),
+        (&["--print-logs"], Bool, Drop),
+        (&["--wizard"], Bool, Drop),
+        (&["-h", "--help"], Bool, Drop),
+        (&["-v", "--version"], Bool, Drop),
+        // Of `mini` and `run`.
+        (&["--replay"], Bool, Drop),
+        (&["--no-replay"], Bool, Drop),
+        (&["--replay-limit"], One, Drop),
+        (&["--format"], One, Drop),
+        (&["-f", "--file"], One, Drop),
+        (&["--title"], One, Drop),
+        (&["-w", "--worktree"], Nothing, Drop),
+        (&["--archived"], Bool, Drop),
+        (&["--no-archived"], Bool, Drop),
+        (&["--thinking"], Bool, Drop),
+        (&["--no-thinking"], Bool, Drop),
+        (&["-c", "--continue"], Bool, Drop),
+        (&["--no-continue"], Bool, Drop),
+        (&["-s", "--session"], One, Drop),
+        (&["--fork"], Bool, Drop),
+        (&["--no-fork"], Bool, Drop),
+    ]
+};
+
+/// Flags of `cursor-agent`, checked against `cursor-agent --help` of version
+/// 2026.11.30. It has no flags for tool lists, a settings file or an MCP file.
+const CURSOR_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--model"], One, Keep),
+        (&["--mode"], One, Keep),
+        (&["--plan"], Nothing, Keep),
+        (&["-f", "--force"], Nothing, Keep),
+        (&["--yolo"], Nothing, Keep),
+        (&["--auto-review"], Nothing, Keep),
+        (&["--sandbox"], One, Keep),
+        (&["--approve-mcps"], Nothing, Keep),
+        (&["--trust"], Nothing, Keep),
+        (&["--add-dir"], One, Keep),
+        (&["--api-key"], One, Keep),
+        (&["-H", "--header"], One, Keep),
+        (&["-e", "--endpoint"], One, Keep),
+        (&["--output-format"], One, Drop),
+        (&["--workspace"], One, Keep),
+        (&["--plugin-dir"], One, Keep),
+        (&["-w", "--worktree"], Optional, Keep),
+        (&["--worktree-base"], One, Keep),
+        (&["--skip-worktree-setup"], Nothing, Keep),
+        (&["--continue"], Nothing, Drop),
+        (&["--resume"], Optional, Drop),
+    ]
+};
+
+const CLAUDE: Cli = Cli {
+    flags: CLAUDE_FLAGS,
+    subcommands: CLAUDE_SUBCOMMANDS,
+    reads: Reads::AnyValue,
+};
+const OPENCODE: Cli = Cli {
+    flags: OPENCODE_FLAGS,
+    subcommands: OPENCODE_SUBCOMMANDS,
+    reads: Reads::PlainValue,
+};
+const CURSOR: Cli = Cli {
+    flags: CURSOR_FLAGS,
+    subcommands: CURSOR_SUBCOMMANDS,
+    reads: Reads::AnyValue,
+};
+
+/// Saved arguments, sorted for a resume.
+#[derive(Default)]
+struct SortedArgs {
+    /// Listed flags and their values: what a resume passes on.
+    kept: Vec<String>,
+    /// The directory `opencode` was started in.
+    directory: Option<String>,
+    /// Listed flags a resume leaves out, by name. Never holds a value.
+    dropped: Vec<String>,
+    /// Options in no table. They are only counted: the word may be a secret.
+    unknown: usize,
+    positionals: usize,
+}
+
+/// Why none of the saved arguments can be passed on.
+const UNREADABLE: &str =
+    "the saved arguments could not be read reliably; none were passed to the resumed session";
+const SUBCOMMAND: &str =
+    "the saved arguments use a subcommand; none were passed to the resumed session";
+const CLOUD: &str =
+    "the saved arguments start a cloud session; none were passed to the resumed session";
+const DIRECTORY_GONE: &str =
+    "the saved directory is gone; no saved arguments were passed to the resumed session";
+
+fn is_flag(arg: &str) -> bool {
+    arg.len() > 1 && arg.starts_with('-')
+}
+
+fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
+    let plain_values = cli.reads == Reads::PlainValue;
+    let mut out = SortedArgs::default();
+    let mut first_positional = true;
+    let mut after_unknown = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            let rest = args.len() - i - 1;
+            // `opencode` may find its directory there.
+            if plain_values && rest > 0 {
+                return Err(UNREADABLE);
+            }
+            out.positionals += rest;
+            break;
+        }
+        if !is_flag(arg) {
+            if first_positional && cli.subcommands.contains(&arg) {
+                return Err(SUBCOMMAND);
+            }
+            if plain_values && first_positional {
+                if after_unknown {
+                    return Err(UNREADABLE);
+                }
+                out.directory = Some(args[i].clone());
+            } else {
+                out.positionals += 1;
+            }
+            first_positional = false;
+            after_unknown = false;
+            i += 1;
+            continue;
+        }
+        let long = arg.starts_with("--");
+        let name = if long {
+            arg.split('=').next().unwrap_or(arg)
+        } else {
+            let end = arg.char_indices().nth(2).map_or(arg.len(), |(at, _)| at);
+            &arg[..end]
+        };
+        let flag = cli.flags.iter().find(|f| f.0.contains(&name));
+        // `--flag=value`, or a short flag with its value attached.
+        let attached = if long {
+            arg.contains('=')
+        } else {
+            arg.len() > name.len()
+        };
+        let takes_value =
+            flag.is_some_and(|f| matches!(f.1, Takes::One | Takes::Optional | Takes::Many));
+        // Several short flags in one word, or one flag and its value?
+        if !long && attached && !takes_value {
+            return Err(UNREADABLE);
+        }
+        after_unknown = flag.is_none() && !attached;
+        let Some(&(_, takes, on_resume)) = flag else {
+            out.unknown += 1;
+            i += 1;
+            continue;
+        };
+        if on_resume == OnResume::Cloud {
+            return Err(CLOUD);
+        }
+        // What `claude` and `cursor-agent` make of a switch with a value is
+        // not known.
+        if !plain_values && attached && takes == Takes::Nothing {
+            return Err(UNREADABLE);
+        }
+        let required = matches!(takes, Takes::One | Takes::Many);
+        let next = args.get(i + 1).map(String::as_str);
+        if !plain_values && required && !attached && next == Some("--") {
+            return Err(UNREADABLE);
+        }
+        let next = next.filter(|a| *a != "--");
+        let word = next.is_some_and(|a| !is_flag(a));
+        let values = match takes {
+            _ if attached => 0,
+            Takes::Nothing => 0,
+            Takes::Bool => usize::from(next.is_some_and(|a| BOOLEAN_WORDS.contains(&a))),
+            // Read otherwise, `claude --model --x` would grant a permission
+            // that the original run never had.
+            Takes::One if !plain_values => usize::from(next.is_some()),
+            Takes::One | Takes::Optional => usize::from(word),
+            Takes::Many => next.map_or(0, |_| {
+                1 + args[i + 2..].iter().take_while(|a| !is_flag(a)).count()
+            }),
+        };
+        let missing = !attached && values == 0 && required;
+        if on_resume == OnResume::Keep && !missing {
+            out.kept.extend_from_slice(&args[i..=i + values]);
+        } else if !out.dropped.iter().any(|n| n == name) {
+            out.dropped.push(name.to_string());
+        }
+        i += 1 + values;
+    }
+    Ok(out)
+}
+
+/// Arguments for a resumed session: the listed flags, then `resume`. The warning
+/// says what was left out, without any value.
+fn resume_args(
+    cli: &Cli,
+    saved: &[String],
+    directory_gone: bool,
+    resume: &[&str],
+    warning: Option<String>,
+) -> (Vec<String>, Option<String>) {
+    // Relative paths would point elsewhere from the directory used instead.
+    let sorted = if directory_gone && !saved.is_empty() {
+        Err(DIRECTORY_GONE)
+    } else {
+        sort_args(cli, saved)
+    };
+    let mut args = Vec::new();
+    let dropped = match sorted {
+        Err(reason) => Some(reason.to_string()),
+        Ok(sorted) => {
+            args.extend(sorted.directory);
+            args.extend(sorted.kept);
+            let mut left_out = Vec::new();
+            if !sorted.dropped.is_empty() {
+                left_out.push(format!("flags {}", sorted.dropped.join(", ")));
+            }
+            if sorted.unknown > 0 {
+                left_out.push(format!("{} unrecognised option(s)", sorted.unknown));
+            }
+            if sorted.positionals > 0 {
+                left_out.push(format!("{} positional argument(s)", sorted.positionals));
+            }
+            (!left_out.is_empty()).then(|| {
+                format!(
+                    "not passed to the resumed session: {}",
+                    left_out.join(" and ")
+                )
+            })
+        }
+    };
+    let warnings: Vec<String> = warning.into_iter().chain(dropped).collect();
+    args.extend(resume.iter().map(|s| s.to_string()));
+    (args, (!warnings.is_empty()).then(|| warnings.join("; ")))
+}
+
 /// How long a `--help` probe may run. Installed agent CLIs answer within 0.1 s
 /// when warm; 5 s leaves room for a cold start of a script-based CLI, and the two
 /// probes a resume can make stay well inside a client's 30 s reply timeout.
@@ -233,6 +668,7 @@ impl Harness for ShellHarness {
 
 pub struct Registry {
     harnesses: Vec<Box<dyn Harness>>,
+    directory_gone: bool,
 }
 
 impl Default for Registry {
@@ -244,6 +680,7 @@ impl Default for Registry {
 impl Registry {
     pub fn new() -> Self {
         Self {
+            directory_gone: false,
             harnesses: vec![
                 Box::new(ShellHarness),
                 Box::new(CursorAgent),
@@ -327,9 +764,19 @@ impl Registry {
         Ok((program, args, cwd))
     }
 
+    /// Say that the saved session directory no longer exists and the program
+    /// starts elsewhere: a resume then passes on no saved argument.
+    pub fn directory_gone(mut self, gone: bool) -> Self {
+        self.directory_gone = gone;
+        self
+    }
+
     /// Resolve a per-harness resume command, probing the CLI's `--help` output
-    /// before injecting version-sensitive flags. Falls back to `saved_argv` with
-    /// a warning when a flag is unsupported.
+    /// before injecting version-sensitive flags. A resume passes on the listed
+    /// flags of the saved arguments, those whose loss could change what the
+    /// agent may do, where it works or which server it talks to, and warns about
+    /// the rest. Arguments that cannot be read with certainty are all left out. When a flag is
+    /// unsupported it falls back to `saved_argv`, unchanged, with a warning.
     pub fn resolve_resume(
         &self,
         kind: Option<&HarnessKind>,
@@ -380,84 +827,67 @@ impl Registry {
             })
         };
 
+        let resumed = |cli, resume: &[&str], warning, strategy: &str| {
+            let (args, warning) =
+                resume_args(cli, &base_args, self.directory_gone, resume, warning);
+            ResumePlan {
+                program: program.clone(),
+                args,
+                strategy: strategy.into(),
+                warning,
+            }
+        };
+        let relaunched = |warning: &str| ResumePlan {
+            program: program.clone(),
+            args: base_args.clone(),
+            strategy: "relaunch-fallback".into(),
+            warning: Some(warning.into()),
+        };
+
         match kind {
             Some(HarnessKind::Claude) => {
                 if let Some(id) = valid_resume_id {
                     if probe(&program, "--resume") {
-                        return ResumePlan {
-                            program,
-                            args: vec!["--resume".into(), id.to_string()],
-                            strategy: "claude-resume-id".into(),
-                            warning: None,
-                        };
+                        return resumed(&CLAUDE, &["--resume", id], None, "claude-resume-id");
                     }
                 }
                 if probe(&program, "--continue") {
-                    ResumePlan {
-                        program,
-                        args: vec!["--continue".into()],
-                        strategy: "claude-continue".into(),
-                        warning: invalid_warning(),
-                    }
+                    resumed(
+                        &CLAUDE,
+                        &["--continue"],
+                        invalid_warning(),
+                        "claude-continue",
+                    )
                 } else {
                     let msg = if invalid_resume_id {
                         "ignored invalid resume_id and claude binary does not advertise --resume/--continue; relaunching without resume flag"
                     } else {
                         "claude binary does not advertise --resume/--continue; relaunching without resume flag"
                     };
-                    ResumePlan {
-                        program,
-                        args: base_args,
-                        strategy: "relaunch-fallback".into(),
-                        warning: Some(msg.into()),
-                    }
+                    relaunched(msg)
                 }
             }
             Some(HarnessKind::OpenCode) => {
                 if probe(&program, "--continue") {
-                    ResumePlan {
-                        program,
-                        args: vec!["--continue".into()],
-                        strategy: "opencode-continue".into(),
-                        warning: None,
-                    }
+                    resumed(&OPENCODE, &["--continue"], None, "opencode-continue")
                 } else {
-                    ResumePlan {
-                        program,
-                        args: base_args,
-                        strategy: "relaunch-fallback".into(),
-                        warning: Some(
-                            "opencode binary does not advertise --continue; relaunching without resume flag"
-                                .into(),
-                        ),
-                    }
+                    relaunched(
+                        "opencode binary does not advertise --continue; relaunching without resume flag",
+                    )
                 }
             }
             Some(HarnessKind::CursorAgent) => {
                 if probe(&program, "--resume") {
-                    let args = if let Some(id) = valid_resume_id {
-                        vec!["--resume".into(), id.to_string()]
-                    } else {
-                        vec!["--resume".into()]
-                    };
-                    ResumePlan {
-                        program,
-                        args,
-                        strategy: "cursor-agent-resume".into(),
-                        warning: invalid_warning(),
-                    }
+                    let mut resume = vec!["--resume"];
+                    resume.extend(valid_resume_id);
+                    resumed(&CURSOR, &resume, invalid_warning(), "cursor-agent-resume")
                 } else {
                     let msg = if invalid_resume_id {
                         "ignored invalid resume_id and cursor-agent binary does not advertise --resume; relaunching without resume flag"
                     } else {
                         "cursor-agent binary does not advertise --resume; relaunching without resume flag"
                     };
-                    ResumePlan {
-                        program,
-                        args: base_args,
-                        strategy: "relaunch-fallback".into(),
-                        warning: Some(msg.into()),
-                    }
+                    relaunched(msg)
                 }
             }
             _ => ResumePlan {
@@ -685,6 +1115,569 @@ mod tests {
         assert_eq!(p.args, vec!["-l"]);
         assert_eq!(p.strategy, "cwd-only");
         assert!(p.warning.is_none());
+    }
+
+    fn plan(kind: HarnessKind, saved: &[&str], supported: bool) -> ResumePlan {
+        let argv: Vec<String> = std::iter::once("cli")
+            .chain(saved.iter().copied())
+            .map(String::from)
+            .collect();
+        Registry::new()
+            .resolve_resume_with_probe(Some(&kind), &argv, Some("id-1"), |_, _| supported)
+    }
+
+    #[test]
+    fn a_resume_keeps_the_listed_claude_flags() {
+        let kept = [
+            "--model",
+            "opus",
+            "--fallback-model=sonnet",
+            "--permission-mode",
+            "plan",
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--allowedTools",
+            "Bash(git *)",
+            "Edit",
+            "--disallowed-tools=WebFetch",
+            "--tools",
+            "",
+            "--no-chrome",
+            "--disable-slash-commands",
+            "--restricted",
+            "--safe-mode",
+            "--settings",
+            "s.json",
+            "--setting-sources=user",
+            "--mcp-config",
+            "a.json",
+            "b.json",
+            "--strict-mcp-config",
+            "--add-dir",
+            "/a",
+            "/b",
+            "--bare",
+            "--agent",
+            "reviewer",
+            "--agents={}",
+        ];
+        let p = plan(HarnessKind::Claude, &kept, true);
+        let mut want = kept.to_vec();
+        want.extend(["--resume", "id-1"]);
+        assert_eq!(p.args, want);
+        assert_eq!(p.warning, None);
+    }
+
+    #[test]
+    fn a_resume_names_what_it_drops_and_no_value() {
+        let p = plan(
+            HarnessKind::Claude,
+            &[
+                "secret-prompt",
+                "--effort",
+                "--dangerously-skip-permissions",
+                "--verbose",
+                "--unknown=secret-value",
+                "--add-dir=/a",
+                "secret-after-equals",
+                "-r",
+                "secret-old-id",
+                "--continue",
+                "--session-id=secret-uuid",
+                "-rsecret",
+            ],
+            true,
+        );
+        assert_eq!(p.args, ["--add-dir=/a", "--resume", "id-1"]);
+        assert_eq!(
+            p.warning.as_deref(),
+            Some(
+                "not passed to the resumed session: flags --effort, -r, --continue, \
+                 --session-id and 2 unrecognised option(s) and 2 positional argument(s)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_word_that_is_no_known_option_is_counted_not_printed() {
+        for kind in [
+            HarnessKind::Claude,
+            HarnessKind::CursorAgent,
+            HarnessKind::OpenCode,
+        ] {
+            let p = plan(kind, &["--TOKEN-abc123", "-z"], true);
+            assert_eq!(
+                p.warning.as_deref(),
+                Some("not passed to the resumed session: 2 unrecognised option(s)")
+            );
+        }
+    }
+
+    #[test]
+    fn a_combined_short_word_keeps_nothing() {
+        for (kind, word) in [
+            (HarnessKind::Claude, "-cn"),
+            (HarnessKind::Claude, "- secret list item"),
+            (HarnessKind::CursorAgent, "-pf"),
+            (HarnessKind::OpenCode, "-cx"),
+        ] {
+            let saved = [word, "--dangerously-skip-permissions", "--auto"];
+            let p = plan(kind.clone(), &saved, true);
+            assert!(!p.args.iter().any(|a| saved.contains(&a.as_str())), "{p:?}");
+            assert_eq!(p.warning.as_deref(), Some(UNREADABLE));
+            let p = plan(kind, &saved, false);
+            assert_eq!(p.args, saved);
+        }
+    }
+
+    #[test]
+    fn a_required_value_followed_by_a_separator_keeps_nothing() {
+        for (kind, flag) in [
+            (HarnessKind::Claude, "--model"),
+            (HarnessKind::Claude, "--add-dir"),
+            (HarnessKind::CursorAgent, "--sandbox"),
+        ] {
+            let saved = [flag, "--", "--restricted"];
+            let p = plan(kind.clone(), &saved, true);
+            assert_eq!(p.args[0], "--resume");
+            assert_eq!(p.warning.as_deref(), Some(UNREADABLE));
+            assert_eq!(plan(kind, &saved, false).args, saved);
+        }
+    }
+
+    #[test]
+    fn a_relaunch_passes_the_saved_arguments_on_unchanged() {
+        for (kind, saved) in [
+            (
+                HarnessKind::Claude,
+                &[
+                    "--verbose",
+                    "first",
+                    "--add-dir",
+                    "/a",
+                    "--continue",
+                    "second",
+                ][..],
+            ),
+            (
+                HarnessKind::Claude,
+                &["--resume", "old", "-c", "--session-id=u"],
+            ),
+            (
+                HarnessKind::OpenCode,
+                &["--standalone", "run", "--auto", "--continue", "hello"],
+            ),
+            (HarnessKind::CursorAgent, &["--resume=old", "--continue"]),
+        ] {
+            let p = plan(kind, saved, false);
+            assert_eq!(p.args, saved);
+            assert_eq!(p.strategy, "relaunch-fallback");
+            let warning = p.warning.unwrap();
+            assert!(
+                warning.ends_with("relaunching without resume flag"),
+                "{warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_subcommand_keeps_nothing() {
+        for (kind, saved) in [
+            (HarnessKind::OpenCode, &["run", "--auto", "task"][..]),
+            (HarnessKind::OpenCode, &["run", "-w", "--auto", "task"]),
+            (HarnessKind::OpenCode, &["run", "--worktree=x", "--auto"]),
+            (HarnessKind::OpenCode, &["run", "--agent", "plan", "--auto"]),
+            (HarnessKind::OpenCode, &["mini", "--auto"]),
+            (
+                HarnessKind::OpenCode,
+                &["--standalone", "mini", "--agent", "a"],
+            ),
+            (
+                HarnessKind::Claude,
+                &["--dangerously-skip-permissions", "mcp", "serve"],
+            ),
+            (
+                HarnessKind::Claude,
+                &["rc", "--permission-mode", "bypassPermissions"],
+            ),
+            (HarnessKind::Claude, &["remote-control", "--restricted"]),
+            (HarnessKind::CursorAgent, &["agent", "--force", "task"]),
+        ] {
+            let p = plan(kind, saved, true);
+            assert_eq!(p.args[0], saved_resume_option(&p), "{p:?}");
+            assert_eq!(p.warning.as_deref(), Some(SUBCOMMAND));
+        }
+        // A later word of the same spelling is part of the prompt.
+        let p = plan(HarnessKind::Claude, &["--bare", "fix", "mcp"], true);
+        assert_eq!(p.args, ["--bare", "--resume", "id-1"]);
+    }
+
+    fn saved_resume_option(p: &ResumePlan) -> &'static str {
+        if p.strategy == "opencode-continue" {
+            "--continue"
+        } else {
+            "--resume"
+        }
+    }
+
+    #[test]
+    fn a_cloud_session_keeps_nothing() {
+        for cloud in [&["--cloud", "task"][..], &["--cloud=task"], &["--cloud"]] {
+            let mut saved = cloud.to_vec();
+            saved.push("--dangerously-skip-permissions");
+            let p = plan(HarnessKind::Claude, &saved, true);
+            assert_eq!(p.args, ["--resume", "id-1"]);
+            assert_eq!(p.warning.as_deref(), Some(CLOUD));
+        }
+    }
+
+    #[test]
+    fn a_switch_with_a_value_keeps_nothing() {
+        for (kind, switch) in [
+            (HarnessKind::Claude, "--restricted=1"),
+            (HarnessKind::Claude, "--continue=x"),
+            (HarnessKind::CursorAgent, "--force=false"),
+        ] {
+            let p = plan(kind, &["--model", "m", switch], true);
+            assert_eq!(p.args, ["--resume", "id-1"]);
+            assert_eq!(p.warning.as_deref(), Some(UNREADABLE));
+        }
+    }
+
+    #[test]
+    fn a_resume_elsewhere_passes_no_saved_argument_on() {
+        for (kind, saved) in [
+            (HarnessKind::Claude, &["--add-dir", ".."][..]),
+            (HarnessKind::OpenCode, &["../proj", "--auto"]),
+            (HarnessKind::CursorAgent, &["--workspace", "w", "--force"]),
+        ] {
+            let argv: Vec<String> = std::iter::once("cli")
+                .chain(saved.iter().copied())
+                .map(String::from)
+                .collect();
+            let registry = Registry::new().directory_gone(true);
+            let p = registry.resolve_resume_with_probe(Some(&kind), &argv, None, |_, _| true);
+            assert_eq!(p.args.len(), 1, "{p:?}");
+            assert_eq!(p.warning.as_deref(), Some(DIRECTORY_GONE));
+            // A relaunch is left as it was.
+            let p = registry.resolve_resume_with_probe(Some(&kind), &argv, None, |_, _| false);
+            assert_eq!(p.args, saved);
+        }
+    }
+
+    #[test]
+    fn claude_continue_passes_the_listed_flags_on() {
+        let saved = ["cli", "--worktree", "exp", "--model", "m", "prompt"].map(String::from);
+        let p = Registry::new().resolve_resume_with_probe(
+            Some(&HarnessKind::Claude),
+            &saved,
+            None,
+            |_, _| true,
+        );
+        assert_eq!(p.strategy, "claude-continue");
+        assert_eq!(p.args, ["--worktree", "exp", "--model", "m", "--continue"]);
+    }
+
+    #[test]
+    fn cursor_agent_resume_without_an_id_passes_the_listed_flags_on() {
+        let saved = ["cli", "-w", "exp", "--force", "prompt"].map(String::from);
+        let p = Registry::new().resolve_resume_with_probe(
+            Some(&HarnessKind::CursorAgent),
+            &saved,
+            None,
+            |_, _| true,
+        );
+        assert_eq!(p.args, ["-w", "exp", "--force", "--resume"]);
+    }
+
+    #[test]
+    fn a_resume_keeps_where_the_agent_works_and_whom_it_talks_to() {
+        let claude: &[&str] = &[
+            "-w",
+            "exp",
+            "--worktree=exp",
+            "--plugin-dir",
+            "/p",
+            "--plugin-url",
+            "u",
+            "--system-prompt",
+            "s",
+            "--system-prompt-file",
+            "f",
+            "--append-system-prompt",
+            "- a",
+            "--append-system-prompt-file",
+            "g",
+            "--permission-prompts",
+            "none",
+            "--dangerously-skip-permissions",
+        ];
+        let cursor: &[&str] = &[
+            "--worktree",
+            "exp",
+            "--worktree-base",
+            "main",
+            "--skip-worktree-setup",
+            "--plugin-dir",
+            "/p",
+            "-e",
+            "url",
+            "--endpoint=url",
+            "-H",
+            "A: b",
+            "--header",
+            "C: d",
+            "--api-key",
+            "k",
+        ];
+        for (kind, kept) in [
+            (HarnessKind::Claude, claude),
+            (HarnessKind::CursorAgent, cursor),
+        ] {
+            let p = plan(kind, kept, true);
+            let mut want = kept.to_vec();
+            want.extend(["--resume", "id-1"]);
+            assert_eq!(p.args, want);
+            assert_eq!(p.warning, None);
+        }
+    }
+
+    #[test]
+    fn opencode_switches_take_every_boolean_word() {
+        for word in BOOLEAN_WORDS {
+            let p = plan(HarnessKind::OpenCode, &["--auto", word], true);
+            assert_eq!(p.args, ["--auto", word, "--continue"]);
+            assert_eq!(p.warning, None);
+            let p = plan(
+                HarnessKind::OpenCode,
+                &["--continue", word, "--fork", word],
+                true,
+            );
+            assert_eq!(p.args, ["--continue"]);
+        }
+    }
+
+    #[test]
+    fn opencode_no_auto_and_server_flags_are_kept() {
+        let kept = [
+            "--auto",
+            "--no-auto",
+            "--server",
+            "url",
+            "--standalone",
+            "--no-standalone",
+        ];
+        let p = plan(HarnessKind::OpenCode, &kept, true);
+        let mut want = kept.to_vec();
+        want.push("--continue");
+        assert_eq!(p.args, want);
+    }
+
+    #[test]
+    fn an_opencode_value_does_not_look_like_an_option() {
+        let p = plan(HarnessKind::OpenCode, &["--server", "--auto"], true);
+        assert_eq!(p.args, ["--auto", "--continue"]);
+        let p = plan(HarnessKind::OpenCode, &["--prompt", "--no-auto"], true);
+        assert_eq!(p.args, ["--no-auto", "--continue"]);
+    }
+
+    #[test]
+    fn a_resume_keeps_the_opencode_directory() {
+        for saved in [
+            &["/safe/scratch", "--auto"][..],
+            &["--auto", "/safe/scratch"],
+        ] {
+            let p = plan(HarnessKind::OpenCode, saved, true);
+            assert_eq!(p.args, ["/safe/scratch", "--auto", "--continue"]);
+            assert_eq!(p.warning, None);
+        }
+        // Ahead of the switches, so that it is never read as their value.
+        let p = plan(HarnessKind::OpenCode, &["--auto", "-p", "x", "no"], true);
+        assert_eq!(p.args, ["no", "--auto", "--continue"]);
+        // Nothing is kept when the directory is not certain.
+        for saved in [&["--auto", "--new", "word"][..], &["--auto", "--", "/safe"]] {
+            let p = plan(HarnessKind::OpenCode, saved, true);
+            assert_eq!(p.args, ["--continue"]);
+            assert_eq!(p.warning.as_deref(), Some(UNREADABLE));
+        }
+    }
+
+    #[test]
+    fn a_resume_keeps_nothing_after_a_separator_or_without_a_value() {
+        let p = plan(
+            HarnessKind::Claude,
+            &["--restricted", "--", "--dangerously-skip-permissions"],
+            true,
+        );
+        assert_eq!(p.args, ["--restricted", "--resume", "id-1"]);
+        assert_eq!(
+            p.warning.as_deref(),
+            Some("not passed to the resumed session: 1 positional argument(s)")
+        );
+        for flag in ["--model", "--add-dir"] {
+            let p = plan(HarnessKind::Claude, &["--restricted", flag], true);
+            assert_eq!(p.args, ["--restricted", "--resume", "id-1"]);
+            assert!(p.warning.unwrap().ends_with(&format!("flags {flag}")));
+        }
+    }
+
+    #[test]
+    fn a_resume_keeps_the_listed_cursor_agent_flags() {
+        let kept = [
+            "--model=m",
+            "--mode",
+            "ask",
+            "--plan",
+            "-f",
+            "--force",
+            "--yolo",
+            "--auto-review",
+            "--sandbox",
+            "enabled",
+            "--approve-mcps",
+            "--trust",
+            "--add-dir",
+            "/a",
+            "--workspace",
+            "/w",
+        ];
+        let mut saved = kept.to_vec();
+        saved.extend([
+            "secret-prompt",
+            "--output-format",
+            "-secret",
+            "--resume",
+            "secret-old-id",
+        ]);
+        let p = plan(HarnessKind::CursorAgent, &saved, true);
+        let mut want = kept.to_vec();
+        want.extend(["--resume", "id-1"]);
+        assert_eq!(p.args, want);
+        let warning = p.warning.unwrap();
+        assert!(!warning.contains("secret"), "{warning}");
+        assert!(
+            warning.contains("--output-format, --resume and 1 "),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_resume_keeps_the_opencode_permission_switch_as_given() {
+        for kept in [&["--auto"][..], &["--auto=false"], &["--auto", "false"]] {
+            let mut saved = kept.to_vec();
+            saved.extend([
+                "--prompt", "secret", "-s", "old", "-m", "a/b", "dir", "more",
+            ]);
+            let p = plan(HarnessKind::OpenCode, &saved, true);
+            let mut want = vec!["dir"];
+            want.extend(kept);
+            want.push("--continue");
+            assert_eq!(p.args, want);
+            assert_eq!(
+                p.warning.as_deref(),
+                Some(
+                    "not passed to the resumed session: flags --prompt, -s, -m \
+                     and 1 positional argument(s)"
+                )
+            );
+        }
+    }
+
+    /// Saved arguments in which a permission flag is the value of another
+    /// option stay that way, so the CLI does not read it as a flag.
+    fn assert_passed_as_written(kind: HarnessKind, pairs: &[[&str; 2]]) {
+        for pair in pairs {
+            let p = plan(kind.clone(), pair, true);
+            assert_eq!(p.args, [pair[0], pair[1], "--resume", "id-1"]);
+            assert_eq!(p.warning, None);
+        }
+    }
+
+    #[test]
+    fn a_claude_required_value_may_look_like_a_permission_flag() {
+        assert_passed_as_written(
+            HarnessKind::Claude,
+            &[
+                ["--model", "--dangerously-skip-permissions"],
+                ["--settings", "--allow-dangerously-skip-permissions"],
+            ],
+        );
+    }
+
+    #[test]
+    fn a_claude_list_takes_its_first_value_whatever_it_looks_like() {
+        assert_passed_as_written(
+            HarnessKind::Claude,
+            &[
+                ["--allowedTools", "--dangerously-skip-permissions"],
+                ["--add-dir", "--dangerously-skip-permissions"],
+            ],
+        );
+        let p = plan(
+            HarnessKind::Claude,
+            &["--tools", "--restricted", "Edit", "--bare"],
+            true,
+        );
+        assert_eq!(p.args[..4], ["--tools", "--restricted", "Edit", "--bare"]);
+        assert_eq!(p.warning, None);
+    }
+
+    #[test]
+    fn a_value_of_a_dropped_claude_option_is_never_kept() {
+        for flag in ["--effort", "--debug-file", "--betas", "--file", "--name"] {
+            let p = plan(
+                HarnessKind::Claude,
+                &[flag, "--dangerously-skip-permissions"],
+                true,
+            );
+            assert_eq!(p.args, ["--resume", "id-1"], "{flag}");
+            assert!(p.warning.unwrap().ends_with(&format!("flags {flag}")));
+        }
+    }
+
+    #[test]
+    fn a_claude_optional_value_is_not_a_flag() {
+        let p = plan(
+            HarnessKind::Claude,
+            &["--debug", "--dangerously-skip-permissions", "-d", "api"],
+            true,
+        );
+        assert_eq!(
+            p.args,
+            ["--dangerously-skip-permissions", "--resume", "id-1"]
+        );
+        assert!(p.warning.unwrap().ends_with("flags --debug, -d"));
+    }
+
+    #[test]
+    fn a_cursor_agent_required_value_may_look_like_a_permission_flag() {
+        assert_passed_as_written(
+            HarnessKind::CursorAgent,
+            &[
+                ["--model", "--force"],
+                ["--sandbox", "--yolo"],
+                ["--add-dir", "-f"],
+                ["--workspace", "--trust"],
+            ],
+        );
+    }
+
+    #[test]
+    fn a_harness_without_listed_flags_keeps_none() {
+        let saved = ["--model".to_string(), "m".to_string()];
+        let (args, warning) = resume_args(
+            &Cli {
+                flags: &[],
+                reads: Reads::AnyValue,
+                subcommands: &[],
+            },
+            &saved,
+            false,
+            &["--continue"],
+            None,
+        );
+        assert_eq!(args, ["--continue"]);
+        assert!(warning.unwrap().contains("1 unrecognised option(s)"));
     }
 
     #[test]
