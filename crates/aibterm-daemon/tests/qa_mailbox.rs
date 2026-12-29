@@ -706,6 +706,9 @@ async fn purge_forgets_what_it_deleted_and_keeps_the_rest() {
     let mail: Vec<_> = (0..3).map(|i| stored("a", Some(30 - i))).collect();
     let d = seeded(&mail);
     let mut c = d.client().await;
+    // The socket is bound before startup loads the mailbox. Wait for all
+    // three letters to be in memory before replacing one file on disk.
+    assert_eq!(health(&mut c).await.mailbox.dead_letters, 3);
     let file = make_undeletable(&d, &mail[1]);
     let purge = Command::MailboxDeadLetterPurge { agent: None };
     let r = call(&mut c, purge.clone()).await;
