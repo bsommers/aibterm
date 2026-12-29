@@ -1,7 +1,7 @@
 //! Daemon lifecycle helpers shared by the CLI, TUI and GUI: start, stop, restart.
 
 use crate::{Client, ConnectOpts};
-use aibterm_core::{Command, CommandResult, DaemonStatus};
+use aibterm_core::{max_sessions_from_env, Command, CommandResult, DaemonStatus};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -112,6 +112,8 @@ pub async fn stop(opts: &ConnectOpts, timeout: Duration) -> Result<Option<Daemon
 
 /// Spawn `aibtermd` detached and wait until it accepts connections.
 pub async fn start(opts: &ConnectOpts, listen: Option<&str>, timeout: Duration) -> Result<u32> {
+    // The daemon inherits it and would exit without a visible message.
+    max_sessions_from_env()?;
     if status(opts).await?.is_some() {
         bail!("daemon is already running");
     }
@@ -163,6 +165,8 @@ pub async fn restart(
     listen: Option<String>,
     timeout: Duration,
 ) -> Result<(Option<DaemonStatus>, u32)> {
+    // Checked before the running daemon is stopped: no new one could start.
+    max_sessions_from_env()?;
     let before = stop(opts, timeout).await?;
     let listen = listen.or_else(|| before.as_ref().and_then(|s| s.tcp_listen.clone()));
     let pid = start(opts, listen.as_deref(), timeout).await?;
@@ -180,6 +184,7 @@ pub async fn ensure(opts: &ConnectOpts, timeout: Duration) -> Result<()> {
         if !matches!(status(opts).await, Ok(None)) {
             return Ok(());
         }
+        max_sessions_from_env()?;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             bail!("daemon did not become available within {timeout:?}");

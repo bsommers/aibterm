@@ -1359,11 +1359,15 @@ async fn mailbox_v2_lease_expiry_redelivery_ack_and_dead_letter() {
     tokio::time::sleep(Duration::from_millis(140)).await;
 
     match c
-        .call(Command::MailboxDeadLetters { agent: Some(agent) })
+        .call(Command::MailboxDeadLetters {
+            agent: Some(agent),
+            limit: None,
+            after: None,
+        })
         .await
         .unwrap()
     {
-        CommandResult::MailList { messages } => {
+        CommandResult::MailList { messages, .. } => {
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].id, poison.id);
             assert_eq!(

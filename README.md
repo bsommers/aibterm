@@ -82,7 +82,7 @@ SSH: start daemon with `--listen 127.0.0.1:7422`, then `aibterm remote ssh user@
 python3 scripts/render-graphics.py
 ```
 
-**Status:** Phases 0–5 (journal & service units, `aibterm health` with mailbox & env-scrub diagnostics, VT snapshot replay & per-harness resume, autocheckpoint/GC, Mailbox v2 + dead-letter replay, agent supervision, `swarm.toml`, scoped tokens, 27 MCP tools, and opt-in `aibterm-shim` live PTY survival via `--pty-backend shim`) + Phase 1.5 (egui+wgpu GUI) on macOS/Linux; `./scripts/ci-local.sh` is the push gate.
+**Status:** Phases 0–5 (journal & service units, `aibterm health` with mailbox & env-scrub diagnostics, VT snapshot replay & per-harness resume, autocheckpoint/GC, Mailbox v2 + dead-letter replay, agent supervision, `swarm.toml`, scoped tokens, 28 MCP tools, and opt-in `aibterm-shim` live PTY survival via `--pty-backend shim`) + Phase 1.5 (egui+wgpu GUI) on macOS/Linux; `./scripts/ci-local.sh` is the push gate.
 
 ## Contributing & security
 

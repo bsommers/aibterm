@@ -1,4 +1,4 @@
-use crate::checkpoint::{base64_decode, CheckpointOrigin, CheckpointStore};
+use crate::checkpoint::{base64_decode, CheckpointOrigin, CheckpointStore, StoreFull, TooLarge};
 use crate::journal::{
     JournalLoad, JournalStore, SessionJournal, SessionRecord, JOURNAL_SCHEMA_VERSION,
 };
@@ -11,13 +11,18 @@ use aibterm_harness::Registry;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
 pub struct DaemonState {
     pub sessions: HashMap<SessionId, Session>,
+    /// See `reserve_sessions`.
+    pub max_sessions: usize,
+    pending_sessions: Arc<AtomicUsize>,
+    /// Sessions already warned about: their checkpoints are over the size limit.
+    oversized: HashSet<SessionId>,
     pub layout: LayoutSpec,
     pub mailbox: Mailbox,
     pub mailbox_notify: Arc<Notify>,
@@ -71,13 +76,21 @@ impl DaemonState {
         log_file: Option<String>,
     ) -> anyhow::Result<Self> {
         ensure_data_dirs()?;
+        let mut checkpoints = CheckpointStore::new()?;
+        if let Err(e) = checkpoints.recover_staged() {
+            tracing::warn!("could not recover an interrupted checkpoint: {e}");
+        }
+        checkpoints.automatic_keep = autocheckpoint_keep;
         Ok(Self {
             sessions: HashMap::new(),
+            max_sessions: MAX_SESSIONS,
+            pending_sessions: Arc::default(),
+            oversized: HashSet::new(),
             layout: LayoutSpec::default(),
             mailbox: Mailbox::new()?,
             mailbox_notify: Arc::new(Notify::new()),
             mailbox_io_lock: Arc::new(Mutex::new(())),
-            checkpoints: CheckpointStore::new()?,
+            checkpoints,
             journal: JournalStore::new(),
             journal_seq: 0,
             journal_write_lock: Arc::new(Mutex::new(0)),
@@ -102,6 +115,36 @@ impl DaemonState {
             shutdown: Arc::new(Notify::new()),
             kill_on_exit: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Takes `n` places for programs about to be started, or refuses. Checking
+    /// and taking happen under the state lock, so concurrent requests cannot
+    /// pass the limit together. Drop the slots once the sessions are inserted
+    /// (under the same lock) or the start has failed.
+    fn reserve_sessions(&self, n: usize) -> AibResult<Slots> {
+        // An ended session stays in memory until it is killed, so it counts.
+        let held = self.sessions.len();
+        let starting = self.pending_sessions.load(Ordering::SeqCst);
+        let used = held + starting;
+        if used.saturating_add(n) > self.max_sessions {
+            let ended = self.sessions.values().filter(|s| !s.is_alive()).count();
+            return Err(AibError::msg(format!(
+                "session limit reached: at most {} sessions ({held} held, {ended} of them ended, \
+                 {starting} starting, {n} more requested); free a place with \
+                 `aibterm session kill <id>`, or set AIBTERM_MAX_SESSIONS and restart the daemon",
+                self.max_sessions
+            )));
+        }
+        Ok(self.hold_sessions(n))
+    }
+
+    /// As `reserve_sessions` without the check, for a program that replaces one.
+    fn hold_sessions(&self, n: usize) -> Slots {
+        self.pending_sessions.fetch_add(n, Ordering::SeqCst);
+        Slots {
+            pending: self.pending_sessions.clone(),
+            n,
+        }
     }
 
     /// Marks the start of shutdown; call it before the last journal write.
@@ -142,17 +185,50 @@ impl DaemonState {
     }
 }
 
+/// Places held under the session limit for programs that are being started.
+struct Slots {
+    pending: Arc<AtomicUsize>,
+    n: usize,
+}
+
+impl Slots {
+    /// Splits off one place.
+    fn one(&mut self) -> Slots {
+        debug_assert!(self.n > 0);
+        self.n -= 1;
+        Slots {
+            pending: self.pending.clone(),
+            n: 1,
+        }
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.n, Ordering::SeqCst);
+    }
+}
+
+pub enum AutoCheckpoint {
+    Saved,
+    NoSession,
+    /// Skipped: the store holds its limit of checkpoints.
+    StoreFull,
+    /// Skipped: the record is over the size limit (already logged).
+    TooLarge,
+}
+
 /// Snapshot a single session into `CheckpointStore` off-lock.
 pub async fn autocheckpoint_one(
     state: &Arc<Mutex<DaemonState>>,
     session_id: SessionId,
     label: &str,
     timeout: Duration,
-) -> Result<Option<CheckpointInfo>, AibError> {
+) -> Result<AutoCheckpoint, AibError> {
     let (snap_rx, text, cols, rows, cwd, argv, env, agent_meta, checkpoints, current_gen) = {
         let st = state.lock().await;
         let Some(s) = st.sessions.get(&session_id) else {
-            return Ok(None);
+            return Ok(AutoCheckpoint::NoSession);
         };
         let snap_rx = s
             .request_snapshot()
@@ -177,36 +253,54 @@ pub async fn autocheckpoint_one(
         .map_err(|_| AibError::msg("session worker dead"))?
         .ok_or_else(|| AibError::msg("snapshot failed"))?;
     let label_s = label.to_string();
-    let info = run_blocking(move || {
-        checkpoints
-            .create(
-                CheckpointOrigin::Automatic,
-                session_id,
-                label_s,
-                agent_meta,
-                cwd,
-                argv,
-                env,
-                cols,
-                rows,
-                text,
-                snap,
-            )
-            .map_err(|e| AibError::msg(e.to_string()))
+    let (outcome, oversize) = run_blocking(move || {
+        match checkpoints.create(
+            CheckpointOrigin::Automatic,
+            session_id,
+            label_s,
+            agent_meta,
+            cwd,
+            argv,
+            env,
+            cols,
+            rows,
+            text,
+            snap,
+        ) {
+            Ok(_) => Ok((AutoCheckpoint::Saved, None)),
+            Err(e) if e.is::<StoreFull>() => Ok((AutoCheckpoint::StoreFull, None)),
+            Err(e) if e.is::<TooLarge>() => Ok((AutoCheckpoint::TooLarge, Some(e.to_string()))),
+            Err(e) => Err(AibError::msg(e.to_string())),
+        }
     })
     .await?;
-    if let Some(s) = state.lock().await.sessions.get_mut(&session_id) {
-        s.last_checkpoint_gen = current_gen;
+    let mut st = state.lock().await;
+    // It happens on every pass while the screen keeps changing: say it once.
+    if let Some(error) = oversize {
+        if st.oversized.insert(session_id) {
+            tracing::warn!(
+                session_id = %session_id,
+                %error,
+                "no automatic checkpoints for this session while its record is too large"
+            );
+        }
     }
-    Ok(Some(info))
+    if matches!(outcome, AutoCheckpoint::Saved) {
+        if let Some(s) = st.sessions.get_mut(&session_id) {
+            s.last_checkpoint_gen = current_gen;
+        }
+    }
+    Ok(outcome)
 }
 
 /// Checkpoint every session whose screen generation changed since its last
-/// checkpoint, then run retention GC when `autocheckpoint_keep > 0`.
+/// checkpoint, then run retention: the per-session count and the age limit.
+/// Without `retain_when_idle` a pass that saved nothing leaves retention out.
 pub async fn autocheckpoint_changed_sessions(
     state: &Arc<Mutex<DaemonState>>,
     label: &str,
     timeout_per_session: Duration,
+    retain_when_idle: bool,
 ) -> usize {
     let (dirty_ids, checkpoints, keep) = {
         let st = state.lock().await;
@@ -219,22 +313,36 @@ pub async fn autocheckpoint_changed_sessions(
         (ids, st.checkpoints.clone(), st.autocheckpoint_keep)
     };
     let mut count = 0usize;
+    let mut skipped = 0usize;
     for id in dirty_ids {
         match autocheckpoint_one(state, id, label, timeout_per_session).await {
-            Ok(Some(_)) => count += 1,
-            Ok(None) => {}
+            Ok(AutoCheckpoint::Saved) => count += 1,
+            Ok(AutoCheckpoint::NoSession | AutoCheckpoint::TooLarge) => {}
+            Ok(AutoCheckpoint::StoreFull) => skipped += 1,
             Err(e) => {
                 tracing::warn!(session_id = %id, label, error = %e, "autocheckpoint failed");
             }
         }
     }
-    if count > 0 && keep > 0 {
-        let _ = run_blocking(move || {
+    // Also when idle, so that checkpoints expire. Not at shutdown, where reading
+    // the store would only delay the exit.
+    if count > 0 || retain_when_idle {
+        let retention = run_blocking(move || {
             checkpoints
                 .gc_automatic(keep)
                 .map_err(|e| AibError::msg(e.to_string()))
         })
         .await;
+        if let Err(e) = retention {
+            tracing::warn!(error = %e, "checkpoint retention failed");
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            limit = MAX_CHECKPOINTS,
+            "checkpoint store is full, automatic checkpoints skipped; see `aibterm checkpoint gc`"
+        );
     }
     count
 }
@@ -520,6 +628,36 @@ where
 pub struct Unconfirmed {
     original: MailEnvelope,
     delete: MailDiskOp,
+}
+
+/// Apply mailbox disk ops off the state lock. The caller holds
+/// `mailbox_io_lock`.
+async fn apply_mail_ops(
+    state: &Arc<Mutex<DaemonState>>,
+    ops: Vec<MailDiskOp>,
+) -> Result<(), AibError> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let (mail_dir, dl_dir) = {
+        let st = state.lock().await;
+        (
+            st.mailbox.dir().to_path_buf(),
+            st.mailbox.dead_letter_dir().to_path_buf(),
+        )
+    };
+    let res = run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops)).await;
+    if res.is_err() {
+        state.lock().await.mailbox.record_persistence_failure();
+    }
+    res
+}
+
+/// Move expired mail out of the queues before acting on them. The caller holds
+/// `mailbox_io_lock`.
+async fn reclaim_mail(state: &Arc<Mutex<DaemonState>>) -> Result<(), AibError> {
+    let ops = state.lock().await.mailbox.reclaim_expired();
+    apply_mail_ops(state, ops).await
 }
 
 /// Receive for `agent`, waiting up to `wait_ms`. When `gone` resolves the wait
@@ -1003,7 +1141,10 @@ async fn dispatch_inner(
             let program = shell
                 .or_else(|| std::env::var("SHELL").ok())
                 .unwrap_or_else(|| "/bin/zsh".into());
-            let backend = state.lock().await.pty_backend;
+            let (slot, backend) = {
+                let st = state.lock().await;
+                (st.reserve_sessions(1)?, st.pty_backend)
+            };
             let sess = run_blocking(move || {
                 // An empty directory means that the client named none: a
                 // client on another machine has no directory to offer.
@@ -1037,6 +1178,7 @@ async fn dispatch_inner(
                 let mut st = state.lock().await;
                 st.sessions.insert(id, sess);
                 st.layout.add_session(id);
+                drop(slot);
             }
             persist_journal(state).await;
             CommandResult::Session(info)
@@ -1405,6 +1547,7 @@ async fn dispatch_inner(
                 (st.checkpoints.clone(), st.pty_backend)
             };
             let rec = run_blocking(move || checkpoints.load(checkpoint_id)).await?;
+            let slot = state.lock().await.reserve_sessions(1)?;
             let sess = run_blocking(move || {
                 let plan = aibterm_harness::Registry::new().resolve_resume(
                     rec.info.agent_meta.harness.as_ref(),
@@ -1445,20 +1588,20 @@ async fn dispatch_inner(
                 let mut st = state.lock().await;
                 st.sessions.insert(id, sess);
                 st.layout.add_session(id);
+                drop(slot);
             }
             persist_journal(state).await;
             CommandResult::Session(info)
         }
         Command::MailboxSend { to, msg } => {
-            if to.0.trim().is_empty() {
-                return Err(AibError::msg("mail recipient must not be empty"));
-            }
+            let env = Mailbox::make_envelope(to, msg)?;
             let (mail_io, dir) = {
                 let st = state.lock().await;
                 (st.mailbox_io_lock.clone(), st.mailbox.dir().to_path_buf())
             };
             let _io_guard = mail_io.lock().await;
-            let env = Mailbox::make_envelope(to, msg)?;
+            reclaim_mail(state).await?;
+            state.lock().await.mailbox.check_capacity(&env)?;
             let env_fs = env.clone();
             if let Err(e) = run_blocking(move || {
                 Mailbox::persist_envelope(&dir, &env_fs).map_err(|e| AibError::msg(e.to_string()))
@@ -1517,13 +1660,15 @@ async fn dispatch_inner(
                     st.mailbox_notify.clone(),
                 )
             };
+            let committed = op.clone();
             if let Err(e) =
                 run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, vec![op])).await
             {
                 state.lock().await.mailbox.record_persistence_failure();
                 return Err(e);
             }
-            let requeued = state.lock().await.mailbox.commit_nack(&id, requeue);
+            let (requeued, prune) = state.lock().await.mailbox.commit_nack(committed);
+            apply_mail_ops(state, prune).await?;
             drop(_io_guard);
             if requeued {
                 notify.notify_waiters();
@@ -1536,32 +1681,56 @@ async fn dispatch_inner(
                 },
             }
         }
-        Command::MailboxDeadLetters { agent } => {
+        Command::MailboxDeadLetters {
+            agent,
+            limit,
+            after,
+        } => {
             let mail_io = state.lock().await.mailbox_io_lock.clone();
             let _io_guard = mail_io.lock().await;
-            let (messages, ops, mail_dir, dl_dir) = {
+            let (messages, next_cursor, ops) =
+                state
+                    .lock()
+                    .await
+                    .mailbox
+                    .dead_letters(agent.as_ref(), limit, after.as_deref())?;
+            apply_mail_ops(state, ops).await?;
+            CommandResult::MailList {
+                messages,
+                next_cursor,
+            }
+        }
+        Command::MailboxDeadLetterPurge { agent } => {
+            let mail_io = state.lock().await.mailbox_io_lock.clone();
+            let _io_guard = mail_io.lock().await;
+            reclaim_mail(state).await?;
+            let targets = state.lock().await.mailbox.prepare_purge(agent.as_ref())?;
+            let wanted = targets.len();
+            let ids = run_blocking(move || Ok(Mailbox::delete_purged(targets))).await?;
+            let (removed, failed) = (ids.len(), wanted - ids.len());
+            {
                 let mut st = state.lock().await;
-                let (messages, ops) = st.mailbox.dead_letters(agent.as_ref());
-                (
-                    messages,
-                    ops,
-                    st.mailbox.dir().to_path_buf(),
-                    st.mailbox.dead_letter_dir().to_path_buf(),
-                )
-            };
-            if !ops.is_empty() {
-                if let Err(e) =
-                    run_blocking(move || Mailbox::apply_disk_ops_in(&mail_dir, &dl_dir, ops)).await
-                {
-                    state.lock().await.mailbox.record_persistence_failure();
-                    return Err(e);
+                st.mailbox.commit_purge(&ids);
+                if failed > 0 {
+                    st.mailbox.record_persistence_failure();
                 }
             }
-            CommandResult::MailList { messages }
+            if failed > 0 {
+                tracing::warn!(removed, failed, "dead-letter purge could not delete files");
+                return Err(AibError::msg(format!(
+                    "mailbox persistence failed: removed {removed} dead letters; {failed} could \
+                     not be deleted and are still listed"
+                )));
+            }
+            CommandResult::MailPurged {
+                removed: removed as u64,
+            }
         }
         Command::MailboxDeadLetterReplay { id, dry_run } => {
             let mail_io = state.lock().await.mailbox_io_lock.clone();
             let _io_guard = mail_io.lock().await;
+            // Also before a preview, so that it answers as a live replay would.
+            reclaim_mail(state).await?;
             if dry_run {
                 let preview = state.lock().await.mailbox.preview_dead_letter_replay(&id)?;
                 return Ok(CommandResult::MailReplay(preview));
@@ -1633,17 +1802,18 @@ async fn dispatch_inner(
             })
             .await;
 
-            {
+            let prune = {
                 let mut st = state.lock().await;
                 if removed.is_err() {
                     st.mailbox.record_persistence_failure();
                 }
-                st.mailbox.commit_dead_letter_replay(&prepared);
-            }
+                st.mailbox.commit_dead_letter_replay(&prepared)
+            };
+            let pruned = apply_mail_ops(state, prune).await;
             drop(_io_guard);
             notify.notify_waiters();
             // The replay itself stands; name the new message so it is not retried.
-            if let Err(e) = removed {
+            if let Err(e) = removed.and(pruned) {
                 return Err(AibError::msg(format!(
                     "replayed as {}, but {e}",
                     prepared.replayed.id
@@ -1652,13 +1822,13 @@ async fn dispatch_inner(
             CommandResult::MailReplay(prepared.result)
         }
         Command::HarnessSpawn { kind, opts } => {
-            let ((program, args, cwd), backend) = {
+            let ((program, args, cwd), slot, backend) = {
                 let st = state.lock().await;
                 let resolved = st
                     .harnesses
                     .resolve_spawn(&kind, &opts)
                     .map_err(AibError::HarnessUnavailable)?;
-                (resolved, st.pty_backend)
+                (resolved, st.reserve_sessions(1)?, st.pty_backend)
             };
             let cols = opts.cols.unwrap_or(80);
             let rows = opts.rows.unwrap_or(24);
@@ -1691,6 +1861,7 @@ async fn dispatch_inner(
                 let mut st = state.lock().await;
                 st.sessions.insert(id, sess);
                 st.layout.add_session(id);
+                drop(slot);
             }
             persist_journal(state).await;
             CommandResult::Session(info)
@@ -1818,6 +1989,8 @@ async fn dispatch_inner(
                     .collect::<AibResult<Vec<_>>>()
             })
             .await?;
+            // All agents or none: their places are taken before the first starts.
+            let mut slots = state.lock().await.reserve_sessions(launches.len())?;
             let names: Vec<String> = launches.iter().map(|(name, ..)| name.clone()).collect();
             let mut spawned_ids = Vec::with_capacity(names.len());
             let mut spawned_infos = Vec::with_capacity(names.len());
@@ -1863,6 +2036,7 @@ async fn dispatch_inner(
                     let mut st = state.lock().await;
                     st.sessions.insert(id, sess);
                     st.layout.add_session(id);
+                    drop(slots.one());
                 }
                 spawned_ids.push(id);
                 spawned_infos.push(info);
@@ -1941,10 +2115,24 @@ async fn dispatch_inner(
                 .await?;
                 let keep = state.lock().await.autocheckpoint_keep;
                 if keep > 0 {
-                    let _ =
-                        autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await;
+                    match autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await
+                    {
+                        Ok(AutoCheckpoint::StoreFull) => tracing::warn!(
+                            session_id = %id,
+                            limit = MAX_CHECKPOINTS,
+                            "checkpoint store is full, pre-restart checkpoint skipped"
+                        ),
+                        Ok(AutoCheckpoint::TooLarge) => tracing::warn!(
+                            session_id = %id,
+                            "checkpoint is over the size limit, pre-restart checkpoint skipped"
+                        ),
+                        Ok(AutoCheckpoint::Saved | AutoCheckpoint::NoSession) => {}
+                        Err(e) => {
+                            tracing::warn!(session_id = %id, error = %e, "pre-restart checkpoint failed")
+                        }
+                    }
                 }
-                let (mut old, agent_meta, cwd, cols, rows, argv, env) = {
+                let (mut old, slot, agent_meta, cwd, cols, rows, argv, env) = {
                     let mut st = state.lock().await;
                     let s = st
                         .sessions
@@ -1955,7 +2143,9 @@ async fn dispatch_inner(
                     let (cols, rows) = (s.cols, s.rows);
                     let argv = s.argv.clone();
                     let env = s.env.clone();
-                    (s, agent_meta, cwd, cols, rows, argv, env)
+                    // The place stays taken while the new program starts.
+                    let slot = st.hold_sessions(1);
+                    (s, slot, agent_meta, cwd, cols, rows, argv, env)
                 };
                 let res = run_blocking(move || {
                     old.kill();
@@ -1986,6 +2176,7 @@ async fn dispatch_inner(
                         {
                             let mut st = state.lock().await;
                             st.sessions.insert(new_id, sess);
+                            drop(slot);
                             if !st.layout.replace_session(id, new_id) {
                                 st.layout.add_session(new_id);
                             }

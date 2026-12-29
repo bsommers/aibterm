@@ -18,6 +18,7 @@ pub const KEYWORDS: &[&str] = &[
     "minimum",
     "maximum",
     "minLength",
+    "maxLength",
     "items",
     "minItems",
     "maxItems",
@@ -60,6 +61,11 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), String>
     if let (Some(s), Some(min)) = (value.as_str(), schema["minLength"].as_u64()) {
         if (s.chars().count() as u64) < min {
             return Err(format!("`{name}` must have at least {min} character(s)"));
+        }
+    }
+    if let (Some(s), Some(max)) = (value.as_str(), schema["maxLength"].as_u64()) {
+        if (s.chars().count() as u64) > max {
+            return Err(format!("`{name}` must have at most {max} character(s)"));
         }
     }
     if let Some(items) = value.as_array() {

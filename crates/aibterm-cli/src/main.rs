@@ -260,7 +260,20 @@ enum MailCmd {
         #[arg(long)]
         no_requeue: bool,
     },
+    /// List dead letters, one page at a time
     DeadLetters {
+        #[arg(long)]
+        agent: Option<String>,
+        /// Page size (default 100, at most 500)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// `next_cursor` printed by the previous page
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Delete dead letters
+    Purge {
+        /// Only those of this recipient
         #[arg(long)]
         agent: Option<String>,
     },
@@ -485,7 +498,16 @@ async fn main() -> Result<()> {
                         lease_token: token,
                         requeue: !no_requeue,
                     },
-                    MailCmd::DeadLetters { agent } => Command::MailboxDeadLetters {
+                    MailCmd::DeadLetters {
+                        agent,
+                        limit,
+                        after,
+                    } => Command::MailboxDeadLetters {
+                        agent: agent.map(AgentAddr::named),
+                        limit,
+                        after,
+                    },
+                    MailCmd::Purge { agent } => Command::MailboxDeadLetterPurge {
                         agent: agent.map(AgentAddr::named),
                     },
                     MailCmd::Replay { id, dry_run } => {
@@ -1202,6 +1224,17 @@ mod tests {
             vec!["aibterm", "mail", "ack", "m1", "--token", "t1"],
             vec!["aibterm", "mail", "nack", "m1", "--no-requeue"],
             vec!["aibterm", "mail", "dead-letters", "--agent", "worker"],
+            vec![
+                "aibterm",
+                "mail",
+                "dead-letters",
+                "--limit",
+                "5",
+                "--after",
+                "1:2:x",
+            ],
+            vec!["aibterm", "mail", "purge"],
+            vec!["aibterm", "mail", "purge", "--agent", "worker"],
             vec!["aibterm", "mail", "replay", "m1"],
             vec!["aibterm", "mail", "replay", "m1", "--dry-run"],
             vec!["aibterm", "agent", "list", "--group", "alpha"],
