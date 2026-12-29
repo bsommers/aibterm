@@ -106,7 +106,8 @@ def _delete_source(repo: Path) -> None:
         pytest.param(_edit("scripts/ci-needs-gate.sh"), "true", id="script"),
         pytest.param(_edit(".github/workflows/ci.yml"), "true", id="workflow"),
         pytest.param(_edit("notes with space.txt"), "true", id="other file with a space"),
-        pytest.param(_edit("README.MD"), "true", id="unusual spelling is not trusted"),
+        # Use a distinct stem so case-insensitive volumes don't edit README.md.
+        pytest.param(_edit("UPPER.MD"), "true", id="unusual spelling is not trusted"),
         pytest.param(_edit_all("README.md", "src/lib.rs"), "true", id="docs and source together"),
         pytest.param(_edit_all("README.md", "docs/guide.md"), "false", id="two docs files"),
         pytest.param(_move_source_into_docs, "true", id="source moved into docs"),

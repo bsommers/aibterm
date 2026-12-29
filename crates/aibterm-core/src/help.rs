@@ -41,7 +41,7 @@ KEYS (GUI)
   ⌘⇧K               Clear terminal screen
   Scroll / ⇧PgUp    Scrollback history (Shift+drag selects when mouse tracked)
   Drop files        Paste shell-quoted paths into focused session
-  Right-click       Context menu (Copy, Paste, Split, Checkpoint, Kill)
+  Right-click       Context menu (Open, Open With…, Copy Link on links, plus pane actions)
   ⌘/                Help window (F1 reaches terminal apps like vim)
   View → Input      Switch between Terminal (direct) and Command line + output
 
