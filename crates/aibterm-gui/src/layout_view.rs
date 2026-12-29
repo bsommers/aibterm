@@ -359,6 +359,9 @@ fn render_single_pane(
                             ui,
                             TerminalPaintParams {
                                 session_id: id,
+                                cwd: info.map_or("", |s| {
+                                    s.pwd.as_deref().filter(|p| !p.is_empty()).unwrap_or(&s.cwd)
+                                }),
                                 focus_id: focused.then_some(params.term_focus_id),
                                 screen,
                                 alive,
