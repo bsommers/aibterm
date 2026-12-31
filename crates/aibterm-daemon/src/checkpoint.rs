@@ -1009,9 +1009,15 @@ mod tests {
         let non_repo = tempfile::tempdir().unwrap();
         assert!(capture_git_ref(non_repo.path()).is_none());
 
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let git_ref = capture_git_ref(repo_root).expect("should detect git repo");
-        assert_eq!(git_ref.head.len(), 40);
+        let repo = fake_repo("ref: refs/heads/main\n");
+        fs::write(
+            repo.path().join(".git/refs/heads/main"),
+            format!("{ID_A}\n"),
+        )
+        .unwrap();
+        let git_ref = capture_git_ref(repo.path()).expect("should detect git repo");
+        assert_eq!(git_ref.head, ID_A);
+        assert_eq!(git_ref.branch.as_deref(), Some("main"));
     }
 
     const ID_A: &str = "0123456789abcdef0123456789abcdef01234567";
