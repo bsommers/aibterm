@@ -72,7 +72,7 @@ aibterm harness spawn opencode
 aibterm harness spawn cursor-agent
 ```
 
-Detect-only stubs (`grok`, `agy`, `pi`, `devin`) refuse spawn in Phase 1.
+`devin` is detect-only and cannot be started. For the other agents and their accounts see [Harnesses and agents](usermanual/05-harnesses-and-agents.md).
 
 ## TUI / GUI
 

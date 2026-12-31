@@ -5,9 +5,11 @@ use crate::journal::{
 use crate::mailbox::{MailDiskOp, Mailbox};
 use crate::server::AuthScope;
 use crate::server::Conns;
-use crate::session::{cleanup_stale_shim_files, PtyBackendKind, Session, SpawnSpec};
+use crate::session::{
+    cleanup_stale_shim_files, wait_for_shim_end, PtyBackendKind, Session, SpawnSpec,
+};
 use aibterm_core::*;
-use aibterm_harness::Registry;
+use aibterm_harness::{Pane, Recovery, RecoveryMode, Registry};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -45,6 +47,9 @@ pub struct DaemonState {
     ends_before: Option<Instant>,
     pub restored_sessions: usize,
     pub harnesses: Registry,
+    /// Held while a checkpoint is restored, so that two restores cannot both find
+    /// its conversation free.
+    restore_lock: Arc<Mutex<()>>,
     pub started: Instant,
     pub socket_display: String,
     pub tcp_listen: Option<String>,
@@ -102,6 +107,7 @@ impl DaemonState {
             ends_before: None,
             restored_sessions: 0,
             harnesses: Registry::new(),
+            restore_lock: Arc::new(Mutex::new(())),
             started: Instant::now(),
             socket_display,
             tcp_listen,
@@ -409,8 +415,124 @@ fn respawn_dir(saved: &str) -> PathBuf {
     data_dir()
 }
 
+/// How often running agents are asked which conversation they have open.
+pub const CONVERSATION_POLL: Duration = Duration::from_secs(5);
+
+/// Keep the `resume_id` of every running agent at the conversation it has open.
+/// It has to be known before the program ends: most agents say it only while
+/// they run.
+pub async fn track_conversations(state: &Arc<Mutex<DaemonState>>) {
+    let panes: Vec<(SessionId, Option<String>, Pane)> = {
+        let st = state.lock().await;
+        st.sessions
+            .iter()
+            .filter(|(_, s)| s.is_alive())
+            .filter_map(|(id, s)| {
+                let kind = s.agent_meta.harness.clone()?;
+                let pane = Registry::has_conversations(&kind).then(|| Pane {
+                    kind,
+                    args: s.argv.iter().skip(1).cloned().collect(),
+                    env: s.env.clone(),
+                    pid: s.pid,
+                    started: s.started,
+                })?;
+                Some((*id, s.agent_meta.resume_id.clone(), pane))
+            })
+            .collect()
+    };
+    if panes.is_empty() {
+        return;
+    }
+    let found = run_blocking(move || {
+        Ok(panes
+            .into_iter()
+            .filter_map(|(id, before, pane)| {
+                let now = aibterm_harness::discover(&pane);
+                (now.is_some() && now != before).then_some((id, pane.pid, before, now))
+            })
+            .collect::<Vec<_>>())
+    })
+    .await
+    .unwrap_or_default();
+    let mut changed = false;
+    {
+        let mut st = state.lock().await;
+        for (id, pid, before, conversation) in found {
+            if let Some(s) = st.sessions.get_mut(&id) {
+                // Not if the program or the id was replaced in the meantime.
+                if s.pid == pid && s.agent_meta.resume_id == before {
+                    s.agent_meta.resume_id = conversation;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        persist_journal(state).await;
+    }
+}
+
+/// The session, other than `except`, that has this conversation open or may open it
+/// again by itself.
+fn conversation_holder(
+    sessions: &HashMap<SessionId, Session>,
+    conversation: Option<&str>,
+    except: Option<SessionId>,
+) -> Option<SessionId> {
+    let conversation = conversation?;
+    sessions
+        .iter()
+        .find(|(id, s)| {
+            Some(**id) != except
+                && s.agent_meta.resume_id.as_deref() == Some(conversation)
+                && (s.is_alive()
+                    || (s.agent_meta.status != AgentStatus::Exited
+                        && s.agent_meta.restart_policy != AgentRestartPolicy::Never))
+        })
+        .map(|(id, _)| *id)
+}
+
+/// The command that starts a saved session's program again in its conversation.
+/// Runs the program's `--help`, so not under the state lock.
+fn restart_command(
+    id: SessionId,
+    agent_meta: &mut AgentMeta,
+    argv: Vec<String>,
+    env: &[(String, String)],
+    cwd: &str,
+    mode: RecoveryMode,
+) -> Result<Vec<String>, AibError> {
+    if argv.is_empty() {
+        return Ok(argv);
+    }
+    let Recovery { plan, resume_id } = Registry::new()
+        .directory_gone(!Path::new(cwd).is_dir())
+        .recover(
+            agent_meta.harness.as_ref(),
+            &argv,
+            env,
+            agent_meta.resume_id.as_deref(),
+            mode,
+        )
+        .map_err(AibError::msg)?;
+    if let Some(warning) = &plan.warning {
+        tracing::warn!(session_id = %id, strategy = %plan.strategy, "{warning}");
+    }
+    agent_meta.resume_id = resume_id;
+    Ok(std::iter::once(plan.program).chain(plan.args).collect())
+}
+
+fn conversation_open(other: SessionId) -> AibError {
+    AibError::msg(format!(
+        "session {other} has this conversation open; end that session first"
+    ))
+}
+
 /// See `DaemonState::begin_shutdown`.
 const SHUTDOWN_END_GRACE: Duration = Duration::from_secs(1);
+
+/// How long a restart waits for the shim of the ended program to go.
+const SHIM_END_WAIT: Duration = Duration::from_secs(5);
 
 struct RestartJob {
     id: SessionId,
@@ -424,6 +546,7 @@ struct RestartJob {
     agent_meta: AgentMeta,
     created_at: String,
     timestamps: Vec<Instant>,
+    ended_shim: Option<PathBuf>,
 }
 
 /// Supervise sessions whose program ended by itself. `never` marks them
@@ -455,6 +578,11 @@ pub async fn supervise_agents(
             ..
         } = &mut *guard;
         let mut jobs = Vec::new();
+        let mut open: HashSet<String> = sessions
+            .values()
+            .filter(|s| s.is_alive())
+            .filter_map(|s| s.agent_meta.resume_id.clone())
+            .collect();
         for (id, s) in sessions.iter_mut() {
             if s.is_alive() {
                 continue;
@@ -479,7 +607,16 @@ pub async fn supervise_agents(
                     None => continue,
                 },
             };
-            if !restart {
+            // A checkpoint of an ended session can have been restored meanwhile.
+            let taken = s
+                .agent_meta
+                .resume_id
+                .as_ref()
+                .is_some_and(|conversation| open.contains(conversation));
+            if restart && taken && s.agent_meta.status != AgentStatus::Exited {
+                tracing::warn!(session_id = %id, "not restarted: another session has its conversation open");
+            }
+            if !restart || taken {
                 if s.agent_meta.status != AgentStatus::Exited {
                     s.agent_meta.status = AgentStatus::Exited;
                     journal_stale = true;
@@ -500,6 +637,7 @@ pub async fn supervise_agents(
                 continue;
             }
             s.restart_timestamps.push(now);
+            open.extend(s.agent_meta.resume_id.clone());
             s.agent_meta.restart_count = s.agent_meta.restart_count.saturating_add(1);
             s.agent_meta.status = AgentStatus::Running;
             *restart_attempts = restart_attempts.wrapping_add(1).max(1);
@@ -515,6 +653,7 @@ pub async fn supervise_agents(
                 agent_meta: s.agent_meta.clone(),
                 created_at: s.created_at.clone(),
                 timestamps: s.restart_timestamps.clone(),
+                ended_shim: s.end_shim(),
             });
         }
         (jobs, *pty_backend)
@@ -531,13 +670,22 @@ pub async fn supervise_agents(
         let id = job.id;
         let attempt = job.attempt;
         let timestamps = job.timestamps;
+        let conversation = job.agent_meta.resume_id.clone();
         let res = run_blocking(move || {
-            let program = job
-                .argv
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "/bin/sh".into());
-            let args: Vec<&str> = job.argv.iter().skip(1).map(|a| a.as_str()).collect();
+            if let Some(sock_path) = &job.ended_shim {
+                wait_for_shim_end(sock_path, SHIM_END_WAIT);
+            }
+            let mut agent_meta = job.agent_meta;
+            let argv = restart_command(
+                job.id,
+                &mut agent_meta,
+                job.argv,
+                &job.env,
+                &job.cwd,
+                RecoveryMode::Restart,
+            )?;
+            let program = argv.first().cloned().unwrap_or_else(|| "/bin/sh".into());
+            let args: Vec<&str> = argv.iter().skip(1).map(|a| a.as_str()).collect();
             Session::spawn_spec(SpawnSpec {
                 id: job.id,
                 cwd: &respawn_dir(&job.cwd),
@@ -546,7 +694,7 @@ pub async fn supervise_agents(
                 cols: job.cols,
                 rows: job.rows,
                 env: &job.env,
-                agent_meta: job.agent_meta,
+                agent_meta,
                 created_at: Some(job.created_at),
                 vt_snapshot: None,
                 backend,
@@ -578,7 +726,11 @@ pub async fn supervise_agents(
                             // Keep the metadata and the size that changed
                             // during the restart. The new program is running,
                             // whatever was asked of the one that had ended.
+                            let resumed = new_sess.agent_meta.resume_id.take();
                             new_sess.agent_meta = current.agent_meta.clone();
+                            if current.agent_meta.resume_id == conversation {
+                                new_sess.agent_meta.resume_id = resumed;
+                            }
                             new_sess.agent_meta.status = AgentStatus::Running;
                             if (current.cols, current.rows) != (new_sess.cols, new_sess.rows) {
                                 let _ = new_sess.resize_px(current.cols, current.rows, 0, 0);
@@ -915,8 +1067,21 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
 
     let mut restored = Vec::new();
     let mut failed = Vec::new();
+    // Two sessions can have been in one conversation, by a switch inside an agent.
+    let mut open: HashSet<String> = HashSet::new();
 
-    for rec in loaded.sessions {
+    for mut rec in loaded.sessions {
+        // An agent finds its conversation by the directory it was started in, and
+        // the one its terminal last reported may be another.
+        if rec
+            .agent_meta
+            .harness
+            .as_ref()
+            .is_some_and(Registry::has_conversations)
+            && Path::new(&rec.cwd).is_dir()
+        {
+            rec.pwd = None;
+        }
         let dir = if let Some(ref pwd) = rec.pwd {
             if Path::new(pwd).is_dir() {
                 PathBuf::from(pwd)
@@ -965,6 +1130,9 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
                     {
                         sess.agent_meta.status = AgentStatus::Running;
                     }
+                    if sess.is_alive() {
+                        open.extend(sess.agent_meta.resume_id.clone());
+                    }
                     restored.push((id, sess));
                     continue;
                 }
@@ -1002,8 +1170,19 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         let mut agent_meta = rec.agent_meta;
         agent_meta.status = AgentStatus::Running;
         let created_at = rec.created_at;
+        let saved_cwd = rec.cwd;
+        let taken = agent_meta
+            .resume_id
+            .as_ref()
+            .is_some_and(|conversation| open.contains(conversation));
+        let mode = if taken {
+            RecoveryMode::Restore { in_use: true }
+        } else {
+            RecoveryMode::Restart
+        };
 
         match run_blocking(move || {
+            let argv = restart_command(id, &mut agent_meta, argv, &env, &saved_cwd, mode)?;
             let program = &argv[0];
             let args: Vec<&str> = argv.iter().skip(1).map(|s| s.as_str()).collect();
             Session::spawn_spec(SpawnSpec {
@@ -1023,7 +1202,10 @@ pub async fn restore_from_journal(state: &Arc<Mutex<DaemonState>>) -> usize {
         })
         .await
         {
-            Ok(sess) => restored.push((id, sess)),
+            Ok(sess) => {
+                open.extend(sess.agent_meta.resume_id.clone());
+                restored.push((id, sess));
+            }
             Err(e) => {
                 failed.push(original);
                 tracing::warn!(session_id = %id, error = %e, "failed to restore session from journal");
@@ -1445,6 +1627,7 @@ async fn dispatch_inner(
             label,
             agent_meta,
         } => {
+            track_conversations(state).await;
             let (snap_rx, text, cols, rows, cwd, argv, env, merged_meta, checkpoints, current_gen) = {
                 let st = state.lock().await;
                 let s = st
@@ -1547,15 +1730,27 @@ async fn dispatch_inner(
                 (st.checkpoints.clone(), st.pty_backend)
             };
             let rec = run_blocking(move || checkpoints.load(checkpoint_id)).await?;
-            let slot = state.lock().await.reserve_sessions(1)?;
+            let restore_lock = state.lock().await.restore_lock.clone();
+            let _restoring = restore_lock.lock().await;
+            track_conversations(state).await;
+            let (slot, in_use) = {
+                let st = state.lock().await;
+                let id = rec.info.agent_meta.resume_id.as_deref();
+                let in_use = conversation_holder(&st.sessions, id, None).is_some();
+                (st.reserve_sessions(1)?, in_use)
+            };
             let sess = run_blocking(move || {
                 let registry =
                     aibterm_harness::Registry::new().directory_gone(!Path::new(&rec.cwd).is_dir());
-                let plan = registry.resolve_resume(
-                    rec.info.agent_meta.harness.as_ref(),
-                    &rec.argv,
-                    rec.info.agent_meta.resume_id.as_deref(),
-                );
+                let Recovery { plan, resume_id } = registry
+                    .recover(
+                        rec.info.agent_meta.harness.as_ref(),
+                        &rec.argv,
+                        &rec.env,
+                        rec.info.agent_meta.resume_id.as_deref(),
+                        RecoveryMode::Restore { in_use },
+                    )
+                    .map_err(AibError::msg)?;
                 if let Some(ref warning) = plan.warning {
                     tracing::warn!(
                         checkpoint_id = %checkpoint_id,
@@ -1567,6 +1762,7 @@ async fn dispatch_inner(
                     .map_err(|e| AibError::msg(e.to_string()))?;
                 let args: Vec<&str> = plan.args.iter().map(|s| s.as_str()).collect();
                 let mut agent_meta = rec.info.agent_meta;
+                agent_meta.resume_id = resume_id;
                 agent_meta.status = AgentStatus::Running;
                 Session::spawn_spec(SpawnSpec {
                     id: SessionId::new(),
@@ -1824,23 +2020,40 @@ async fn dispatch_inner(
             CommandResult::MailReplay(prepared.result)
         }
         Command::HarnessSpawn { kind, opts } => {
-            let ((program, args, cwd), slot, backend) = {
+            let (slot, backend) = {
                 let st = state.lock().await;
-                let resolved = st
-                    .harnesses
+                st.harnesses
                     .resolve_spawn(&kind, &opts)
                     .map_err(AibError::HarnessUnavailable)?;
-                (resolved, st.reserve_sessions(1)?, st.pty_backend)
+                (st.reserve_sessions(1)?, st.pty_backend)
             };
             let cols = opts.cols.unwrap_or(80);
             let rows = opts.rows.unwrap_or(24);
-            let env = opts.env;
-            let mut agent_meta = opts.agent_meta;
-            agent_meta.harness = Some(kind);
-            agent_meta.status = AgentStatus::Running;
+            let (cwd, launch, kind, opts) = run_blocking(move || {
+                let cwd = requested_cwd_or_home(opts.cwd.as_ref().map(PathBuf::from))?;
+                let launch = Registry::new()
+                    .prepare_launch(&kind, &opts)
+                    .map_err(AibError::HarnessUnavailable)?;
+                Ok((cwd, launch, kind, opts))
+            })
+            .await?;
+            let restore_lock = state.lock().await.restore_lock.clone();
+            let _opening = restore_lock.lock().await;
+            if launch.resume_id.is_some() {
+                track_conversations(state).await;
+                let st = state.lock().await;
+                let conversation = launch.resume_id.as_deref();
+                if let Some(other) = conversation_holder(&st.sessions, conversation, None) {
+                    return Err(conversation_open(other));
+                }
+            }
             let sess = run_blocking(move || {
-                let cwd = requested_cwd_or_home(cwd)?;
-                let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                let (program, env) = (launch.program, launch.env);
+                let mut agent_meta = opts.agent_meta;
+                agent_meta.harness = Some(kind);
+                agent_meta.status = AgentStatus::Running;
+                agent_meta.resume_id = launch.resume_id;
+                let arg_refs: Vec<&str> = launch.args.iter().map(|s| s.as_str()).collect();
                 Session::spawn_spec(SpawnSpec {
                     id: SessionId::new(),
                     cwd: &cwd,
@@ -1952,7 +2165,7 @@ async fn dispatch_inner(
                 expanded
                     .into_iter()
                     .map(|agent| {
-                        let opts = HarnessOpts {
+                        let mut opts = HarnessOpts {
                             cwd: agent.cwd,
                             args: agent.args,
                             env: agent.env,
@@ -1972,25 +2185,49 @@ async fn dispatch_inner(
                                 restart_count: 0,
                             },
                         };
-                        let resolved =
+                        let launch =
                             harnesses
-                                .resolve_spawn(&agent.harness, &opts)
+                                .prepare_launch(&agent.harness, &opts)
                                 .map_err(|e| {
                                     AibError::HarnessUnavailable(format!(
                                         "swarm agent `{}`: {e}",
                                         agent.id
                                     ))
                                 })?;
-                        let dir = requested_cwd_or_home(resolved.2.clone())
+                        let dir = requested_cwd_or_home(launch.cwd.clone())
                             .map_err(|e| named(&agent.id, e))?;
-                        let program = resolved.0.display().to_string();
+                        let program = launch.program.display().to_string();
+                        opts.env = launch.env;
+                        opts.agent_meta.resume_id = launch.resume_id;
                         aibterm_pty::resolve_program(&program, &dir, &opts.env)
                             .map_err(|e| named(&agent.id, e))?;
-                        Ok((agent.id, resolved, opts))
+                        Ok((agent.id, (launch.program, launch.args, launch.cwd), opts))
                     })
                     .collect::<AibResult<Vec<_>>>()
             })
             .await?;
+            let restore_lock = state.lock().await.restore_lock.clone();
+            let _opening = restore_lock.lock().await;
+            track_conversations(state).await;
+            {
+                let st = state.lock().await;
+                let mut named_ids = HashSet::new();
+                for (name, _, opts) in &launches {
+                    let Some(conversation) = opts.agent_meta.resume_id.as_deref() else {
+                        continue;
+                    };
+                    if let Some(other) = conversation_holder(&st.sessions, Some(conversation), None)
+                    {
+                        return Err(named(name, conversation_open(other)));
+                    }
+                    if !named_ids.insert(conversation) {
+                        return Err(AibError::msg(format!(
+                            "swarm agent `{name}`: another agent of this swarm opens the same \
+                             conversation"
+                        )));
+                    }
+                }
+            }
             // All agents or none: their places are taken before the first starts.
             let mut slots = state.lock().await.reserve_sessions(launches.len())?;
             let names: Vec<String> = launches.iter().map(|(name, ..)| name.clone()).collect();
@@ -2115,6 +2352,23 @@ async fn dispatch_inner(
                         .map_err(|e| AibError::msg(e.to_string()))
                 })
                 .await?;
+                // No checkpoint of this session is restored while it is in between.
+                let restore_lock = state.lock().await.restore_lock.clone();
+                let _restoring = restore_lock.lock().await;
+                track_conversations(state).await;
+                {
+                    let st = state.lock().await;
+                    let conversation = st
+                        .sessions
+                        .get(&id)
+                        .and_then(|s| s.agent_meta.resume_id.as_deref());
+                    if let Some(other) = conversation_holder(&st.sessions, conversation, Some(id)) {
+                        return Err(AibError::msg(format!(
+                            "session {other} has the conversation of session {id} open; end one of \
+                             them first"
+                        )));
+                    }
+                }
                 let keep = state.lock().await.autocheckpoint_keep;
                 if keep > 0 {
                     match autocheckpoint_one(state, id, "pre-restart", Duration::from_secs(2)).await
@@ -2151,9 +2405,12 @@ async fn dispatch_inner(
                 };
                 let res = run_blocking(move || {
                     old.kill();
+                    let mut meta = agent_meta;
+                    // After the kill: the agent saves its conversation as it ends.
+                    let argv =
+                        restart_command(id, &mut meta, argv, &env, &cwd, RecoveryMode::Restart)?;
                     let program = argv.first().cloned().unwrap_or_else(|| "/bin/zsh".into());
                     let args: Vec<&str> = argv.iter().skip(1).map(|a| a.as_str()).collect();
-                    let mut meta = agent_meta;
                     meta.status = AgentStatus::Running;
                     Session::spawn_spec(SpawnSpec {
                         id: SessionId::new(),

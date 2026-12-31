@@ -137,7 +137,10 @@ version = "0.1.0"
 dependencies = [
  "aibterm-core",
  "aibterm-pty",
+ "chrono",
  "libc",
+ "serde_json",
+ "uuid",
  "which",
 ]
 

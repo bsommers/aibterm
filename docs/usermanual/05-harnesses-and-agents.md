@@ -8,17 +8,50 @@
 aibterm harness list
 aibterm harness spawn shell
 aibterm harness spawn claude
+aibterm harness spawn claude-work     # claude with the account in ~/.claude-work
+aibterm harness spawn codex
 aibterm harness spawn opencode
+aibterm harness spawn grok
+aibterm harness spawn agy
+aibterm harness spawn pi
 aibterm harness spawn cursor-agent
 aibterm harness signal <id> restart
 ```
 
 `aibterm harness spawn <kind> [--cwd DIR]` starts the harness in the directory you run the command from, or in `--cwd DIR` (resolved against your directory; see [Working directory](02-daemon-and-sessions.md#session-lifecycle)). In a swarm manifest, a relative `cwd` is resolved against the directory you run `aibterm swarm launch` from, not against the manifest's location. A request that names no directory at all (a raw protocol client) starts in the home directory.
 
-Phase 1 **spawn**: `shell`, `cursor-agent`, `claude`, `opencode` (when binary on PATH).  
-Phase 1 **detect-only**: `grok`, `agy`, `pi`, `devin`.
+**Spawn**: `shell`, `claude`, `claude-PROFILE`, `codex`, `opencode`, `grok`, `agy`, `pi`, `cursor-agent` (when the binary is on `PATH`).  
+**Detect-only**: `devin`.
 
-**Harness names.** `aibterm harness spawn` and the `harness` key of a swarm manifest take a harness name or the path of a program. The names are `shell`, `cursor-agent` (also `cursor_agent`, `cursor`, `agent`), `claude` and `opencode` (also `open_code`), in any letter case. A program must be written with a slash, for example `./tool` or `/usr/bin/htop`. A word that is neither a harness name nor a path is refused as an unknown harness, so a misspelled name is not run as a program. The detect-only names are known but cannot be started. The MCP tool `harness_spawn` takes only the names its schema lists and no path. A JSON swarm spec names a program as `{"custom": "PROGRAM"}`; there the slash is not required, and a program that cannot be executed is refused (see [Which program runs](02-daemon-and-sessions.md#session-lifecycle)). Replies and `--json` output show the names `cursor_agent` and `open_code`.
+**Claude profiles.** `claude-NAME` starts `claude` with `CLAUDE_CONFIG_DIR` set to `~/.claude-NAME`, so it has its own account, settings and conversations. A shell alias such as `claude-work` is not a program and the daemon cannot run it; the profile name takes its place. `NAME` may contain lower-case letters, digits, `-` and `_`. The directory must exist: create it by running `CLAUDE_CONFIG_DIR=~/.claude-NAME claude` once. `aibterm harness list` shows the profiles that have been used. Other variables that such an alias sets are not known to aibterm. Plain `claude` uses the `CLAUDE_CONFIG_DIR` of the daemon's environment, if there is one.
+
+**Harness names.** `aibterm harness spawn` and the `harness` key of a swarm manifest take a harness name or the path of a program. The names are `shell`, `cursor-agent` (also `cursor_agent`, `cursor`, `agent`), `claude`, `claude-PROFILE`, `codex`, `opencode` (also `open_code`), `grok`, `agy` and `pi`, in any letter case. A program must be written with a slash, for example `./tool` or `/usr/bin/htop`. A word that is neither a harness name nor a path is refused as an unknown harness, so a misspelled name is not run as a program. The detect-only name is known but cannot be started. The MCP tool `harness_spawn` takes only these names and no path. A JSON swarm spec names a profile as `{"claude_profile": "claude-NAME"}` and a program as `{"custom": "PROGRAM"}`; there the slash is not required, and a program that cannot be executed is refused (see [Which program runs](02-daemon-and-sessions.md#session-lifecycle)). Replies and `--json` output show the names `cursor_agent` and `open_code`.
+
+## Conversations
+
+Several agents can work in one directory, and "the latest conversation" is then often another session's. aibterm therefore ties each agent session to one conversation. Its id is the `resume_id` in the session's metadata.
+
+| Agent | How the id is known |
+|---|---|
+| `claude`, `claude-PROFILE`, `grok` | aibterm chooses the id at launch (`--session-id`). While the agent runs, its own files are read every 5 seconds, so a switch with `/clear` or `/resume` is followed. |
+| `pi`, `opencode` | aibterm chooses the id at launch. A switch inside the agent is not noticed: the session returns to the conversation it was started with. |
+| `agy` | Read from the presence file that the running agent holds open. Linux only. |
+| `codex` | Read from the conversation file that the running agent holds open, so `/new` and `/resume` are followed. This needs `codex` to run without its shared background server, so aibterm starts it with `--no-daemon`, unless the arguments name a server (`--remote`). Linux only. The id is known after the first message. |
+
+No id is chosen when the arguments already select a conversation, start a subcommand or a one-shot run (`-p`), or cannot be read with certainty, or when the installed version lacks the option.
+
+The session continues its conversation in these cases:
+
+- **The program ended** and the restart policy asks for a restart, **you restart it** with `aibterm harness signal <id> restart`, or **the daemon starts again** after a stop, a crash or a reboot. The kept options are those listed under *Arguments of a resumed session*, and the first prompt is not sent again. A conversation in which nothing was said yet was never saved; the program is then started as before, prompt included. If the id is not known, the run was one-shot, the arguments cannot be read or the directory is gone, the program is also started as before: a restart that nobody watches neither guesses a conversation nor drops a restriction. For the same reason `--continue` (`codex resume --last`) is left out when the id is not known, and the agent starts a new conversation. If the directory is gone, an agent such as `claude` may refuse to start; the session then stops as `CrashLoop` and keeps its id, so restart it once the directory is back.
+- **You restore a checkpoint.** If another session has the conversation open, or will be restarted into it, the restored session gets a copy of it (a fork) and both go on separately, also after a restart. `agy` and `opencode` cannot copy one, so that restore is refused until the other session ends. An ended session is not started again while the session restored from its checkpoint has the conversation open. The copy holds the conversation as it is now, not as it was when the checkpoint was made: a checkpoint saves the screen, the command and the id, and the agent keeps the conversation. If the id is not known, `claude`, `opencode` and `cursor-agent` continue their latest conversation, and the others start a new one.
+
+Two sessions are never started in one conversation. A harness or swarm start that names a conversation another session has open is refused. If you switch an agent to such a conversation from inside, nothing stops you, but after a daemon restart one of the two gets a copy; where the agent cannot copy, that session is not started and the log says so.
+
+To choose the conversation yourself, set `resume_id` with an agent metadata update. Agents that report their conversation while they run overwrite it.
+
+The directories that agents keep their accounts in (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `PI_CODING_AGENT_DIR`, `OPENCODE_CONFIG_DIR` and the like) are saved with the session, also when they were not set, so a daemon started from another account's shell does not move its agents to that account. API keys in the environment are not saved: an agent that depends on one gets it from the daemon's environment after a restart, or must be started anew.
+
+Sessions separate conversations and accounts, not files: agents in one directory edit the same files. Give each its own directory or git worktree with `--cwd`.
 
 ## Supervision & swarms
 
@@ -42,9 +75,13 @@ A restart keeps the session id. A session that you kill while its restart is in 
 |-----|------------------------|
 | `claude` | Model: `--model`, `--fallback-model`. Permissions and tools: `--permission-mode`, `--permission-prompts`, `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--allowedTools` / `--allowed-tools`, `--disallowedTools` / `--disallowed-tools`, `--tools`, `--restricted`, `--no-chrome`, `--disable-slash-commands`. Settings and extensions: `--settings`, `--setting-sources`, `--safe-mode`, `--bare`, `--mcp-config`, `--strict-mcp-config`, `--plugin-dir`, `--plugin-url`, `--agent`, `--agents`, `--system-prompt`, `--system-prompt-file`, `--append-system-prompt`, `--append-system-prompt-file`. Where it works: `--add-dir`, `-w` / `--worktree` |
 | `cursor-agent` | Model: `--model`. Permissions: `--mode`, `--plan`, `-f` / `--force`, `--yolo`, `--auto-review`, `--sandbox`, `--approve-mcps`, `--trust`. Extensions: `--plugin-dir`. Where it works: `--add-dir`, `--workspace`, `-w` / `--worktree`, `--worktree-base`, `--skip-worktree-setup`. Server: `-e` / `--endpoint`, `-H` / `--header`, `--api-key` |
+| `codex` | `-m`, `--oss`, `--local-provider`, `-p`, `-c`, `--enable`, `--disable`, `--strict-config`, `-s`, `-a`, `--approve-for-me`, both `--dangerously-bypass-...`, `-C`, `--add-dir`, `--search`, `--no-alt-screen`, `--no-daemon`, `--remote`, `--remote-auth-token-env` |
+| `grok` | `-m`, `--reasoning-effort`, `--permission-mode`, `--always-approve`, `--allow`, `--deny`, `--tools`, `--disallowed-tools`, `--disable-web-search`, `--sandbox`, `--no-memory`, `--no-plan`, `--no-subagents`, `--agent`, `--agents`, `--rules`, the `--system-prompt` options, `--cwd`, `--add-dir`, `--leader-socket`, and the display options |
+| `agy` | `--model`, `--effort`, `--mode`, `--sandbox`, `--dangerously-skip-permissions`, `--disable-slash-commands`, `--agent`, `--settings`, `--project`, `--add-dir`, `--server`, `--no-server` |
+| `pi` | `--provider`, `--model`, `--models`, `--thinking`, `--api-key`, the tool, extension, skill, prompt-template, theme and context-file options, `--no-mcp`, `--approve`, `--no-approve`, the system-prompt options, `--session-dir`, `--tui-mode`, `--offline` |
 | `opencode` | `--auto`, `--no-auto`, `--server`, `--standalone`, `--no-standalone`, and the directory argument |
 
-Everything else is left out: the prompt and other positional arguments, options that select or name a conversation (`--resume`, `--continue`, `--session-id` and the like), the options of one-shot runs such as `--print`, debugging options, and every other option, for example `--effort`. The daemon then logs a warning. It names the options it left out when it knows them from the CLI's help, and it counts the words it does not know and the positional arguments. It never logs a value or an unknown word, because a prompt or a value can hold a secret. If a resumed agent needs an option that was left out, start a new session with it instead of restoring.
+Everything else is left out: the prompt and other positional arguments, options that select or name a conversation (`--resume`, `--continue`, `--session-id` and the like), the options of one-shot runs such as `--print`, debugging options, and every other option, for example `--effort` of `claude`. The daemon then logs a warning. It names the options it left out when it knows them from the CLI's help, and it counts the words it does not know and the positional arguments. It never logs a value or an unknown word, because a prompt or a value can hold a secret. If a resumed agent needs an option that was left out, start a new session with it instead of restoring.
 
 Arguments are read the way each CLI reads them. With `claude` and `cursor-agent`, an option with a required value takes the next word whatever it looks like, so in `--model --dangerously-skip-permissions` the second word is a model name and gives no permission. In some cases none of the arguments is kept: the session gets only the resume option, as it did before this list existed, and the warning says so. That happens when:
 
@@ -56,7 +93,7 @@ Arguments are read the way each CLI reads them. With `claude` and `cursor-agent`
 
 Nothing after a `--` is kept.
 
-The lists were taken from the `--help` of `claude` 2.1.358, `cursor-agent` 2026.11.30 and `opencode` 2.6.5. An option that a later version adds is left out until the list names it. A kept worktree option makes the CLI choose its worktree again: whether it finds the earlier one by its name is the CLI's matter, and without a name it will probably create a new one, isolated but without the earlier changes.
+The lists were taken from the `--help` of `claude` 2.1.358, `cursor-agent` 2026.11.30, `opencode` 2.6.5, `codex` 0.180.0, `grok` 2.0.31, `agy` 1.6.6 and `pi` 1.5.0. An option that a later version adds is left out until the list names it. A kept worktree option makes the CLI choose its worktree again: whether it finds the earlier one by its name is the CLI's matter, and without a name it will probably create a new one, isolated but without the earlier changes.
 
 **After a daemon restart.** A session whose program had already ended is run again only if its policy asks for that (`always`, or `on_failure` after a failure). Otherwise it is not restored and no longer appears in the session list; its checkpoints remain. With the shim backend, a session whose shim is still running is attached again and stays listed, whatever the state of its program. A session that runs again starts as `Running`: a `CrashLoop` stop holds only for the daemon run that made it, so such a session is supervised afresh. A program that ended during shutdown, or about a second or less before it began, is treated as stopped together with the daemon and is run again on the next start, because a service manager stops the daemon and its sessions at the same moment. Nothing is restarted while the daemon shuts down.
 

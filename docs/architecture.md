@@ -14,7 +14,7 @@
 | PTY | `aibterm-pty` | `portable-pty` spawn/resize/IO; dedicated reader thread |
 | Shim (Unix) | `aibterm-shim` | Optional per-PTY owner, ring buffer, `0o600` control socket for live survival across daemon restarts ([ADR 002](adr/002-pty-shim-ownership.md)) |
 | VT | `aibterm-vt` | `ghostty-vt` wrapper: screen text + snapshot encode/decode |
-| Harness | `aibterm-harness` | Detect/spawn adapters; Phase 1 spawn vs detect-only stubs |
+| Harness | `aibterm-harness` | Detect/spawn adapters; ties each agent session to its own conversation |
 | Daemon | `aibterm-daemon` (`aibtermd`) | Socket/TCP server, sessions, layout, checkpoint, mailbox |
 | Client lib | `aibterm-client` | NDJSON client + SSH tunnel helper |
 | Surfaces | `aibterm-cli`, `aibterm-tui`, `aibterm-gui`, `aibterm-mcp` | Human and agent frontends |
@@ -63,10 +63,10 @@ Tree of Split | Pane | Stack persisted as JSON under `~/.aibterm/layouts/`. Auto
 
 ## Harnesses
 
-| Kind | Phase 1 |
+| Kind | Support |
 |------|---------|
-| `shell`, `cursor-agent`, `claude`, `opencode` | Spawn when binary on PATH |
-| `grok`, `agy`, `pi`, `devin` | Detect-only stubs |
+| `shell`, `claude`, `claude-PROFILE`, `codex`, `opencode`, `grok`, `agy`, `pi`, `cursor-agent` | Spawn when binary on PATH |
+| `devin` | Detect-only stub |
 
 ## Related graphics
 

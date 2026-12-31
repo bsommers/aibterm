@@ -96,21 +96,15 @@ fn present_stubs_resolve_to_their_path_with_args_and_cwd() {
 #[test]
 fn detect_only_harnesses_refuse_to_spawn_even_when_installed() {
     with_path(|dir| {
-        for kind in [
-            HarnessKind::Grok,
-            HarnessKind::Agy,
-            HarnessKind::Pi,
-            HarnessKind::Devin,
-        ] {
-            stub(dir, kind.as_str(), "true", 0o755);
-            let reg = Registry::new();
-            let entry = reg.list().into_iter().find(|e| e.kind == kind).unwrap();
-            assert!(entry.available && !entry.spawnable, "{entry:?}");
-            let err = reg
-                .resolve_spawn(&kind, &HarnessOpts::default())
-                .unwrap_err();
-            assert!(err.contains("detect-only"), "{err}");
-        }
+        let kind = HarnessKind::Devin;
+        stub(dir, kind.as_str(), "true", 0o755);
+        let reg = Registry::new();
+        let entry = reg.list().into_iter().find(|e| e.kind == kind).unwrap();
+        assert!(entry.available && !entry.spawnable, "{entry:?}");
+        let err = reg
+            .resolve_spawn(&kind, &HarnessOpts::default())
+            .unwrap_err();
+        assert!(err.contains("detect-only"), "{err}");
         let empty = HarnessKind::Custom("  ".into());
         assert!(Registry::new()
             .resolve_spawn(&empty, &HarnessOpts::default())

@@ -125,7 +125,7 @@ REFUSED = [
     ("swarm_launch", {"toml": "[[agents]]"}),
     ("swarm_launch", {"spec": {"agents": [{"id": "a", "count": 100000}]}}),
     ("swarm_launch", {"spec": {"agents": [{"id": "a", "count": -1}]}}),
-    ("harness_spawn", {"kind": "grok"}),
+    ("harness_spawn", {"kind": "devin"}),
     ("harness_signal", {"id": NIL, "signal": "pause"}),
     ("harness_signal", {"id": NIL, "signal": "kill"}),
     ("no_such_tool", {}),

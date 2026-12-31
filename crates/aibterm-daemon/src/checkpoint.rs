@@ -674,7 +674,11 @@ pub(crate) fn scrub_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
         "WAYLAND_DISPLAY",
     ];
     env.into_iter()
-        .filter(|(k, _)| k.starts_with("LC_") || ALLOW.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            k.starts_with("LC_")
+                || ALLOW.contains(&k.as_str())
+                || aibterm_harness::STATE_DIR_VARS.contains(&k.as_str())
+        })
         .collect()
 }
 

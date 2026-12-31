@@ -23,7 +23,7 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 BINARIES = ("aibtermd", "aibterm", "aibterm-mcp")
 ALL_BINARIES = BINARIES + ("aibterm-tui", "aibterm-gui", "aibterm-shim")
-HARNESS_NAMES = ("claude", "cursor-agent", "opencode", "grok", "agy", "pi", "devin")
+HARNESS_NAMES = ("claude", "codex", "cursor-agent", "opencode", "grok", "agy", "pi", "devin")
 
 
 def _has_binaries(directory: Path) -> bool:

@@ -106,7 +106,7 @@ def test_session_lifecycle(daemon):
         ("mail", "ack", NIL),
         ("mail", "nack", NIL),
         ("harness", "signal", NIL, "pause"),
-        ("harness", "spawn", "grok"),
+        ("harness", "spawn", "devin"),
         ("swarm", "launch", "no-such.toml"),
     ],
     ids=lambda a: "-".join(a)[:40],
@@ -193,7 +193,7 @@ def test_mail_lease_expiry_redelivers(daemon):
 
 def test_harness_and_agent_listing(daemon):
     kinds = {h["kind"]: h for h in daemon.json("harness", "list")["harnesses"]}
-    assert kinds["shell"]["available"] and kinds["grok"]["spawnable"] is False
+    assert kinds["shell"]["available"] and kinds["devin"]["spawnable"] is False
     sid = daemon.json("harness", "spawn", "shell", "--cwd", str(daemon.work))["id"]
     for signal_name in ("pause", "resume"):
         daemon.cli("harness", "signal", sid, signal_name, check=True)
@@ -330,7 +330,7 @@ def test_daemon_start_passes_the_token_flag_to_the_daemon(sandbox):
 def test_swarm_with_an_unusable_agent_starts_nothing(daemon):
     spec = daemon.work / "swarm.toml"
     for fault in (
-        'harness = "grok"',
+        'harness = "devin"',
         'harness = "./no-such-program"',
         'cwd = "/no/such/directory"',
         "cols = 5000",

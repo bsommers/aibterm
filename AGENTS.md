@@ -30,7 +30,7 @@ Run `aibterm-mcp` as an MCP stdio server (lazy-connects to `aibtermd` on first `
 | `layout_get` / `layout_auto` / `layout_save` / `layout_load` | Pane layouts |
 | `checkpoint_create` / `checkpoint_list` / `checkpoint_restore` / `checkpoint_gc` | Agent-aware checkpoints, VT replay, git ref, retention GC |
 | `mailbox_send` / `mailbox_recv` / `mailbox_ack` / `mailbox_nack` / `mailbox_dead_letters` / `mailbox_dead_letter_replay` / `mailbox_dead_letter_purge` | Durable leased Mailbox v2 (TTL, ack/nack with the lease token, paged dead letters, replay & purge) |
-| `harness_spawn` / `harness_signal` / `harness_list` | cursor-agent, claude, opencode, … |
+| `harness_spawn` / `harness_signal` / `harness_list` | claude, claude-PROFILE, codex, opencode, grok, agy, pi, cursor-agent |
 | `agent_list` / `swarm_launch` | Agent supervision listing & `swarm.toml` staggered launch |
 
 ## CLI equivalents
@@ -80,4 +80,6 @@ Limits: 128 sessions, ended ones included (`AIBTERM_MAX_SESSIONS`); mail body 51
 
 ## Harnesses
 
-Phase 1 spawn: `shell`, `cursor-agent`, `claude`, `opencode`. Detect-only stubs: `grok`, `agy`, `pi`, `devin`.
+Spawn: `shell`, `claude`, `claude-PROFILE` (account in `~/.claude-PROFILE`), `codex`, `opencode`, `grok`, `agy`, `pi`, `cursor-agent`. Detect-only: `devin`.
+
+Each agent session keeps its own conversation (`agent_meta.resume_id`). A supervised restart, `harness signal <id> restart`, a daemon restart and `checkpoint_restore` continue it; restoring while it is open makes a copy. Details: [conversations](docs/usermanual/05-harnesses-and-agents.md#conversations).

@@ -118,6 +118,11 @@ impl Daemon {
         unsafe { libc::kill(self.child.id() as i32, signal) };
     }
 
+    /// For the next start.
+    pub fn set_env(&mut self, name: &str, value: &str) {
+        self.env.push((name.into(), value.into()));
+    }
+
     pub fn restart(&mut self, args: &[&str]) {
         self.sigkill();
         self.child = launch(self.home.path(), &self.sock, &self.env, args);

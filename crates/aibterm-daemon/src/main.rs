@@ -205,6 +205,19 @@ fn main() -> Result<()> {
             });
         }
 
+        // Keeps track of which conversation each agent has open.
+        {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(state::CONVERSATION_POLL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    state::track_conversations(&state).await;
+                }
+            });
+        }
+
         // Background autocheckpoint loop (if enabled).
         if args.autocheckpoint_secs > 0 {
             let cp_state = state.clone();

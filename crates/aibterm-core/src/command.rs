@@ -370,7 +370,20 @@ pub enum HarnessKind {
     Pi,
     Devin,
     Shell,
+    Codex,
+    /// `claude` with a configuration directory, and so an account, of its own:
+    /// `claude-work` uses `~/.claude-work`. Holds the whole name.
+    ClaudeProfile(String),
     Custom(String),
+}
+
+fn is_claude_profile(name: &str) -> bool {
+    name.strip_prefix("claude-").is_some_and(|profile| {
+        (1..=64).contains(&profile.len())
+            && profile
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    })
 }
 
 impl HarnessKind {
@@ -384,6 +397,8 @@ impl HarnessKind {
             Self::Pi => "pi",
             Self::Devin => "devin",
             Self::Shell => "shell",
+            Self::Codex => "codex",
+            Self::ClaudeProfile(s) => s.as_str(),
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -398,7 +413,18 @@ impl HarnessKind {
             "pi" => Self::Pi,
             "devin" => Self::Devin,
             "shell" => Self::Shell,
+            "codex" => Self::Codex,
+            name if is_claude_profile(name) => Self::ClaudeProfile(name.to_string()),
             _ => Self::Custom(s.to_string()),
+        }
+    }
+
+    /// The profile part of a [`Self::ClaudeProfile`] name. `None` for a name that
+    /// must not become part of a path: the wire format accepts any string.
+    pub fn claude_profile(&self) -> Option<&str> {
+        match self {
+            Self::ClaudeProfile(name) if is_claude_profile(name) => name.strip_prefix("claude-"),
+            _ => None,
         }
     }
 
@@ -409,8 +435,8 @@ impl HarnessKind {
         match Self::parse(s) {
             Self::Custom(program) if !program.contains(std::path::is_separator) => {
                 Err(crate::error::AibError::msg(format!(
-                    "unknown harness `{program}` (expected shell, cursor-agent, claude, opencode, \
-                     or the path of a program, for example `./{program}`)"
+                    "unknown harness `{program}` (expected shell, claude, claude-PROFILE, codex, \
+                     opencode, grok, agy, pi, cursor-agent, or the path of a program, for example `./{program}`)"
                 )))
             }
             kind => Ok(kind),

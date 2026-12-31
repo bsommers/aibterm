@@ -1,5 +1,8 @@
 //! Detect and spawn AI coding agent harnesses.
 
+mod conversation;
+pub use conversation::{discover, Launch, Pane, Recovery, RecoveryMode, STATE_DIR_VARS};
+
 use aibterm_core::{HarnessKind, HarnessListEntry, HarnessOpts, HarnessSignal};
 use std::io::Read;
 use std::path::PathBuf;
@@ -78,6 +81,14 @@ enum Reads {
     /// `opencode`: a value never looks like an option, and the one positional
     /// argument of the plain program is the directory it starts in.
     PlainValue,
+    /// `codex` and `grok`: a value never looks like an option, and positional
+    /// arguments are the prompt.
+    Clap,
+    /// `pi`: a word is one option (`-nt` is not `-n t`), values are separate words.
+    Pi,
+    /// `agy`: as for `pi`, but `-flag` is `--flag`, a value may follow `=`, and
+    /// nothing after the first positional argument is an option.
+    Go,
 }
 
 struct Cli {
@@ -293,6 +304,290 @@ const CURSOR_FLAGS: &[Flag] = {
     ]
 };
 
+/// Flags of `codex`, checked against `codex --help` and `codex resume --help` of
+/// version 0.180.0. `--worktree` is dropped: the conversation keeps its directory.
+const CODEX_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["-c", "--config"], One, Keep),
+        (&["--enable"], One, Keep),
+        (&["--disable"], One, Keep),
+        (&["--remote"], One, Keep),
+        (&["--remote-auth-token-env"], One, Keep),
+        (&["--strict-config"], Nothing, Keep),
+        (&["-m", "--model"], One, Keep),
+        (&["--oss"], Nothing, Keep),
+        (&["--local-provider"], One, Keep),
+        (&["-p", "--profile"], One, Keep),
+        (&["-s", "--sandbox"], One, Keep),
+        (&["--approve-for-me"], Nothing, Keep),
+        (
+            &["--dangerously-bypass-approvals-and-sandbox"],
+            Nothing,
+            Keep,
+        ),
+        (&["--dangerously-bypass-hook-trust"], Nothing, Keep),
+        (&["-C", "--cd"], One, Keep),
+        (&["--add-dir"], One, Keep),
+        (&["-a", "--ask-for-approval"], One, Keep),
+        (&["--search"], Nothing, Keep),
+        (&["--no-alt-screen"], Nothing, Keep),
+        (&["--no-daemon"], Nothing, Keep),
+        (&["--cloud"], Nothing, Cloud),
+        (&["--env"], One, Drop),
+        (&["-i", "--image"], Many, Drop),
+        (&["--worktree"], Nothing, Drop),
+        (&["--last"], Nothing, Drop),
+        (&["--all"], Nothing, Drop),
+        (&["--include-non-interactive"], Nothing, Drop),
+    ]
+};
+const CODEX_SUBCOMMANDS: &[&str] = &[
+    "agents",
+    "exec",
+    "e",
+    "review",
+    "login",
+    "logout",
+    "mcp",
+    "plugin",
+    "app-server",
+    "remote-control",
+    "completion",
+    "update",
+    "doctor",
+    "sandbox",
+    "debug",
+    "resume",
+    "queue",
+    "archive",
+    "delete",
+    "migrate-rollouts",
+    "migrate-nfs-db",
+    "unarchive",
+    "fork",
+    "exec-server",
+    "features",
+    "help",
+];
+
+/// Flags of `grok`, checked against `grok --help` of version 2.0.31.
+const GROK_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--add-dir"], One, Keep),
+        (&["--agent"], One, Keep),
+        (&["--agents"], One, Keep),
+        (&["--allow", "--allowedTools", "--allowed-tools"], One, Keep),
+        (&["--always-approve"], Nothing, Keep),
+        (&["--cwd"], One, Keep),
+        (&["--deny", "--disallowedTools"], One, Keep),
+        (&["--disable-web-search"], Nothing, Keep),
+        (&["--disallowed-tools"], One, Keep),
+        (&["--fullscreen"], Nothing, Keep),
+        (&["--leader-socket"], One, Keep),
+        (&["-m", "--model"], One, Keep),
+        (&["--minimal"], Nothing, Keep),
+        (&["--no-alt-screen"], Nothing, Keep),
+        (&["--no-memory"], Nothing, Keep),
+        (&["--no-plan"], Nothing, Keep),
+        (&["--no-subagents"], Nothing, Keep),
+        (&["--permission-mode"], One, Keep),
+        (&["--reasoning-effort", "--effort"], One, Keep),
+        (&["--rules"], One, Keep),
+        (&["--sandbox"], One, Keep),
+        (&["--system-prompt", "--system-prompt-override"], One, Keep),
+        (&["--system-prompt-file"], One, Keep),
+        (&["--tools"], One, Keep),
+        (&["-w", "--worktree"], Optional, Drop),
+        (&["--worktree-ref"], One, Drop),
+        (&["--debug"], Nothing, Drop),
+        (&["--debug-file"], One, Drop),
+        (&["--include-partial-messages"], Nothing, Drop),
+        (&["--json-schema"], One, Drop),
+        (&["--max-turns"], One, Drop),
+        (&["--memory-flush"], Nothing, Drop),
+        (&["--oauth"], Nothing, Drop),
+        (&["--output-format"], One, Drop),
+        (&["-p", "--single"], Optional, Drop),
+        (&["--prompt-file"], One, Drop),
+        (&["--prompt-json"], One, Drop),
+        (&["--restore-code"], Nothing, Drop),
+        (&["--verbatim"], Nothing, Drop),
+        (&["-c", "--continue"], Nothing, Drop),
+        (&["-r", "--resume"], Optional, Drop),
+        (&["--fork"], Optional, Drop),
+        (&["--fork-session"], Nothing, Drop),
+        (&["-s", "--session-id"], One, Drop),
+    ]
+};
+const GROK_SUBCOMMANDS: &[&str] = &[
+    "about",
+    "agent",
+    "agent-host",
+    "automations",
+    "bedrock",
+    "clone",
+    "cloud",
+    "completions",
+    "dashboard",
+    "doctor",
+    "du",
+    "env",
+    "export",
+    "generate-rule",
+    "help",
+    "inspect",
+    "leader",
+    "login",
+    "logout",
+    "mcp",
+    "memory",
+    "models",
+    "persist",
+    "plugin",
+    "sessions",
+    "setup",
+    "team",
+    "trace",
+    "update",
+    "usage",
+    "version",
+    "whoami",
+    "worker",
+    "worktree",
+    "wrap",
+];
+
+/// Flags of `pi`, checked against `pi --help` of version 1.5.0.
+const PI_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--provider"], One, Keep),
+        (&["--model"], One, Keep),
+        (&["--models"], One, Keep),
+        (&["--api-key"], One, Keep),
+        (&["--system-prompt"], One, Keep),
+        (&["--append-system-prompt"], One, Keep),
+        (&["--session-dir"], One, Keep),
+        (&["--no-tools", "-nt"], Nothing, Keep),
+        (&["--no-builtin-tools", "-nbt"], Nothing, Keep),
+        (&["--tools", "-t"], One, Keep),
+        (&["--exclude-tools", "-xt"], One, Keep),
+        (&["--thinking"], One, Keep),
+        (&["--extension", "-e"], One, Keep),
+        (&["--no-extensions", "-ne"], Nothing, Keep),
+        (&["--no-mcp"], Nothing, Keep),
+        (&["--skill"], One, Keep),
+        (&["--no-skills", "-ns"], Nothing, Keep),
+        (&["--prompt-template"], One, Keep),
+        (&["--no-prompt-templates", "-np"], Nothing, Keep),
+        (&["--theme"], One, Keep),
+        (&["--use-theme"], One, Keep),
+        (&["--no-themes"], Nothing, Keep),
+        (&["--no-context-files", "-nc"], Nothing, Keep),
+        (&["--tui-mode"], One, Keep),
+        (&["--approve", "-a"], Nothing, Keep),
+        (&["--no-approve", "-na"], Nothing, Keep),
+        (&["--offline"], Nothing, Keep),
+        (&["--mode"], One, Drop),
+        (&["--print", "-p"], Nothing, Drop),
+        (&["--continue", "-c"], Nothing, Drop),
+        (&["--resume", "-r"], Nothing, Drop),
+        (&["--session"], One, Drop),
+        (&["--session-id"], One, Drop),
+        (&["--fork"], One, Drop),
+        (&["--no-session"], Nothing, Drop),
+        (&["--name", "-n"], One, Drop),
+        (&["--export"], One, Drop),
+        (&["--list-models"], Optional, Drop),
+        (&["--verbose"], Nothing, Drop),
+    ]
+};
+const PI_SUBCOMMANDS: &[&str] = &[
+    "install",
+    "remove",
+    "uninstall",
+    "update",
+    "list",
+    "config",
+    "auth",
+    "mcp",
+];
+
+/// Flags of `agy`, checked against `agy --help` of version 1.6.6.
+const AGY_FLAGS: &[Flag] = {
+    use {OnResume::*, Takes::*};
+    &[
+        (&["--add-dir"], One, Keep),
+        (&["--agent"], One, Keep),
+        (&["--dangerously-skip-permissions"], Nothing, Keep),
+        (&["--effort"], One, Keep),
+        (&["--mode"], One, Keep),
+        (&["--model"], One, Keep),
+        (&["--no-server"], Nothing, Keep),
+        (&["--project"], One, Keep),
+        (&["--sandbox"], Nothing, Keep),
+        (&["--server"], Nothing, Keep),
+        (&["--settings"], One, Keep),
+        (&["--remote-agent"], Nothing, Cloud),
+        (&["--remote-control"], Nothing, Drop),
+        (&["--new-project"], Nothing, Drop),
+        (&["--disable-slash-commands"], Nothing, Keep),
+        (&["--hub"], Nothing, Drop),
+        (&["--hub-port"], One, Drop),
+        (&["--input-format"], One, Drop),
+        (&["--output-format"], One, Drop),
+        (&["--json-schema"], One, Drop),
+        (&["--log-file"], One, Drop),
+        (&["-p", "--print", "--prompt"], One, Drop),
+        (&["-i", "--prompt-interactive"], One, Drop),
+        (&["-c", "--continue"], Nothing, Drop),
+        (&["-r", "--resume", "--conversation"], One, Drop),
+    ]
+};
+const AGY_SUBCOMMANDS: &[&str] = &[
+    "acp",
+    "agent",
+    "agents",
+    "agentview",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "login",
+    "logout",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "server",
+    "update",
+    "usage",
+];
+
+const CODEX: Cli = Cli {
+    flags: CODEX_FLAGS,
+    subcommands: CODEX_SUBCOMMANDS,
+    reads: Reads::Clap,
+};
+const GROK: Cli = Cli {
+    flags: GROK_FLAGS,
+    subcommands: GROK_SUBCOMMANDS,
+    reads: Reads::Clap,
+};
+const PI: Cli = Cli {
+    flags: PI_FLAGS,
+    subcommands: PI_SUBCOMMANDS,
+    reads: Reads::Pi,
+};
+const AGY: Cli = Cli {
+    flags: AGY_FLAGS,
+    subcommands: AGY_SUBCOMMANDS,
+    reads: Reads::Go,
+};
 const CLAUDE: Cli = Cli {
     flags: CLAUDE_FLAGS,
     subcommands: CLAUDE_SUBCOMMANDS,
@@ -338,7 +633,10 @@ fn is_flag(arg: &str) -> bool {
 }
 
 fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
-    let plain_values = cli.reads == Reads::PlainValue;
+    let directory_first = cli.reads == Reads::PlainValue;
+    let whole_words = matches!(cli.reads, Reads::Pi | Reads::Go);
+    // Whether a required value is the next word even if that looks like an option.
+    let any_value = matches!(cli.reads, Reads::AnyValue | Reads::Pi | Reads::Go);
     let mut out = SortedArgs::default();
     let mut first_positional = true;
     let mut after_unknown = false;
@@ -348,7 +646,7 @@ fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
         if arg == "--" {
             let rest = args.len() - i - 1;
             // `opencode` may find its directory there.
-            if plain_values && rest > 0 {
+            if directory_first && rest > 0 {
                 return Err(UNREADABLE);
             }
             out.positionals += rest;
@@ -358,7 +656,15 @@ fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
             if first_positional && cli.subcommands.contains(&arg) {
                 return Err(SUBCOMMAND);
             }
-            if plain_values && first_positional {
+            if cli.reads == Reads::Go {
+                // Perhaps the value of that option, with more options behind it.
+                if after_unknown {
+                    return Err(UNREADABLE);
+                }
+                out.positionals += args.len() - i;
+                break;
+            }
+            if directory_first && first_positional {
                 if after_unknown {
                     return Err(UNREADABLE);
                 }
@@ -372,7 +678,12 @@ fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
             continue;
         }
         let long = arg.starts_with("--");
-        let name = if long {
+        let go_name;
+        let name = if cli.reads == Reads::Go {
+            let word = arg.split('=').next().unwrap_or(arg).trim_start_matches('-');
+            go_name = format!("{}{word}", if word.len() == 1 { "-" } else { "--" });
+            &go_name
+        } else if long || whole_words {
             arg.split('=').next().unwrap_or(arg)
         } else {
             let end = arg.char_indices().nth(2).map_or(arg.len(), |(at, _)| at);
@@ -380,7 +691,7 @@ fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
         };
         let flag = cli.flags.iter().find(|f| f.0.contains(&name));
         // `--flag=value`, or a short flag with its value attached.
-        let attached = if long {
+        let attached = if long || whole_words {
             arg.contains('=')
         } else {
             arg.len() > name.len()
@@ -388,7 +699,11 @@ fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
         let takes_value =
             flag.is_some_and(|f| matches!(f.1, Takes::One | Takes::Optional | Takes::Many));
         // Several short flags in one word, or one flag and its value?
-        if !long && attached && !takes_value {
+        if !long && !whole_words && attached && !takes_value {
+            return Err(UNREADABLE);
+        }
+        // Not known to be read as a value.
+        if cli.reads == Reads::Pi && attached && flag.is_some() {
             return Err(UNREADABLE);
         }
         after_unknown = flag.is_none() && !attached;
@@ -400,14 +715,16 @@ fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
         if on_resume == OnResume::Cloud {
             return Err(CLOUD);
         }
-        // What `claude` and `cursor-agent` make of a switch with a value is
-        // not known.
-        if !plain_values && attached && takes == Takes::Nothing {
+        // What the others make of a switch with a value is not known.
+        if !matches!(cli.reads, Reads::PlainValue | Reads::Go)
+            && attached
+            && takes == Takes::Nothing
+        {
             return Err(UNREADABLE);
         }
         let required = matches!(takes, Takes::One | Takes::Many);
         let next = args.get(i + 1).map(String::as_str);
-        if !plain_values && required && !attached && next == Some("--") {
+        if !directory_first && required && !attached && next == Some("--") {
             return Err(UNREADABLE);
         }
         let next = next.filter(|a| *a != "--");
@@ -418,7 +735,7 @@ fn sort_args(cli: &Cli, args: &[String]) -> Result<SortedArgs, &'static str> {
             Takes::Bool => usize::from(next.is_some_and(|a| BOOLEAN_WORDS.contains(&a))),
             // Read otherwise, `claude --model --x` would grant a permission
             // that the original run never had.
-            Takes::One if !plain_values => usize::from(next.is_some()),
+            Takes::One if any_value => usize::from(next.is_some()),
             Takes::One | Takes::Optional => usize::from(word),
             Takes::Many => next.map_or(0, |_| {
                 1 + args[i + 2..].iter().take_while(|a| !is_flag(a)).count()
@@ -631,6 +948,7 @@ simple_harness!(OpenCode, HarnessKind::OpenCode, &["opencode"]);
 simple_harness!(Grok, HarnessKind::Grok, &["grok"]);
 simple_harness!(Agy, HarnessKind::Agy, &["agy"]);
 simple_harness!(Pi, HarnessKind::Pi, &["pi"]);
+simple_harness!(Codex, HarnessKind::Codex, &["codex"]);
 simple_harness!(Devin, HarnessKind::Devin, &["devin"]);
 
 pub struct ShellHarness;
@@ -685,6 +1003,7 @@ impl Registry {
                 Box::new(ShellHarness),
                 Box::new(CursorAgent),
                 Box::new(Claude),
+                Box::new(Codex),
                 Box::new(OpenCode),
                 Box::new(Grok),
                 Box::new(Agy),
@@ -695,6 +1014,11 @@ impl Registry {
     }
 
     pub fn get(&self, kind: &HarnessKind) -> Option<&dyn Harness> {
+        // A profile is `claude` with another configuration directory.
+        let kind = match kind {
+            HarnessKind::ClaudeProfile(_) => &HarnessKind::Claude,
+            other => other,
+        };
         self.harnesses
             .iter()
             .find(|h| h.kind() == *kind)
@@ -702,25 +1026,36 @@ impl Registry {
     }
 
     pub fn list(&self) -> Vec<HarnessListEntry> {
-        self.harnesses
-            .iter()
-            .map(|h| HarnessListEntry {
-                kind: h.kind(),
-                available: h.detect(),
-                spawnable: Self::can_spawn(&h.kind()),
-                binary: h.binary_path().map(|p| p.display().to_string()),
-            })
-            .collect()
+        let entry = |kind: HarnessKind, h: &dyn Harness| HarnessListEntry {
+            available: h.detect(),
+            spawnable: Self::can_spawn(&kind),
+            binary: h.binary_path().map(|p| p.display().to_string()),
+            kind,
+        };
+        let mut list = Vec::new();
+        for h in &self.harnesses {
+            list.push(entry(h.kind(), h.as_ref()));
+            if h.kind() == HarnessKind::Claude {
+                let profiles = conversation::claude_profiles();
+                list.extend(profiles.into_iter().map(|kind| entry(kind, h.as_ref())));
+            }
+        }
+        list
     }
 
-    /// Phase 1 spawnable harnesses; others are detect-only stubs.
+    /// Harnesses the daemon can start; `devin` is only detected.
     pub fn can_spawn(kind: &HarnessKind) -> bool {
         matches!(
             kind,
             HarnessKind::Shell
                 | HarnessKind::CursorAgent
                 | HarnessKind::Claude
+                | HarnessKind::ClaudeProfile(_)
+                | HarnessKind::Codex
                 | HarnessKind::OpenCode
+                | HarnessKind::Grok
+                | HarnessKind::Agy
+                | HarnessKind::Pi
                 | HarnessKind::Custom(_)
         )
     }
@@ -743,10 +1078,7 @@ impl Registry {
             .get(kind)
             .ok_or_else(|| format!("unknown harness: {}", kind.as_str()))?;
         if !Self::can_spawn(kind) {
-            return Err(format!(
-                "harness is detect-only (Phase 1): {}",
-                kind.as_str()
-            ));
+            return Err(format!("harness is detect-only: {}", kind.as_str()));
         }
         if !h.detect() && !matches!(kind, HarnessKind::Shell) {
             return Err(format!(
@@ -845,7 +1177,7 @@ impl Registry {
         };
 
         match kind {
-            Some(HarnessKind::Claude) => {
+            Some(HarnessKind::Claude | HarnessKind::ClaudeProfile(_)) => {
                 if let Some(id) = valid_resume_id {
                     if probe(&program, "--resume") {
                         return resumed(&CLAUDE, &["--resume", id], None, "claude-resume-id");
@@ -868,6 +1200,11 @@ impl Registry {
                 }
             }
             Some(HarnessKind::OpenCode) => {
+                if let Some(id) = valid_resume_id.filter(|id| id.starts_with("ses")) {
+                    if probe(&program, "--session") {
+                        return resumed(&OPENCODE, &["--session", id], None, "opencode-session-id");
+                    }
+                }
                 if probe(&program, "--continue") {
                     resumed(&OPENCODE, &["--continue"], None, "opencode-continue")
                 } else {
@@ -889,6 +1226,30 @@ impl Registry {
                     };
                     relaunched(msg)
                 }
+            }
+            // Without an id these start afresh: "the latest conversation" may be
+            // another session's.
+            Some(HarnessKind::Codex | HarnessKind::Grok | HarnessKind::Agy | HarnessKind::Pi) => {
+                let (cli, option, strategy) = match kind {
+                    Some(HarnessKind::Codex) => (&CODEX, "resume", "codex-resume-id"),
+                    Some(HarnessKind::Grok) => (&GROK, "--resume", "grok-resume-id"),
+                    Some(HarnessKind::Agy) => (&AGY, "--conversation", "agy-conversation-id"),
+                    _ => (&PI, "--session-id", "pi-session-id"),
+                };
+                let Some(id) = valid_resume_id else {
+                    return relaunched(
+                        "the conversation of the saved session is not known; starting a new one",
+                    );
+                };
+                if !probe(&program, option.trim_start_matches('-')) {
+                    return relaunched(
+                        "the program does not advertise its resume option; starting a new conversation",
+                    );
+                }
+                let mut plan = resumed(cli, &[], None, strategy);
+                // First, where no prompt or `--` can hide it.
+                plan.args.splice(0..0, [option.to_string(), id.to_string()]);
+                plan
             }
             _ => ResumePlan {
                 program,
@@ -988,13 +1349,11 @@ mod tests {
 
     #[test]
     fn stubs_are_detect_only() {
-        assert!(!Registry::can_spawn(&HarnessKind::Grok));
-        assert!(!Registry::can_spawn(&HarnessKind::Agy));
-        assert!(!Registry::can_spawn(&HarnessKind::Pi));
+        assert!(Registry::can_spawn(&HarnessKind::Grok));
         assert!(!Registry::can_spawn(&HarnessKind::Devin));
         assert!(Registry::can_spawn(&HarnessKind::Claude));
         let err = Registry::new()
-            .resolve_spawn(&HarnessKind::Grok, &HarnessOpts::default())
+            .resolve_spawn(&HarnessKind::Devin, &HarnessOpts::default())
             .unwrap_err();
         assert!(err.contains("detect-only"));
     }

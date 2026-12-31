@@ -344,6 +344,7 @@ enum WorkerMsg {
     Scroll(ScrollAction),
     Snapshot(tokio::sync::oneshot::Sender<Option<Vec<u8>>>),
     ChildExited,
+    EndShim,
     Kill,
     Detach,
 }
@@ -412,6 +413,9 @@ pub struct Session {
     /// journal is rewritten once per change.
     pub end_noted: Option<Option<ExitInfo>>,
     pub shim_meta: Option<ShimMeta>,
+    /// The program's process, and a time not after its start.
+    pub pid: Option<u32>,
+    pub started: std::time::SystemTime,
     screen: Arc<Mutex<SharedScreen>>,
     tx: SyncSender<WorkerMsg>,
     cancelled: Arc<AtomicBool>,
@@ -508,7 +512,10 @@ impl Session {
                 vt_snapshot,
             );
         }
-        let pty = PtySession::spawn(cwd, program, args, cols, rows, env)?;
+        let started = std::time::SystemTime::now();
+        let unset = unset_vars(env);
+        let pty = PtySession::spawn_without(cwd, program, args, cols, rows, env, &unset)?;
+        let pid = pty.pid();
         let argv = pty.argv.clone();
         let cwd_s = pty.cwd.clone();
 
@@ -621,6 +628,8 @@ impl Session {
             restart_attempt: 0,
             end_noted: None,
             shim_meta: None,
+            pid,
+            started,
             screen,
             tx,
             cancelled,
@@ -668,7 +677,14 @@ impl Session {
                 env!("CARGO_PKG_VERSION").to_string(),
             ),
         ];
-        shim_env.extend(env.iter().cloned());
+        let unset = unset_vars(env);
+        shim_env.extend(
+            env.iter()
+                .filter(|(k, _)| !unset.contains(&k.as_str()))
+                .cloned(),
+        );
+        let mut strip_env = aibterm_pty::scrubbed_inherited_marker_names();
+        strip_env.extend(unset.iter().map(|name| (*name).to_string()));
 
         let cfg = ShimConfig {
             session_id: id.to_string(),
@@ -679,7 +695,7 @@ impl Session {
             args: args.iter().map(|s| (*s).to_string()).collect(),
             cwd: cwd.to_path_buf(),
             env: shim_env,
-            strip_env: aibterm_pty::scrubbed_inherited_marker_names(),
+            strip_env,
             cols,
             rows,
             ring_bytes,
@@ -772,6 +788,9 @@ impl Session {
         vt_snapshot: Option<Vec<u8>>,
     ) -> anyhow::Result<Self> {
         let (cols, rows) = aibterm_core::clamp_size(info.cols, info.rows);
+        let pid = (info.alive && info.pid > 0).then_some(info.pid);
+        let started = chrono::DateTime::parse_from_rfc3339(&created_at)
+            .map_or_else(|_| std::time::SystemTime::now(), Into::into);
         let mut conn = conn;
         if (cols, rows) != (info.cols, info.rows) {
             let _ = conn.resize(cols, rows);
@@ -918,6 +937,8 @@ impl Session {
             restart_attempt: 0,
             end_noted: None,
             shim_meta: Some(shim_meta),
+            pid,
+            started,
             screen,
             tx,
             cancelled,
@@ -1124,6 +1145,16 @@ impl Session {
         self.finish_stop(Instant::now() + WORKER_EXIT_TIMEOUT, true);
     }
 
+    /// Asks the shim of a program that has ended to go. It would otherwise keep
+    /// the session's lock, and with it the place of a program started again
+    /// under the same id. The screen stays readable. Returns the socket to pass
+    /// to [`wait_for_shim_end`].
+    pub fn end_shim(&self) -> Option<PathBuf> {
+        let sock_path = self.shim_meta.as_ref()?.sock_path.clone();
+        let _ = self.tx.try_send(WorkerMsg::EndShim);
+        Some(sock_path)
+    }
+
     fn begin_kill(&mut self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.pty_gate.1.notify_all();
@@ -1197,6 +1228,14 @@ impl Drop for Session {
     }
 }
 
+/// The variables a saved session was started without, see `STATE_DIR_VARS`.
+fn unset_vars(env: &[(String, String)]) -> Vec<&str> {
+    env.iter()
+        .filter(|(k, v)| v.is_empty() && aibterm_harness::STATE_DIR_VARS.contains(&k.as_str()))
+        .map(|(k, _)| k.as_str())
+        .collect()
+}
+
 fn short_session_stem(id: SessionId) -> String {
     let hex: String = id
         .to_string()
@@ -1229,6 +1268,20 @@ fn resolve_shim_bin() -> anyhow::Result<PathBuf> {
     }
     which::which("aibterm-shim")
         .map_err(|e| anyhow::anyhow!("aibterm-shim binary not found (build or install it): {e}"))
+}
+
+/// Waits until the shim at `sock_path` has let go of its lock, or `limit` passes.
+pub fn wait_for_shim_end(sock_path: &Path, limit: Duration) {
+    let lock_path = sock_path.with_extension("lock");
+    let deadline = Instant::now() + limit;
+    loop {
+        // A shim that ends removes the lock file last.
+        cleanup_stale_shim_files(sock_path);
+        if !lock_path.exists() || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Remove a stale shim socket and lock file ONLY if the `.lock` is unheld.
@@ -1506,6 +1559,12 @@ fn handle_msg(
                 thread::sleep(Duration::from_millis(5));
             }
             note_ended(screen, pty);
+            WorkerFlow::Continue
+        }
+        WorkerMsg::EndShim => {
+            if matches!(pty, PtyHandle::Shim { .. }) {
+                pty.kill();
+            }
             WorkerFlow::Continue
         }
         WorkerMsg::Kill => {

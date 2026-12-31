@@ -342,7 +342,7 @@ fn tool_defs() -> Vec<Value> {
             "harness_spawn",
             "Spawn an AI harness",
             json!({
-                "kind": { "type": "string", "enum": ["shell", "cursor-agent", "claude", "opencode", "cursor_agent", "open_code"], "description": "Harness kind (default \"shell\"); \"cursor_agent\" and \"open_code\", as harness_list reports them, are accepted too" },
+                "kind": { "type": "string", "description": "Harness kind (default \"shell\"): shell, claude, codex, opencode, grok, agy, pi, cursor-agent, or claude-PROFILE for the account in ~/.claude-PROFILE. \"cursor_agent\" and \"open_code\", as harness_list reports them, are accepted too" },
                 "cwd": { "type": "string", "minLength": 1, "description": "Working directory for the harness (default: the MCP server's directory)" },
                 "agent_id": { "type": "string", "description": "Optional logical agent id" },
                 "group": { "type": "string", "description": "Optional agent group name" },
@@ -367,6 +367,17 @@ fn tool_defs() -> Vec<Value> {
 
 /// Schema of `swarm_launch`'s `spec`. Without it, serde would drop a misspelled
 /// key and launch with the default instead.
+/// The tool starts harnesses only, no other programs.
+fn harness_name(name: &str) -> anyhow::Result<HarnessKind> {
+    match HarnessKind::parse(name) {
+        HarnessKind::Custom(_) | HarnessKind::Devin => anyhow::bail!(
+            "`kind` must be one of shell, claude, claude-PROFILE, codex, opencode, grok, agy, pi, \
+             cursor-agent"
+        ),
+        kind => Ok(kind),
+    }
+}
+
 fn swarm_spec_schema() -> Value {
     let strings = json!({ "type": "array", "items": { "type": "string" } });
     let side = json!({ "type": "integer", "minimum": 1, "maximum": aibterm_core::MAX_TERM_CELLS });
@@ -386,7 +397,7 @@ fn swarm_spec_schema() -> Value {
                     "required": ["id"],
                     "properties": {
                         "id": { "type": "string" },
-                        "harness": { "description": "Harness kind: \"shell\", \"claude\", \"cursor-agent\" or \"opencode\"" },
+                        "harness": { "description": "Harness kind: \"shell\", \"claude\", \"codex\", \"opencode\", \"grok\", \"agy\", \"pi\" or \"cursor-agent\"; {\"claude_profile\": \"claude-NAME\"} for the account in ~/.claude-NAME" },
                         "role": { "type": "string" },
                         "group": { "type": "string" },
                         "parent": { "type": "string" },
@@ -644,7 +655,7 @@ fn build_command(name: &str, args: &Value) -> Result<Command> {
             Command::SwarmLaunch { spec }
         }
         "harness_spawn" => Command::HarnessSpawn {
-            kind: HarnessKind::parse(args["kind"].as_str().unwrap_or("shell")),
+            kind: harness_name(args["kind"].as_str().unwrap_or("shell"))?,
             opts: HarnessOpts {
                 cwd: Some(absolute_dir(str_arg(args, "cwd"))?),
                 agent_meta: AgentMeta {
@@ -1184,7 +1195,7 @@ mod tests {
             ),
             (
                 "harness_spawn",
-                json!({ "kind": "grok" }),
+                json!({ "kind": "devin" }),
                 "`kind` must be one of",
             ),
             (

@@ -286,7 +286,7 @@ def render_architecture() -> None:
   {arrow(800, 460, 800, 510)}
   {panel(120, 520, 280, 140, "PTY", ["portable-pty", "reader thread", "resize/write/kill"], "#38bdf8")}
   {panel(460, 520, 280, 140, "VT", ["ghostty-vt 0.9", "screen text", "snapshot encode"], "#00e5ff")}
-  {panel(800, 520, 280, 140, "Harness", ["shell/claude/…", "detect-only stubs", "spawn + signal"], "#00ff9d")}
+  {panel(800, 520, 280, 140, "Harness", ["shell/claude/…", "codex/grok/agy/pi", "spawn + resume"], "#00ff9d")}
 '''
     out = EXAMPLES / "architecture-overview.svg"
     write_svg(out, body, 1200, 720)
