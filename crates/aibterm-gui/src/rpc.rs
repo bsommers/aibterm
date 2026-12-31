@@ -174,6 +174,17 @@ async fn worker(
     mut rx: UnboundedReceiver<RpcReq>,
     state: Arc<Mutex<RpcSnapshot>>,
 ) {
+    #[cfg(target_os = "macos")]
+    if crate::bundle::launched_from_app()
+        && crate::bundle::can_start_local(|key| std::env::var_os(key).is_some())
+    {
+        // Probe once on launch. Reconnects must respect an explicit stop.
+        if let Err(err) =
+            aibterm_client::daemon::ensure(&ConnectOpts::default(), Duration::from_secs(8)).await
+        {
+            eprintln!("aibtermd startup: {err}");
+        }
+    }
     let mut backoff = aibterm_client::Backoff::interactive();
     let mut next_connect = Instant::now();
     let mut client = match try_connect_inner(&state).await {

@@ -76,3 +76,7 @@ PY
 | TUI | `aibterm tui` → Ctrl-b then `?` for help |
 | GUI | `aibterm gui` → Help menu |
 | MCP | `echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \| aibterm-mcp` |
+
+## macOS app smoke test
+
+With a local CLI on PATH, run `./scripts/build-macos-app.sh` followed by `python3 scripts/test-macos-app.py` in a graphical login session. The test opens the GUI twice using a temporary data root and checks the signature, shell directory, session ID and daemon PID. It stops only the temporary daemon. Check the Finder icon and shortcuts manually.

@@ -4,6 +4,8 @@
 
 ## Build and launch
 
+For a Finder window and Dock icon on macOS, follow the [app build instructions](../running.md#macos-app). The command-line installation below is independent.
+
 Use macOS or Linux with Git, a native compiler and Rust installed through rustup. The checkout selects the toolchain in [rust-toolchain.toml](../../rust-toolchain.toml). Linux also needs Zig 0.17 and the [GUI development packages](../running.md#prerequisites). Agent CLIs are optional. A shell is enough to try the terminal.
 
 ```bash
