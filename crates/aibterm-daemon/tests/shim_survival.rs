@@ -644,3 +644,50 @@ async fn a_restart_that_cannot_work_leaves_the_session_running() {
         shutdown_daemon(&mut client, &mut daemon).await;
     }
 }
+
+/// The shim of a program that has ended keeps the session's lock for a while; a
+/// supervised restart needs the lock for the new program.
+#[tokio::test]
+async fn a_supervised_program_is_started_again() {
+    let env = ShimTestHome::new();
+    let log = env.home.join("runs");
+    let mut daemon = ChildGuard::new(env.spawn_daemon(&[]));
+    let mut client = connect_retry(&env.sock).await;
+    let spawned = client
+        .call(Command::HarnessSpawn {
+            kind: HarnessKind::Shell,
+            opts: HarnessOpts {
+                cwd: Some(env.home.display().to_string()),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "echo x >> {0}; echo RUN-$(wc -l < {0} | tr -d ' '); read line",
+                        log.display()
+                    ),
+                ],
+                env: vec![("SHELL".into(), "/bin/sh".into())],
+                agent_meta: aibterm_core::AgentMeta {
+                    restart_policy: aibterm_core::AgentRestartPolicy::Always,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    let id = match spawned {
+        CommandResult::Session(info) => info.id,
+        other => panic!("{other:?}"),
+    };
+    for run in 1..=3 {
+        wait_for_screen_contains(&mut client, id, &format!("RUN-{run}")).await;
+        client
+            .call(Command::SessionWrite {
+                id,
+                data: "\n".into(),
+            })
+            .await
+            .unwrap();
+    }
+    shutdown_daemon(&mut client, &mut daemon).await;
+}

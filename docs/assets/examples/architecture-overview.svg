@@ -127,7 +127,7 @@
 <path d="M 1070 660 L 1080 660 L 1080 650" fill="none" stroke="#00ff9d" stroke-width="2"/>
 <text x="816" y="548" fill="#00ff9d" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="16" font-weight="700">Harness</text>
 <text x="816" y="574" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">shell/claude/…</text>
-<text x="816" y="596" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">detect-only stubs</text>
-<text x="816" y="618" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">spawn + signal</text>
+<text x="816" y="596" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">codex/grok/agy/pi</text>
+<text x="816" y="618" fill="#f0f6fc" font-family="ui-monospace, 'Cascadia Code', 'Fira Code', Menlo, Consolas, monospace" font-size="13">spawn + resume</text>
 
 </svg>

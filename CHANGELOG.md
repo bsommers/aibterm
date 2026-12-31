@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Agents
+- **More agents can be started.** `codex`, `grok`, `agy` and `pi` join `claude`, `opencode` and `cursor-agent` in `aibterm harness spawn`, swarm manifests, the MCP tool `harness_spawn` and the GUI menu. `claude-NAME` starts `claude` with the account in `~/.claude-NAME`.
+- **Each agent session keeps its own conversation.** A supervised restart, `harness signal <id> restart` and a daemon restart used to start the agent with its first command, in a new and empty conversation. They now continue the session's own conversation, also when several agents share a directory. See [Conversations](docs/usermanual/05-harnesses-and-agents.md#conversations) for how each agent's conversation is known and when it is not.
+- **Restoring a checkpoint does not share a conversation.** While a running session has the conversation open, the restored session gets a copy. `agy` and `opencode` cannot copy one, so the restore is refused.
+- **A restart keeps the account.** `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and similar directories are saved with a session. They were dropped, so a restored agent could run under another account.
+- **Supervised restarts work with the shim backend.** The shim of the ended program still held the session's lock, so the new program could not start and the session was set to `crash_loop`.
+- **`codex` runs with `--no-daemon`** on Linux, because only then can its conversation be told from another session's. Each `codex` session therefore starts its own MCP servers.
+- **Older clients** cannot read a session list that contains a `codex` or `claude-NAME` session. Update clients and daemon together.
+
 ### CI
 - **The `verify` check reports on every pull request.** The workflow no longer filters pull requests by path, because a required check that never starts blocks the merge. For a pull request into `main` that changes only documentation (Markdown files, and `docs/` outside `docs/assets/`), `verify` now runs the documentation checks instead of the whole gate; before, such a pull request ran nothing. `scripts/ci-needs-gate.sh` decides, in the version on the base branch. `docs/interfaces.md` counts as code, because a test compiles it in. Any error in that decision runs the whole gate.
 

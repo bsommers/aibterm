@@ -534,6 +534,8 @@ fn harness_and_signal_parsers_cover_their_display_names() {
         H::Pi,
         H::Devin,
         H::Shell,
+        H::Codex,
+        H::ClaudeProfile("claude-ultra".into()),
     ] {
         assert_eq!(H::parse(kind.as_str()), kind);
         assert_eq!(H::parse(&kind.as_str().to_uppercase()), kind);
@@ -567,6 +569,27 @@ fn a_metadata_update_changes_only_the_fields_it_names() {
     let patch: AgentMetaPatch = serde_json::from_str(&whole).unwrap();
     assert_eq!(patch.restart_policy, Some(AgentRestartPolicy::OnFailure));
     assert_eq!(patch.resume_id.as_deref(), Some("res"));
+}
+
+#[test]
+fn a_claude_profile_name_cannot_leave_the_home_directory() {
+    for bad in [
+        "claude-",
+        "claude-../x",
+        "claude-a/b",
+        "claude-a b",
+        "claude-é",
+    ] {
+        assert!(HarnessKind::parse_name(bad).map_or(true, |k| k == HarnessKind::Custom(bad.into())));
+        assert_eq!(
+            HarnessKind::ClaudeProfile(bad.into()).claude_profile(),
+            None
+        );
+    }
+    let kind = HarnessKind::parse_name("Claude-Pro").unwrap();
+    assert_eq!(kind.claude_profile(), Some("pro"));
+    let wire = serde_json::to_string(&kind).unwrap();
+    assert_eq!(serde_json::from_str::<HarnessKind>(&wire).unwrap(), kind);
 }
 
 #[test]

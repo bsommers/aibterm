@@ -60,6 +60,19 @@ impl PtySession {
         rows: u16,
         env: &[(String, String)],
     ) -> PtyResult<Self> {
+        Self::spawn_without(cwd, program, args, cols, rows, env, &[])
+    }
+
+    /// As [`PtySession::spawn`], with the variables in `unset` removed.
+    pub fn spawn_without(
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        env: &[(String, String)],
+        unset: &[&str],
+    ) -> PtyResult<Self> {
         // `CommandBuilder` starts the program in the home directory instead when
         // the requested directory does not exist.
         if !cwd.is_dir() {
@@ -108,6 +121,9 @@ impl PtySession {
         }
         for (k, v) in env {
             cmd.env(k, v);
+        }
+        for name in unset {
+            cmd.env_remove(name);
         }
 
         let child = pair
@@ -177,6 +193,10 @@ impl PtySession {
     /// is not reading its input.
     pub fn writer_handle(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {
         self.writer.clone()
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
     }
 
     /// A handle that signals the child without access to this session.
