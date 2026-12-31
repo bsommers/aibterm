@@ -1,5 +1,7 @@
 //! Modern, daemon-first terminal GUI powered by libghostty-vt RenderState + egui/wgpu.
 
+#[cfg(any(target_os = "macos", test))]
+mod bundle;
 mod chrome;
 mod input;
 mod layout_view;
@@ -26,6 +28,14 @@ use terminal_view::{extract_selected_text, SelectionRange, TerminalContextAction
 use theme::{apply_theme, ghost_btn, install_system_fonts, primary_btn, ThemePalette};
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "macos")]
+    if bundle::launched_from_app() {
+        // Finder starts an app in /. Resolve the first shell's cwd before
+        // starting any threads. A focused session still takes precedence.
+        if let Some(home) = std::env::var_os("HOME") {
+            let _ = std::env::set_current_dir(home);
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1320.0, 840.0])
@@ -695,6 +705,13 @@ impl eframe::App for GuiApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme.bg).inner_margin(Margin::same(10)))
             .show(ctx, |ui| {
+                if !snap.initial_check_done {
+                    centered_card(ui, &theme, |ui| {
+                        ui.spinner();
+                        ui.label("Connecting to aibtermd…");
+                    });
+                    return;
+                }
                 if !snap.connected {
                     centered_card(ui, &theme, |ui| {
                         ui.label(egui::RichText::new("Daemon offline").size(22.0).strong());

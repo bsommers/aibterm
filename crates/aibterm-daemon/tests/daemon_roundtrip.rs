@@ -474,15 +474,27 @@ async fn layout_names_reject_traversal() {
 
 #[tokio::test]
 async fn oversized_line_closes_connection_but_daemon_survives() {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let guard = start_daemon();
     let mut raw = tokio::net::UnixStream::connect(&guard.sock).await.unwrap();
     let chunk = vec![b'x'; 256 * 1024];
     // 2 MiB with no newline: exceeds MAX_LINE_BYTES.
+    let mut write_failed = false;
     for _ in 0..8 {
         if raw.write_all(&chunk).await.is_err() {
+            write_failed = true;
             break;
         }
+    }
+    if !write_failed {
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf))
+            .await
+            .expect("daemon must close connection after oversized line");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "expected EOF or reset after oversized line, got {read:?}"
+        );
     }
     drop(raw);
     let mut client = connect(&guard).await;
@@ -1138,7 +1150,16 @@ async fn mailbox_recv_wakes_on_send_via_notify() {
 async fn checkpoint_restore_replays_vt_snapshot_and_records_git_ref() {
     let g = start_daemon();
     let mut c = connect(&g).await;
-    let cwd = env!("CARGO_MANIFEST_DIR").to_string();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let git_dir = repo_dir.path().join(".git");
+    std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        git_dir.join("refs/heads/main"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.path().to_string_lossy().into_owned();
     let id = match c
         .call(Command::SessionCreate {
             cwd,

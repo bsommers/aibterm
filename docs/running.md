@@ -12,6 +12,23 @@ sudo apt-get install build-essential pkg-config libxcb-render0-dev libxcb-shape0
 
 The first build downloads dependencies. Linux compiles the terminal library from source. macOS uses its prebuilt archive. Python 3 with pytest is needed for [local CI](TESTING.md). A desktop session is needed to display the GUI.
 
+## macOS app
+
+With the build prerequisites above and Python 3 available, run these commands from the checkout on a Mac.
+
+```bash
+./scripts/build-macos-app.sh
+open target/aibterm.app
+```
+
+The script uses Cargo's configured release directory and writes the application under the checkout's `target/`. It converts the project logo into a Dock icon, signs the bundle locally and checks its signature. This build is for your own Mac. It has no Developer ID or notarization. Drag the app into your user Applications folder to keep it outside the build directory. Quit the GUI before replacing an installed copy.
+
+Opening the bundle reuses a running daemon. With the default local connection it starts the included `aibtermd` if needed. A new workspace opens a shell in your home directory. The app includes `aibterm-shim`, but the default PTY backend is still direct. Quitting the GUI leaves sessions running. Stopping the daemon explicitly keeps it stopped until a new launch or manual start.
+
+If `AIBTERM_TCP`, `AIBTERM_SOCK`, `AIBTERM_LISTEN` or token settings are present, start the configured daemon yourself. Finder may have a different environment from your shell. For custom endpoints use the command-line launcher with the environment you want. The standalone GUI binary retains its manual start behavior.
+
+The app does not install shell commands, modify PATH or add a login item. Follow the instructions below for the CLI, TUI and MCP server. Avoid switching daemon versions while work is in progress. The existing daemon continues to own sessions until you stop it.
+
 ## Build and install
 
 From the checkout, pick one scope. Preview with `--dry-run`. The default local workflow is
